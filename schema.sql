@@ -1,5 +1,6 @@
--- ZPTB shared backend schema v2 (Cloudflare D1 / SQLite)
+-- ZPTB shared backend schema v3 (Cloudflare D1 / SQLite)
 -- v2 adds: users.duty, delete_requests, audit_log (see below).
+-- v3 adds: notifications (hub bell).
 -- Fresh installs only: for an existing v1 database, apply
 -- migrate-v2.sql instead — do NOT re-apply this file to a live v1 DB.
 -- Apply with:
@@ -111,3 +112,21 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
+
+-- v3: notifications (hub bell). Written by the server when something
+-- needs a human's attention: a delete request is filed (admins), a new
+-- purchase order is pushed (the people who can see it), or a delete
+-- request is approved/rejected (the requester). Read via
+-- GET /api/notifications, marked read via POST /api/notifications/read.
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY, -- server-generated UUID
+  user_id TEXT NOT NULL, -- who this notification is for
+  type TEXT NOT NULL, -- 'delete_request' | 'po_new' | 'delete_decision'
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  link TEXT, -- hub front-end anchor, e.g. 'admin-delete-requests'
+  created_at INTEGER NOT NULL, -- ms epoch
+  read_at INTEGER -- ms epoch when marked read; NULL = unread
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, read_at, created_at);

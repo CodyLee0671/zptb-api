@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v2）
+# zptb-api — ZPTB 共享后端（v3）
 
 一个 Cloudflare Worker，给三个静态网站共用一个数据库：
 
@@ -35,6 +35,30 @@
   手动下载一份。
 - **兼容**：v1 的数据、token、账号全部继续有效。线上 v1 库要先跑
   `migrate-v2.sql` 迁移，再部署 v2 代码（见下节）。
+
+## v3 改了什么（相对 v2）
+
+- **通知**：新表 `notifications`，工作台右上角小铃铛读它。三个触发点：
+  - 有人提删除申请 → 所有管理员各收一条（`delete_request`，标题“有新的删除申请”，写明谁申请、删哪个表的东西、原因）。
+  - 同步上传一张新采购单 → 按 `visible_to` 通知能看到这张单的人（上传者本人不通知；`["*"]` 就是所有未停用用户）；编辑已有的采购单不通知。
+  - 管理员批准/驳回删除申请 → 通知当初申请人（`delete_decision`，标题“删除申请已通过”/“删除申请被驳回”）。
+  - 新接口：`GET /api/notifications?limit=50&offset=0`（只返回自己的通知，带 `unread_count`）、`POST /api/notifications/read`（`{ids:[...]}` 或 `{all:true}`，只能标自己的为已读）。
+  - 通知是尽力而为：写通知失败不会让本来成功的操作失败。
+- **兼容**：v2 的数据、token、账号全部继续有效。线上 v2 库要先跑 `migrate-v3.sql` 迁移，再部署 v3 代码（见下节）。
+
+## 从 v2 升级到 v3（迁移，只跑一次）
+
+线上已经在跑 v2 的库（`zptb-shared`），跑迁移文件：
+
+```bash
+npx wrangler d1 execute zptb-shared --remote --file=./migrate-v3.sql
+```
+
+也可以用 Cloudflare D1 API 执行同一个文件的内容。迁移只做一件事：新建 `notifications` 表及索引，不改已有数据、不删任何东西。
+
+**只跑一次**：建表/建索引都用 `IF NOT EXISTS`，重跑没事。跑之前先查表在不在（`SELECT name FROM sqlite_master WHERE type='table' AND name='notifications'`），已经在了就表示迁移已应用过。
+
+顺序：**先跑迁移，再部署 v3 代码**。v3 的通知查询要读 `notifications` 表，表没建好之前查通知会返回 500（通知写入是尽力而为，不会让操作失败）。
 
 ## 从 v1 升级到 v2（迁移，只跑一次）
 
@@ -376,6 +400,22 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 最新在前。`limit` 默认 100，限制在 1–200 之间；`offset` 默认 0。
 返回 `{entries: [...], total: <总条数>}`。
 
+## 通知（工作台小铃铛）
+
+工作台右上角的小铃铛读 `GET /api/notifications`，有未读时显示数字；点开列表，点一条按它的 `link` 跳到对应页面；已读的点一下、或点“全部已读”调 `POST /api/notifications/read`。
+
+通知什么时候产生（都是服务端写，前端不用自己造）：
+
+| type | 什么时候写 | 给谁 | link 跳到哪 |
+| --- | --- | --- | --- |
+| `delete_request` | 有人提删除申请 | 所有管理员 | `admin-delete-requests`（删除申请审批页） |
+| `po_new` | 同步上传一张新采购单 | 按这张单的 `visible_to` 能看到它的人，上传者本人除外 | `warehouse-check-domestic`（查货-国内货物页） |
+| `delete_decision` | 管理员批准/驳回删除申请 | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement` |
+
+`body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”。
+
+注意：通知不进备份导出；删通知没有接口，旧通知留在表里（数据量很小）。
+
 ## 备份
 
 两份备份，都是同一份导出内容（`{exported_at, tables}`）：
@@ -432,14 +472,17 @@ CORS：允许
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
 | `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
 | `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log}}`；用户不含密码哈希和盐 |
+| `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
+| `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `wrangler.toml` | Worker 名 `zptb-api`，D1 绑定 `DB`（zptb-shared）、R2 绑定 `PHOTOS`（zptbphotos），`[triggers]` 每周日 02:00 UTC 自动备份 |
-| `schema.sql` | v2 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
+| `schema.sql` | v3 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log` + `notifications`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
 | `migrate-v2.sql` | v1 → v2 迁移：给 `users` 加 `duty` 列，新建 `delete_requests` 和 `audit_log`。只对线上 v1 库跑一次 |
+| `migrate-v3.sql` | v2 → v3 迁移：新建 `notifications` 及索引。只对线上 v2 库跑一次 |
 | `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份 |
 | `README.md` | 本文件 |
 

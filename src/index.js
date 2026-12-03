@@ -325,6 +325,120 @@ async function logAudit(db, { userId, username, action, tableName, rowId, detail
   }
 }
 
+// ---------- notifications (v3) ----------
+
+// Table display names used in notification bodies.
+const TABLE_DISPLAY_NAMES = {
+  warehouse_sessions: '仓库盘点',
+  warehouse_checks: '仓库盘点',
+  suit_orders: '西装定制',
+  purchase_orders: '采购单',
+};
+
+// Hub front-end anchor for a business table (used as the notification
+// link so the bell can jump to the right page).
+function tableLink(table) {
+  if (table === 'suit_orders') return 'suit';
+  if (table === 'purchase_orders') return 'procurement';
+  return 'warehouse';
+}
+
+// Best-effort: never throws, so a notification failure can never fail
+// the request it announces. Same pattern as logAudit.
+async function notifyUser(db, { userId, type, title, body, link }) {
+  try {
+    await db
+      .prepare(
+        'INSERT INTO notifications (id, user_id, type, title, body, link, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+      )
+      .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now())
+      .run();
+  } catch {
+    // swallow: notifications must never break the request
+  }
+}
+
+// Notify every enabled admin (used for delete requests).
+async function notifyAdmins(db, { type, title, body, link }) {
+  try {
+    const res = await db
+      .prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0")
+      .all();
+    for (const r of res.results || []) {
+      await notifyUser(db, { userId: r.id, type, title, body, link });
+    }
+  } catch {
+    // swallow: notifications must never break the request
+  }
+}
+
+// Read a purchase order's display fields tolerantly: the procurement
+// site stores shipDate/transport/eta/container/rows, but older or
+// imported rows may use aliases (shipMethod, containerNo, items...).
+function poSummary(data) {
+  let obj = null;
+  if (typeof data === 'string') {
+    try {
+      obj = JSON.parse(data);
+    } catch {
+      obj = null;
+    }
+  } else if (data && typeof data === 'object') {
+    obj = data;
+  }
+  if (!obj) return { parts: [], visibleTo: ['*'] };
+  const shipDate = obj.shipDate || obj.shippingDate || obj.date || '';
+  const transportRaw = obj.transport || obj.shipMethod || 'sea';
+  const transport = transportRaw === 'air' ? 'air' : 'sea';
+  const eta = obj.eta || obj.ETA || '';
+  const container = transport === 'sea' ? obj.container || obj.containerNo || '' : '';
+  const rows = Array.isArray(obj.rows) ? obj.rows : Array.isArray(obj.items) ? obj.items : [];
+  const parts = [];
+  if (shipDate) parts.push(`采购日期：${shipDate}`);
+  parts.push(`运输方式：${transport === 'sea' ? '海运' : '空运'}`);
+  if (eta) parts.push(`预计到达时间：${eta}`);
+  parts.push(`共 ${rows.length} 项`);
+  if (container) parts.push(`柜号：${container}`);
+  const visibleTo = Array.isArray(obj.visible_to) ? obj.visible_to : ['*'];
+  return { parts, visibleTo };
+}
+
+// Notify the people who can see a newly pushed purchase order.
+// visible_to ["*"] means every enabled user; a list of user ids means
+// only those people. The uploader is never notified. Only enabled
+// accounts receive notifications.
+async function notifyNewPurchaseOrder(db, uploader, change) {
+  const { parts, visibleTo } = poSummary(change.data);
+  const body = parts.join('，');
+  try {
+    if (visibleTo.length === 0) return; // visible to nobody but admins; notify nobody
+    let recipients;
+    if (visibleTo.includes('*')) {
+      const res = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
+      recipients = (res.results || []).map((r) => r.id);
+    } else {
+      const placeholders = visibleTo.map(() => '?').join(',');
+      const res = await db
+        .prepare(`SELECT id FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
+        .bind(...visibleTo)
+        .all();
+      recipients = (res.results || []).map((r) => r.id);
+    }
+    for (const userId of recipients) {
+      if (userId === uploader.id) continue;
+      await notifyUser(db, {
+        userId,
+        type: 'po_new',
+        title: '收到一张新的采购单',
+        body,
+        link: 'warehouse-check-domestic',
+      });
+    }
+  } catch {
+    // swallow: notifications must never break the push
+  }
+}
+
 // Parse a push row's data (string JSON or already an object) and return
 // its top-level `kind` field, if any. Used to spot warehouse inbound
 // stock-in records, which the warehouse site saves with kind 'domestic'.
@@ -576,6 +690,19 @@ async function handlePush(req, env, user) {
     }
   } catch {
     // ignore: the push itself already succeeded
+  }
+  // New purchase orders (v3): notify the people who can see them.
+  // Only rows that did not exist before this push count as new; edits
+  // to an existing PO and deletes never notify. Notifications are
+  // best-effort and never fail the push.
+  const seenPOIds = new Set();
+  for (const c of changes) {
+    if (c.table !== 'purchase_orders') continue;
+    if (c.deleted === 1 || c.deleted === true) continue;
+    if (seenPOIds.has(c.id)) continue;
+    seenPOIds.add(c.id);
+    const existed = !!existingByTable.purchase_orders && existingByTable.purchase_orders.has(c.id);
+    if (!existed) await notifyNewPurchaseOrder(env.DB, user, c);
   }
   return json({ ok: true, server_time: now, applied: changes.length }, 200, req);
 }
@@ -838,6 +965,17 @@ async function handleDeleteRequestCreate(req, env, user) {
     rowId,
     detail: id,
   });
+  // Notify all admins (v3): a delete request is waiting for review.
+  const tableName = TABLE_DISPLAY_NAMES[table] || table;
+  const notifyBody = reason
+    ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
+    : `${user.username} 申请删除${tableName}的一行数据`;
+  await notifyAdmins(env.DB, {
+    type: 'delete_request',
+    title: '有新的删除申请',
+    body: notifyBody,
+    link: 'admin-delete-requests',
+  });
   return json({ request }, 201, req);
 }
 
@@ -884,6 +1022,15 @@ async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
     rowId: request.row_id,
     detail: requestId,
   });
+  // Notify the requester (v3).
+  const approveTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'delete_decision',
+    title: '删除申请已通过',
+    body: `你申请删除${approveTableName}的一行数据已通过。`,
+    link: tableLink(request.table_name),
+  });
   return json({ request: updated }, 200, req);
 }
 
@@ -911,6 +1058,15 @@ async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
     tableName: request.table_name,
     rowId: request.row_id,
     detail: requestId,
+  });
+  // Notify the requester (v3).
+  const rejectTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'delete_decision',
+    title: '删除申请被驳回',
+    body: `你申请删除${rejectTableName}的一行数据已被驳回。`,
+    link: tableLink(request.table_name),
   });
   return json({ request: updated }, 200, req);
 }
@@ -989,6 +1145,68 @@ async function handleAdminClear(req, env, user) {
 async function handleAdminBackup(req, env, user) {
   requireAdmin(user);
   return json(await buildExport(env.DB), 200, req);
+}
+
+// ---------- notifications (v3) ----------
+
+// List the caller's own notifications, newest first, plus how many
+// are still unread. A user can never see another user's notifications:
+// every query is scoped by user_id.
+async function handleListNotifications(req, env, user) {
+  const url = new URL(req.url);
+  let limit = Number.parseInt(url.searchParams.get('limit') || '50', 10);
+  if (!Number.isFinite(limit)) limit = 50;
+  limit = Math.min(100, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const res = await env.DB.prepare(
+    'SELECT id, type, title, body, link, created_at, read_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+  )
+    .bind(user.id, limit, offset)
+    .all();
+  const unreadRow = await env.DB.prepare(
+    'SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL',
+  )
+    .bind(user.id)
+    .first();
+  return json(
+    {
+      notifications: res.results || [],
+      unread_count: unreadRow ? unreadRow.n : 0,
+    },
+    200,
+    req,
+  );
+}
+
+// Mark the caller's own notifications as read: either a list of ids
+// ({ids: [...]}) or all of them ({all: true}). Rows belonging to
+// another user are never touched (the UPDATE is scoped by user_id),
+// so passing someone else's id simply marks nothing.
+async function handleMarkNotificationsRead(req, env, user) {
+  const body = await readJson(req);
+  const now = Date.now();
+  let result;
+  if (body.all === true) {
+    result = await env.DB.prepare(
+      'UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL',
+    )
+      .bind(now, user.id)
+      .run();
+  } else if (Array.isArray(body.ids) && body.ids.length > 0) {
+    const ids = body.ids.filter((id) => typeof id === 'string' && id);
+    if (ids.length === 0) throw new HttpError(400, 'invalid_request');
+    const placeholders = ids.map(() => '?').join(',');
+    result = await env.DB.prepare(
+      `UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${placeholders})`,
+    )
+      .bind(now, user.id, ...ids)
+      .run();
+  } else {
+    throw new HttpError(400, 'invalid_request');
+  }
+  const read = result && result.meta ? result.meta.changes : 0;
+  return json({ read }, 200, req);
 }
 
 // ---------- router ----------
@@ -1083,6 +1301,12 @@ export default {
       }
       if (path === '/api/admin/backup' && method === 'GET') {
         return await handleAdminBackup(request, env, user);
+      }
+      if (path === '/api/notifications' && method === 'GET') {
+        return await handleListNotifications(request, env, user);
+      }
+      if (path === '/api/notifications/read' && method === 'POST') {
+        return await handleMarkNotificationsRead(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');
