@@ -1,4 +1,7 @@
--- ZPTB shared backend schema (Cloudflare D1 / SQLite)
+-- ZPTB shared backend schema v2 (Cloudflare D1 / SQLite)
+-- v2 adds: users.duty, delete_requests, audit_log (see below).
+-- Fresh installs only: for an existing v1 database, apply
+-- migrate-v2.sql instead — do NOT re-apply this file to a live v1 DB.
 -- Apply with:
 --   npx wrangler d1 execute zptb-shared --remote --file=./schema.sql
 --
@@ -16,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash TEXT NOT NULL,
   salt TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'staff', -- 'admin' or 'staff'
+  duty TEXT NOT NULL DEFAULT '', -- v2: 文员 / 采购 / 程序员 / 老板 or a custom value; drives permission presets
   permissions TEXT NOT NULL DEFAULT '{}', -- JSON, see README for the shape
   disabled INTEGER NOT NULL DEFAULT 0, -- 1 = account disabled, cannot log in
   created_at INTEGER NOT NULL
@@ -75,3 +79,35 @@ CREATE INDEX IF NOT EXISTS idx_warehouse_sessions_updated ON warehouse_sessions(
 CREATE INDEX IF NOT EXISTS idx_warehouse_checks_updated ON warehouse_checks(updated_at);
 CREATE INDEX IF NOT EXISTS idx_suit_orders_updated ON suit_orders(updated_at);
 CREATE INDEX IF NOT EXISTS idx_purchase_orders_updated ON purchase_orders(updated_at);
+
+-- v2: delete requests. Users cannot delete server data directly;
+-- they file a request here and an admin approves/rejects it in the hub.
+CREATE TABLE IF NOT EXISTS delete_requests (
+  id TEXT PRIMARY KEY, -- server-generated UUID
+  table_name TEXT NOT NULL, -- which business table the row lives in
+  row_id TEXT NOT NULL, -- id of the row to delete
+  requested_by TEXT NOT NULL, -- user id of the requester
+  requested_by_name TEXT NOT NULL, -- username of the requester
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'approved' or 'rejected'
+  created_at INTEGER NOT NULL, -- ms epoch
+  decided_by TEXT, -- user id of the deciding admin
+  decided_at INTEGER -- ms epoch
+);
+
+CREATE INDEX IF NOT EXISTS idx_delete_requests_status_created ON delete_requests(status, created_at);
+
+-- v2: audit log. Append-only record of who changed what
+-- (writes, deletes, account/permission changes).
+CREATE TABLE IF NOT EXISTS audit_log (
+  id TEXT PRIMARY KEY, -- server-generated UUID
+  user_id TEXT NOT NULL,
+  username TEXT NOT NULL,
+  action TEXT NOT NULL, -- 'push', 'delete_request_create', 'delete_request_approve', 'delete_request_reject', 'clear', 'user_create', 'user_patch'
+  table_name TEXT,
+  row_id TEXT,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL -- ms epoch
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);

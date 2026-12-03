@@ -21,35 +21,43 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 // Business tables and the permission each operation needs.
-// write = create/update a row; tombstone = delete a row (deleted=1);
-// view = the table is included in sync/pull results.
+// view = the table is included in sync/pull results. Write/delete
+// permissions are NOT decided here: handlePush decides them per row
+// (new vs existing, and warehouse_checks rows with kind 'domestic'
+// need warehouse.inbound), and deletes no longer go through sync at
+// all — they go through delete-requests (see §5 in README).
 const TABLE_PERMS = {
   warehouse_sessions: {
-    write: ['warehouse', 'edit'],
-    tombstone: ['warehouse', 'manage'],
     view: ['warehouse', 'view'],
   },
   warehouse_checks: {
-    write: ['warehouse', 'check'],
-    tombstone: ['warehouse', 'manage'],
     view: ['warehouse', 'view'],
   },
   suit_orders: {
-    write: ['suit', 'edit'],
-    tombstone: ['suit', 'delete'],
     view: ['suit', 'view'],
   },
   purchase_orders: {
-    write: ['procurement', 'edit'],
-    tombstone: ['procurement', 'edit'],
     view: ['procurement', 'view'],
   },
 };
 
-const SITE_EDIT_PERM = {
-  warehouse: ['warehouse', 'edit'],
-  suit: ['suit', 'edit'],
-  procurement: ['procurement', 'edit'],
+// Photo upload needs a write permission on the site: any ONE of the
+// listed [section, key] pairs is enough (a user who can add rows can
+// attach photos to them; a user who can only edit existing rows can
+// attach photos to those).
+const SITE_PHOTO_PERMS = {
+  warehouse: [
+    ['warehouse', 'add'],
+    ['warehouse', 'edit'],
+  ],
+  suit: [
+    ['suit', 'create'],
+    ['suit', 'edit'],
+  ],
+  procurement: [
+    ['procurement', 'create'],
+    ['procurement', 'edit'],
+  ],
 };
 const SITE_VIEW_PERM = {
   warehouse: ['warehouse', 'view'],
@@ -125,17 +133,17 @@ async function verifyPassword(password, saltB64, hashB64) {
 function defaultPermissions(role) {
   if (role === 'admin') {
     return {
-      warehouse: { view: true, edit: true, check: true, manage: true },
-      suit: { view: true, edit: true, delete: true },
-      procurement: { view: true, edit: true },
-      admin: { users: true },
+      warehouse: { view: true, add: true, edit: true, check: true, inbound: true, export: true, manage: true },
+      suit: { view: true, create: true, edit: true, export: true },
+      procurement: { view: true, create: true, edit: true, export: true },
+      admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
   return {
-    warehouse: { view: true, edit: true, check: false, manage: false },
-    suit: { view: true, edit: true, delete: false },
-    procurement: { view: true, edit: true },
-    admin: { users: false },
+    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, export: true, manage: false },
+    suit: { view: true, create: true, edit: true, export: true },
+    procurement: { view: true, create: true, edit: true, export: true },
+    admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
 
@@ -160,6 +168,11 @@ function hasPerm(perms, section, key) {
   return !!(perms && perms[section] && perms[section][key] === true);
 }
 function parsePermissions(raw, role) {
+  // Admins always get every permission, regardless of what is stored:
+  // the seeded admin row still carries the v1-shaped permissions JSON,
+  // and a stale shape must never restrict an admin. Non-admin users
+  // parse their stored JSON over the staff defaults.
+  if (role === 'admin') return defaultPermissions('admin');
   try {
     const p = JSON.parse(raw || '{}');
     if (p && typeof p === 'object') return normalizePermissions(role, p);
@@ -224,6 +237,7 @@ function publicUser(row) {
     id: row.id,
     username: row.username,
     role: row.role,
+    duty: row.duty || '',
     disabled: row.disabled === 1,
     permissions: parsePermissions(row.permissions, row.role),
     created_at: row.created_at,
@@ -256,10 +270,23 @@ async function authenticate(req, env) {
 }
 
 function requireAdmin(user) {
-  // Admin routes need role=admin AND the admin.users permission.
-  // Role admin defaults to all permissions true; 李雨洋 can remove
-  // admin.users from an admin, which then blocks them here too.
-  if (user.role !== 'admin' || !hasPerm(user.permissions, 'admin', 'users')) {
+  // Any admin may use the admin read/manage routes (user list, audit
+  // log, backup). Role admin always parses to all-true permissions (see
+  // parsePermissions), so a stale v1 permissions JSON can never
+  // restrict an admin here. Fine-grained gates (approveDelete, clear,
+  // ...) use requireAdminPerm below instead.
+  if (user.role !== 'admin') {
+    throw new HttpError(403, 'forbidden');
+  }
+}
+
+// Throws 403 unless the user is an admin AND holds the given admin.*
+// permission (users, permissions, approveDelete, clear). Runtime
+// permissions for admins always parse to all-true, so this passes for
+// any admin today; the check stays so a future stored-shape change
+// cannot silently widen access.
+function requireAdminPerm(user, key) {
+  if (user.role !== 'admin' || !hasPerm(user.permissions, 'admin', key)) {
     throw new HttpError(403, 'forbidden');
   }
 }
@@ -269,6 +296,92 @@ async function countEnabledAdmins(db) {
     .prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND disabled = 0")
     .first();
   return row ? row.n : 0;
+}
+
+// ---------- audit log ----------
+
+// Best-effort: never throws, so a logging failure can never fail the
+// request it records. Callers that must not fail (push) wrap their
+// batch in try/catch as well.
+async function logAudit(db, { userId, username, action, tableName, rowId, detail }) {
+  try {
+    await db
+      .prepare(
+        'INSERT INTO audit_log (id, user_id, username, action, table_name, row_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .bind(
+        crypto.randomUUID(),
+        userId ?? null,
+        username ?? null,
+        action,
+        tableName ?? null,
+        rowId ?? null,
+        detail ?? null,
+        Date.now(),
+      )
+      .run();
+  } catch {
+    // swallow: audit logging must never break the request
+  }
+}
+
+// Parse a push row's data (string JSON or already an object) and return
+// its top-level `kind` field, if any. Used to spot warehouse inbound
+// stock-in records, which the warehouse site saves with kind 'domestic'.
+function dataKind(data) {
+  try {
+    const obj = typeof data === 'string' ? JSON.parse(data) : data;
+    return obj && typeof obj === 'object' ? obj.kind : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Walk a stored data value and collect every string that looks like an
+// R2 photo key (starts with 'photos/', no '..'), for best-effort
+// cleanup on clear.
+function collectPhotoKeys(data, out) {
+  let obj = null;
+  if (typeof data === 'string') {
+    try {
+      obj = JSON.parse(data);
+    } catch {
+      return;
+    }
+  } else {
+    obj = data;
+  }
+  const walk = (v) => {
+    if (typeof v === 'string') {
+      if (v.startsWith('photos/') && !v.includes('..')) out.add(v);
+    } else if (Array.isArray(v)) {
+      for (const item of v) walk(item);
+    } else if (v && typeof v === 'object') {
+      for (const k of Object.keys(v)) walk(v[k]);
+    }
+  };
+  walk(obj);
+}
+
+// Full JSON export used by GET /api/admin/backup and by the scheduled
+// weekly backup. Users rows exclude password_hash and salt; business
+// rows are the raw stored rows.
+async function buildExport(db) {
+  const usersRes = await db
+    .prepare('SELECT id, username, role, duty, permissions, disabled, created_at FROM users')
+    .all();
+  const tables = { users: usersRes.results || [] };
+  for (const table of ['warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders']) {
+    const res = await db
+      .prepare(`SELECT id, data, updated_at, deleted, updated_by FROM ${table}`)
+      .all();
+    tables[table] = res.results || [];
+  }
+  const drRes = await db.prepare('SELECT * FROM delete_requests').all();
+  tables.delete_requests = drRes.results || [];
+  const alRes = await db.prepare('SELECT * FROM audit_log').all();
+  tables.audit_log = alRes.results || [];
+  return { exported_at: Date.now(), tables };
 }
 
 // ---------- handlers ----------
@@ -297,7 +410,13 @@ async function handleLogout(req, env, user) {
 }
 
 async function handleMe(req, env, user) {
-  return json({ user: publicUser({ ...user, disabled: user.disabled ? 1 : 0 }) }, 200, req);
+  // `user` is already parsed by authenticate() (permissions is an object,
+  // duty and disabled already normalised). Do NOT run it through
+  // publicUser again: re-parsing would JSON.parse the permissions object,
+  // throw, and silently fall back to staff defaults — hiding a staff
+  // user's custom permissions. Just strip the internal token hash.
+  const { _tokenHash, ...safe } = user;
+  return json({ user: safe }, 200, req);
 }
 
 // Hub mints a one-time code after login, then redirects to a site as
@@ -337,15 +456,57 @@ async function handlePush(req, env, user) {
   const changes = body.changes;
   if (!Array.isArray(changes)) throw new HttpError(400, 'invalid_request');
   const now = Date.now();
-  // Permission check first, for ALL changes: a single forbidden change
-  // fails the whole push so the client can fix it and retry cleanly.
   for (const c of changes) {
     if (!c || typeof c !== 'object' || typeof c.table !== 'string' || typeof c.id !== 'string') {
       throw new HttpError(400, 'invalid_request');
     }
-    const spec = TABLE_PERMS[c.table];
-    if (!spec) throw new HttpError(400, 'unknown_table');
-    const perm = c.deleted === 1 || c.deleted === true ? spec.tombstone : spec.write;
+    if (!TABLE_PERMS[c.table]) throw new HttpError(400, 'unknown_table');
+  }
+  // New-vs-existing, decided per row: one SELECT per table for the
+  // non-deleted changes, so an update of an existing row needs the
+  // edit permission while a brand-new row needs the create/add/check
+  // permission.
+  const idsByTable = {};
+  for (const c of changes) {
+    if (c.deleted === 1 || c.deleted === true) continue;
+    (idsByTable[c.table] ||= []).push(c.id);
+  }
+  const existingByTable = {};
+  for (const [table, ids] of Object.entries(idsByTable)) {
+    const placeholders = ids.map(() => '?').join(',');
+    const res = await env.DB.prepare(`SELECT id FROM ${table} WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .all();
+    existingByTable[table] = new Set((res.results || []).map((r) => r.id));
+  }
+  // Permission check first, for ALL changes: a single forbidden change
+  // fails the whole push so the client can fix it and retry cleanly.
+  // Deletes no longer go through sync at all (non-admins get 403);
+  // deletion goes through delete-requests instead.
+  for (const c of changes) {
+    const isDelete = c.deleted === 1 || c.deleted === true;
+    if (isDelete) {
+      if (user.role !== 'admin') {
+        throw new HttpError(403, 'forbidden', 'deletes must go through delete-requests');
+      }
+      continue;
+    }
+    const exists = !!existingByTable[c.table] && existingByTable[c.table].has(c.id);
+    let perm;
+    if (c.table === 'warehouse_sessions') {
+      perm = exists ? ['warehouse', 'edit'] : ['warehouse', 'add'];
+    } else if (c.table === 'warehouse_checks') {
+      // Permission depends only on the row kind: inbound stock-in
+      // records (kind 'domestic') need warehouse.inbound; all other
+      // checks need warehouse.check, new or existing.
+      perm =
+        dataKind(c.data) === 'domestic' ? ['warehouse', 'inbound'] : ['warehouse', 'check'];
+    } else if (c.table === 'suit_orders') {
+      perm = exists ? ['suit', 'edit'] : ['suit', 'create'];
+    } else {
+      // purchase_orders
+      perm = exists ? ['procurement', 'edit'] : ['procurement', 'create'];
+    }
     if (!hasPerm(user.permissions, perm[0], perm[1])) {
       throw new HttpError(403, 'forbidden', `missing permission ${perm[0]}.${perm[1]}`);
     }
@@ -370,6 +531,29 @@ async function handlePush(req, env, user) {
   for (let i = 0; i < stmts.length; i += MAX_BATCH_STATEMENTS) {
     await env.DB.batch(stmts.slice(i, i + MAX_BATCH_STATEMENTS));
   }
+  // Audit log, one entry per change. Best-effort: a logging failure
+  // must not fail an already-applied push.
+  try {
+    const auditStmts = changes.map((c) =>
+      env.DB.prepare(
+        'INSERT INTO audit_log (id, user_id, username, action, table_name, row_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).bind(
+        crypto.randomUUID(),
+        user.id,
+        user.username,
+        'push',
+        c.table,
+        c.id,
+        c.table + ':' + c.id,
+        Date.now(),
+      ),
+    );
+    for (let i = 0; i < auditStmts.length; i += MAX_BATCH_STATEMENTS) {
+      await env.DB.batch(auditStmts.slice(i, i + MAX_BATCH_STATEMENTS));
+    }
+  } catch {
+    // ignore: the push itself already succeeded
+  }
   return json({ ok: true, server_time: now, applied: changes.length }, 200, req);
 }
 
@@ -392,6 +576,18 @@ async function handlePull(req, env, user) {
       } catch {
         // keep the raw string if stored data is not valid JSON
       }
+      // Per-PO visibility: a purchase order is shared only with users
+      // listed in its data.visible_to (array of user ids, or ["*"] for
+      // everyone; default ["*"] when absent or invalid). Admins see all.
+      // The row's data is returned unchanged (visible_to stays inside).
+      if (table === 'purchase_orders' && user.role !== 'admin') {
+        let visibleTo = null;
+        if (data && typeof data === 'object' && Array.isArray(data.visible_to)) {
+          visibleTo = data.visible_to;
+        }
+        if (!visibleTo) visibleTo = ['*'];
+        if (!visibleTo.includes('*') && !visibleTo.includes(user.id)) continue;
+      }
       rows.push({
         table,
         id: r.id,
@@ -408,9 +604,11 @@ async function handlePull(req, env, user) {
 
 async function handlePhotoUpload(req, env, user) {
   const site = req.headers.get('X-Photo-Site');
-  if (!site || !SITE_EDIT_PERM[site]) throw new HttpError(400, 'invalid_request');
-  const [section, key] = SITE_EDIT_PERM[site];
-  if (!hasPerm(user.permissions, section, key)) throw new HttpError(403, 'forbidden');
+  if (!site || !SITE_PHOTO_PERMS[site]) throw new HttpError(400, 'invalid_request');
+  const allowed = SITE_PHOTO_PERMS[site].some(([section, key]) =>
+    hasPerm(user.permissions, section, key),
+  );
+  if (!allowed) throw new HttpError(403, 'forbidden');
   const photoId = req.headers.get('X-Photo-Id');
   if (!photoId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(photoId)) {
     throw new HttpError(400, 'invalid_request');
@@ -458,23 +656,33 @@ async function handleAdminCreateUser(req, env, user) {
     .bind(username)
     .first();
   if (existing) throw new HttpError(400, 'username_taken');
+  const duty = typeof body.duty === 'string' ? body.duty : '';
+  if (duty.length > 64) throw new HttpError(400, 'invalid_request');
   const salt = bytesToBase64(randomBytes(16));
   const passwordHash = await hashPassword(password, salt);
   const id = crypto.randomUUID();
   const permissions = normalizePermissions(role, body.permissions);
   await env.DB.prepare(
-    'INSERT INTO users (id, username, password_hash, salt, role, permissions, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
+    'INSERT INTO users (id, username, password_hash, salt, role, duty, permissions, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)',
   )
-    .bind(id, username, passwordHash, salt, role, JSON.stringify(permissions), Date.now())
+    .bind(id, username, passwordHash, salt, role, duty, JSON.stringify(permissions), Date.now())
     .run();
   const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'user_create',
+    tableName: 'users',
+    rowId: id,
+    detail: username,
+  });
   return json({ user: publicUser(row) }, 201, req);
 }
 
 async function handleAdminListUsers(req, env, user) {
   requireAdmin(user);
   const res = await env.DB.prepare(
-    'SELECT id, username, role, permissions, disabled, created_at FROM users ORDER BY created_at ASC',
+    'SELECT id, username, role, duty, permissions, disabled, created_at FROM users ORDER BY created_at ASC',
   ).all();
   return json({ users: (res.results || []).map(publicUser) }, 200, req);
 }
@@ -514,6 +722,13 @@ async function handleAdminPatchUser(req, env, user, targetId) {
     sets.push('disabled = ?');
     params.push(disabled);
   }
+  if (body.duty !== undefined) {
+    if (typeof body.duty !== 'string' || body.duty.length > 64) {
+      throw new HttpError(400, 'invalid_request');
+    }
+    sets.push('duty = ?');
+    params.push(body.duty);
+  }
   // Permissions: normalized against the NEW role. If the role changes and
   // no permissions are supplied, reset to the new role's defaults.
   if (body.permissions !== undefined || (body.role !== undefined && body.role !== target.role)) {
@@ -544,7 +759,213 @@ async function handleAdminPatchUser(req, env, user, targetId) {
     await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run();
   }
   const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'user_patch',
+    tableName: 'users',
+    rowId: targetId,
+    detail: target.username,
+  });
   return json({ user: publicUser(updated) }, 200, req);
+}
+
+// ---------- delete requests ----------
+
+// Any logged-in user may ask for a row to be deleted; only an admin
+// with admin.approveDelete may approve or reject it. Users can no
+// longer delete rows via sync push.
+async function handleDeleteRequestCreate(req, env, user) {
+  const body = await readJson(req);
+  const table = body.table;
+  if (typeof table !== 'string' || !TABLE_PERMS[table]) {
+    throw new HttpError(400, 'invalid_request');
+  }
+  const rowId = body.row_id;
+  if (typeof rowId !== 'string' || !rowId) throw new HttpError(400, 'invalid_request');
+  const reason = body.reason === undefined ? '' : body.reason;
+  if (typeof reason !== 'string' || reason.length > 500) {
+    throw new HttpError(400, 'invalid_request');
+  }
+  const row = await env.DB.prepare(`SELECT id, deleted FROM ${table} WHERE id = ?`)
+    .bind(rowId)
+    .first();
+  if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
+  const pending = await env.DB.prepare(
+    "SELECT id FROM delete_requests WHERE table_name = ? AND row_id = ? AND status = 'pending'",
+  )
+    .bind(table, rowId)
+    .first();
+  if (pending) throw new HttpError(400, 'request_pending');
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    'INSERT INTO delete_requests (id, table_name, row_id, requested_by, requested_by_name, reason, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+  )
+    .bind(id, table, rowId, user.id, user.username, reason, 'pending', now)
+    .run();
+  const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
+    .bind(id)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'delete_request_create',
+    tableName: table,
+    rowId,
+    detail: id,
+  });
+  return json({ request }, 201, req);
+}
+
+async function handleAdminListDeleteRequests(req, env, user) {
+  requireAdmin(user);
+  const res = await env.DB.prepare(
+    "SELECT * FROM delete_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC",
+  ).all();
+  return json({ requests: res.results || [] }, 200, req);
+}
+
+async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
+  const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  const row = await env.DB.prepare(`SELECT id, deleted FROM ${request.table_name} WHERE id = ?`)
+    .bind(request.row_id)
+    .first();
+  if (!row) throw new HttpError(404, 'row_not_found');
+  // Already-deleted rows still proceed: the request is simply approved.
+  await env.DB.prepare(
+    `UPDATE ${request.table_name} SET deleted = 1, updated_at = ?, updated_by = ? WHERE id = ?`,
+  )
+    .bind(now, user.id, request.row_id)
+    .run();
+  await env.DB.prepare(
+    "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
+  )
+    .bind(user.id, now, requestId)
+    .run();
+  const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'delete_request_approve',
+    tableName: request.table_name,
+    rowId: request.row_id,
+    detail: requestId,
+  });
+  return json({ request: updated }, 200, req);
+}
+
+async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
+  const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE delete_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ?",
+  )
+    .bind(user.id, now, requestId)
+    .run();
+  const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'delete_request_reject',
+    tableName: request.table_name,
+    rowId: request.row_id,
+    detail: requestId,
+  });
+  return json({ request: updated }, 200, req);
+}
+
+// ---------- admin: audit log / clear / backup ----------
+
+async function handleAdminAuditLog(req, env, user) {
+  requireAdmin(user);
+  const url = new URL(req.url);
+  let limit = Number.parseInt(url.searchParams.get('limit') || '100', 10);
+  if (!Number.isFinite(limit)) limit = 100;
+  limit = Math.min(200, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const res = await env.DB.prepare('SELECT * FROM audit_log ORDER BY created_at DESC LIMIT ? OFFSET ?')
+    .bind(limit, offset)
+    .all();
+  const totalRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM audit_log').first();
+  return json({ entries: res.results || [], total: totalRow ? totalRow.n : 0 }, 200, req);
+}
+
+const CLEAR_SCOPE_TABLES = {
+  warehouse: ['warehouse_sessions', 'warehouse_checks'],
+  suit: ['suit_orders'],
+  procurement: ['purchase_orders'],
+};
+
+async function handleAdminClear(req, env, user) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'clear');
+  const body = await readJson(req);
+  const scope = body.scope;
+  if (scope !== 'all' && scope !== 'warehouse' && scope !== 'suit' && scope !== 'procurement') {
+    throw new HttpError(400, 'invalid_request');
+  }
+  if (body.confirm !== true) throw new HttpError(400, 'confirm_required');
+  const tables =
+    scope === 'all'
+      ? ['warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders']
+      : CLEAR_SCOPE_TABLES[scope];
+  const now = Date.now();
+  const cleared = {};
+  const photoKeys = new Set();
+  for (const table of tables) {
+    // Collect R2 photo keys from the rows before tombstoning them.
+    const rowsRes = await env.DB.prepare(`SELECT id, data FROM ${table}`).all();
+    for (const r of rowsRes.results || []) {
+      collectPhotoKeys(r.data, photoKeys);
+    }
+    const result = await env.DB.prepare(
+      `UPDATE ${table} SET deleted = 1, updated_at = ?, updated_by = ?`,
+    )
+      .bind(now, user.id)
+      .run();
+    cleared[table] = result && result.meta ? result.meta.changes : 0;
+  }
+  // Best-effort R2 cleanup: failures never fail the clear.
+  for (const key of photoKeys) {
+    try {
+      await env.PHOTOS.delete(key);
+    } catch {
+      // ignore
+    }
+  }
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'clear',
+    tableName: null,
+    rowId: null,
+    detail: scope + ':' + JSON.stringify(cleared),
+  });
+  return json({ cleared }, 200, req);
+}
+
+async function handleAdminBackup(req, env, user) {
+  requireAdmin(user);
+  return json(await buildExport(env.DB), 200, req);
 }
 
 // ---------- router ----------
@@ -604,10 +1025,56 @@ export default {
       if (patchMatch && method === 'PATCH') {
         return await handleAdminPatchUser(request, env, user, decodeURIComponent(patchMatch[1]));
       }
+      if (path === '/api/delete-requests' && method === 'POST') {
+        return await handleDeleteRequestCreate(request, env, user);
+      }
+      if (path === '/api/admin/delete-requests' && method === 'GET') {
+        return await handleAdminListDeleteRequests(request, env, user);
+      }
+      const approveMatch = /^\/api\/admin\/delete-requests\/([^/]+)\/approve$/.exec(path);
+      if (approveMatch && method === 'POST') {
+        return await handleAdminApproveDeleteRequest(
+          request,
+          env,
+          user,
+          decodeURIComponent(approveMatch[1]),
+        );
+      }
+      const rejectMatch = /^\/api\/admin\/delete-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectMatch && method === 'POST') {
+        return await handleAdminRejectDeleteRequest(
+          request,
+          env,
+          user,
+          decodeURIComponent(rejectMatch[1]),
+        );
+      }
+      if (path === '/api/admin/audit-log' && method === 'GET') {
+        return await handleAdminAuditLog(request, env, user);
+      }
+      if (path === '/api/admin/clear' && method === 'POST') {
+        return await handleAdminClear(request, env, user);
+      }
+      if (path === '/api/admin/backup' && method === 'GET') {
+        return await handleAdminBackup(request, env, user);
+      }
 
       throw new HttpError(404, 'not_found');
     } catch (err) {
       return errJson(err, request);
+    }
+  },
+
+  // Scheduled weekly backup: same export as GET /api/admin/backup,
+  // written to R2 at backups/<YYYY-MM-DD>/tables.json. Must never
+  // throw: a cron failure must not crash the Worker.
+  async scheduled(event, env, ctx) {
+    try {
+      const exportObj = await buildExport(env.DB);
+      const date = new Date(event.scheduledTime).toISOString().slice(0, 10);
+      await env.PHOTOS.put(`backups/${date}/tables.json`, JSON.stringify(exportObj));
+    } catch {
+      // swallow: backup failures must not crash the Worker
     }
   },
 };

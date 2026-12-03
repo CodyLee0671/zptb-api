@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端
+# zptb-api — ZPTB 共享后端（v2）
 
 一个 Cloudflare Worker，给三个静态网站共用一个数据库：
 
@@ -10,6 +10,61 @@
 
 三个网站本身保持静态不变，只改 JS：登录后把数据同步到这里。
 照片存在 R2，文字数据存在 D1。全部免费额度内，预期 $0/月。
+
+## v2 改了什么（相对 v1）
+
+- **职责字段**：`users` 表多了 `duty`（文员 / 采购 / 程序员 / 老板或自定义），
+  建号时填，工作台按它预填权限（见“职责与权限预设”）。
+- **权限细化**：原来笼统的 `edit`/`delete`/`manage` 拆细了。
+  仓库分 `add`（新建盘点）/`edit`（改已有盘点）/`check`（查货）/
+  `inbound`（国内货入库）/`export`/`manage`；西装和采购分
+  `create`（新建）/`edit`（改已有）/`export`。`admin` 也拆成
+  `users`/`permissions`/`approveDelete`/`clear` 四个键。
+- **push 按“新行 / 旧行”区分权限**：新建一行和改已有一行要的权限
+  不一样（见“权限模型”）；仓库查货还按记录的 `kind` 区分
+  `check` 和 `inbound`。
+- **采购单可见范围**：采购单的 `data.visible_to` 可以指定哪些人能
+  看到这张单，默认所有人可见；pull 时按它过滤。
+- **删除改走审批**：普通用户不能再经 `sync/push` 删行（推
+  `deleted=1` 直接 403），要先提删除申请，管理员在工作台批准或驳回。
+- **一键清空**：管理员可以按范围（全部 / 仓库 / 西装 / 采购）把业务
+  数据全部打上删除墓碑，同步到各设备。
+- **操作记录（audit log）**：每次 push、删除申请的创建/批准/驳回、
+  清空、建号/改号都记一条，管理员可查。
+- **备份**：每周日 02:00 UTC 自动把全库快照写进 R2，管理员也可以随时
+  手动下载一份。
+- **兼容**：v1 的数据、token、账号全部继续有效。线上 v1 库要先跑
+  `migrate-v2.sql` 迁移，再部署 v2 代码（见下节）。
+
+## 从 v1 升级到 v2（迁移，只跑一次）
+
+线上已经在跑 v1 的库（`zptb-shared`），不要重跑 `schema.sql`——它
+建表用 `IF NOT EXISTS`，不会给已有的 `users` 表补 `duty` 列。
+跑迁移文件：
+
+```bash
+npx wrangler d1 execute zptb-shared --remote --file=./migrate-v2.sql
+```
+
+也可以用 Cloudflare D1 API 执行同一个文件的内容。迁移只做三件事，
+不改已有数据、不删任何东西：
+
+1. `users` 表加 `duty` 列（`TEXT NOT NULL DEFAULT ''`）；
+2. 新建 `delete_requests` 表及索引（删除申请流程用）；
+3. 新建 `audit_log` 表及索引（操作记录用）。
+
+**只跑一次**：`CREATE TABLE` / `CREATE INDEX` 都有 `IF NOT EXISTS`，
+重跑没事；但 `ALTER TABLE` 在 SQLite/D1 里没有这种写法，重跑会在
+ALTER 处失败，报错 `duplicate column name: duty`。看到这个报错就
+表示迁移已经应用过了，不用处理。
+
+顺序：**先跑迁移，再部署 v2 代码**。v2 建号要往 `users` 写 `duty` 列，
+旧库没有这列会失败。
+
+线上库已有管理员：用户名 `Cody`、角色 `admin`（2026-12-03 已建）。
+她那行存的还是 v1 形状的 permissions JSON，**不用改**：`role=admin`
+时服务端一律按全部权限处理（见“权限模型”），旧形状不影响管理员
+的任何操作。
 
 ## 架构
 
@@ -24,8 +79,14 @@
 - **冲突**：最后写入获胜（last-write-wins），以服务端打的时间戳为准。
   就几个人、编辑基本是顺序发生的，字段级合并现在是过度设计。
 - **删除**：用墓碑（`deleted=1`）而不是真删，删除才能同步到其他设备。
-- **数据不按人隔离**：全厂共用一份数据。权限控制的是“谁能看/改哪个
-  网站的功能”，不是“谁能看哪几行”。
+  但删除不再由用户直接推：普通用户提删除申请，管理员批准后服务端
+  把行打上墓碑，下次 pull 同步到各设备；管理员也可以直接推
+  `deleted=1`。一键清空同样是批量打墓碑（见“删除申请流程”和
+  “一键清空”）。
+- **数据不按人隔离**：全厂共用一份数据，只有一个例外——采购单的
+  `visible_to` 可以指定哪些人能看到某一张单（见“采购单可见范围”）。
+  权限控制的是“谁能看/改哪个网站的功能”，不是“谁能看哪几行”
+  （采购单的可见范围除外）。
 - **照片私有**：R2 桶保持私有（Public Access Disabled），看照片必须登录
   且有对应网站的 view 权限，由 Worker 校验后返回。
 
@@ -37,11 +98,11 @@
 - R2 桶 `zptbphotos`（注意：没有横杠），Standard，私有
 
 1. 建 GitHub 仓库 `CodyLee0671/zptb-api`，把本项目推上去
-   （`wrangler.toml`、`schema.sql`、`src/index.js`、`README.md`）。
+   （`wrangler.toml`、`schema.sql`、`migrate-v2.sql`、`src/index.js`、`README.md`）。
 2. Cloudflare 后台 → Workers & Pages → Create → Connect to Git →
    选 `zptb-api` 仓库 → 部署。构建会自动读仓库里的 `wrangler.toml`
-   （含 D1/R2 绑定）。不需要 build 命令。
-3. 建表（只需一次）：
+   （含 D1/R2 绑定和每周备份的定时触发器）。不需要 build 命令。
+3. 建表（全新装机只需一次；线上 v1 库改跑迁移，见上节）：
    ```bash
    npx wrangler d1 execute zptb-shared --remote --file=./schema.sql
    ```
@@ -59,16 +120,16 @@ node -e "const c=require('node:crypto');const s=c.randomBytes(16);const h=c.pbkd
 ```
 
 把输出的 `salt` 和 `hash` 填进下面这条 SQL，存为 `seed-admin.sql`
-（用户名建议 `cody`，她也可以另选；`id` 用下面命令生成一个）：
+（用户名 `Cody`，和线上已建的管理员一致；`id` 用下面命令生成一个）：
 
 ```bash
 node -e "console.log(require('node:crypto').randomUUID())"
 ```
 
 ```sql
-INSERT INTO users (id, username, password_hash, salt, role, permissions, disabled, created_at)
-VALUES ('<上面生成的UUID>', 'cody', '<hash>', '<salt>', 'admin',
-  '{"warehouse":{"view":true,"edit":true,"check":true,"manage":true},"suit":{"view":true,"edit":true,"delete":true},"procurement":{"view":true,"edit":true},"admin":{"users":true}}',
+INSERT INTO users (id, username, password_hash, salt, role, duty, permissions, disabled, created_at)
+VALUES ('<上面生成的UUID>', 'Cody', '<hash>', '<salt>', 'admin', '',
+  '{"warehouse":{"view":true,"add":true,"edit":true,"check":true,"inbound":true,"export":true,"manage":true},"suit":{"view":true,"create":true,"edit":true,"export":true},"procurement":{"view":true,"create":true,"edit":true,"export":true},"admin":{"users":true,"permissions":true,"approveDelete":true,"clear":true}}',
   0, 1796256000000);
 ```
 
@@ -84,12 +145,14 @@ npx wrangler d1 execute zptb-shared --remote --file=./seed-admin.sql
 | 人 | 角色 | 说明 |
 | --- | --- | --- |
 | 李雨洋 | admin（唯一管理员） | 管账号、看所有数据 |
-| 程序员 | staff | 三个网站都能用，看和改共享数据 |
-| 老板（她爸爸） | staff | 同上 |
-| 国内外文员 | staff | 同上（可能有好几个人，随时加） |
-| 采购 | staff | 同上 |
+| 程序员 | staff | 预设仅查看三个网站（可改） |
+| 老板（她爸爸） | staff | 预设仅查看三个网站（可改） |
+| 国内外文员 | staff | 预设：仓库、西装可看可改，采购仅看（可能有好几个人，随时加） |
+| 采购 | staff | 预设：采购可看可改，仓库可看可查货（可能有好几个人，随时加） |
 
-角色在建号时选，之后可以改（见管理接口）。安全规则：
+角色在建号时选，之后可以改（见管理接口）。每个 staff 的权限是
+按账号单独设的：建号时按 `duty` 预设填好，管理员之后可以逐项改，
+不是所有 staff 都一样。安全规则：
 **不能停用或降级最后一个管理员**（至少留一个 admin），接口里有检查；
 管理员也不能停用/降级自己。
 
@@ -97,36 +160,97 @@ npx wrangler d1 execute zptb-shared --remote --file=./seed-admin.sql
 
 ```json
 {
-  "warehouse":   { "view": true, "edit": true, "check": false, "manage": false },
-  "suit":        { "view": true, "edit": true, "delete": false },
-  "procurement": { "view": true, "edit": true },
-  "admin":       { "users": false }
+  "warehouse":   { "view": true, "add": true, "edit": true, "check": false, "inbound": false, "export": true, "manage": false },
+  "suit":        { "view": true, "create": true, "edit": true, "export": true },
+  "procurement": { "view": true, "create": true, "edit": true, "export": true },
+  "admin":       { "users": false, "permissions": false, "approveDelete": false, "clear": false }
 }
 ```
+
+上面是 **staff 默认值**。admin 的默认值是同一形状、全部为 `true`。
 
 含义：
 
 | 权限 | 意思 |
 | --- | --- |
-| `view` | 能打开这个网站、看数据 |
-| `edit` | 能新建和改数据 |
-| `check` | 仓库的查货 / 一键入库 |
-| `delete` | 西装的删单 / 删除全部订单 |
-| `manage` | 进设置：改分类、导入、删数据 |
-| `admin.users` | 管账号和权限（管理接口也要求 role=admin） |
+| `view` | 能打开这个网站、看数据（pull 只返回有 view 的表） |
+| `add` | 仓库：新建一次盘点（`warehouse_sessions` 新行） |
+| `edit` | 改已有的行（仓库盘点、西装订单、采购单的旧行） |
+| `create` | 西装 / 采购：新建一行 |
+| `check` | 仓库的查货记录（`warehouse_checks`，`kind` 不是 `domestic` 的行） |
+| `inbound` | 仓库的国内货入库记录（`warehouse_checks` 里 `kind` 为 `domestic` 的行） |
+| `export` | 导出（前端控制，服务端接口不校验——导出用的是已 pull 到本机的数据） |
+| `manage` | 进设置：改分类、导入、删数据（前端控制，见下） |
+| `admin.users` | 管账号（目前仅作记录，没有接口校验它；用户管理接口只要求角色是 admin） |
+| `admin.permissions` | 管权限（同上，仅作记录） |
+| `admin.approveDelete` | 批准 / 驳回删除申请（接口校验） |
+| `admin.clear` | 一键清空（接口校验） |
 
-默认值：
+**admin 一律全 true**：只要 `role=admin`，服务端就不看存着的
+permissions JSON，直接按全部权限处理。所以 v1 形状的旧 JSON、
+缺键的 JSON 都不影响管理员。非 admin 用户按存着的 JSON 解析，
+缺的键按 staff 默认值补。
 
-- **admin**：全部为 `true`。
-- **staff**：`view` + `edit` 为 `true`，`check` / `delete` / `manage` /
-  `admin.users` 为 `false`。李雨洋建号时可以逐项改。
+建号 / 改权限时，传来的 permissions 只覆盖形状里有的键、且只接受
+布尔值，未知键和非布尔值忽略；不传 permissions 时按新角色的默认值
+（改角色又不传 permissions 时，权限重置为新角色的默认值）。
 
 **权限在服务端每个业务接口上都校验，没权限返回 403**——不能只靠
-前端隐藏按钮。`GET /api/auth/me` 会返回当前用户的 permissions，
-前端按它隐藏/禁用没权限的功能。
+前端隐藏按钮。`export`、`manage`、`admin.users`、`admin.permissions`
+这四个键例外：v2 没有任何接口校验它们，只由前端按权限隐藏/禁用
+对应功能（导出、设置页、用户管理入口）。服务端真正校验的是
+`view` / `add` / `edit` / `create` / `check` / `inbound`，以及
+`admin.approveDelete` 和 `admin.clear`。
 
 角色改了、权限改了、账号停用了，立即生效（每次请求都重读用户行，
 已发出的 token 也一样）。停用账号会立刻删掉该用户全部会话。
+
+### sync/push 按行校验
+
+`table` 只能是 `warehouse_sessions`、`warehouse_checks`、
+`suit_orders`、`purchase_orders`。每条改动按表、按新旧、按记录种类
+校验，新行指服务端还没有这个 id，旧行指服务端已有这个 id：
+
+| 表 | 新行 | 旧行（改） |
+| --- | --- | --- |
+| `warehouse_sessions`（一次盘点） | `warehouse.add` | `warehouse.edit` |
+| `warehouse_checks`（查货 / 入库记录） | `kind` 为 `domestic` 要 `warehouse.inbound`，否则要 `warehouse.check` | 同左（新旧不分，都按 `kind`） |
+| `suit_orders`（西装订单） | `suit.create` | `suit.edit` |
+| `purchase_orders`（采购单） | `procurement.create` | `procurement.edit` |
+
+其中一条没权限，整个 push 返回 403，客户端修正后重推。
+
+**删除不走 push**：`deleted=1` 的改动，非 admin 一律 403，
+删除只能走删除申请（见“删除申请流程”）；admin 推 `deleted=1`
+仍可直接删除（一般也建议走审批流程，留记录）。
+
+### 照片权限
+
+- 上传 `POST /api/photos`：对应网站的 `add`/`create` 或 `edit`
+  任一即可（能新建行的可以给新行贴照片，只能改旧行的可以给旧行贴照片）。
+  仓库认 `warehouse.add` 或 `warehouse.edit`；西装认 `suit.create`
+  或 `suit.edit`；采购认 `procurement.create` 或 `procurement.edit`。
+- 查看 `GET /api/photos/<key>?site=<站名>`：对应网站的 `view`。
+
+## 职责（duty）与权限预设
+
+`duty` 是 `users` 表里的一个自由文本标签（最长 64 个字符），如
+文员 / 采购 / 程序员 / 老板，也可以自定义；建号时填，之后可以改。
+它本身不产生任何权限，**预设只在工作台前端起作用**：建号时选了
+duty，前端按下面的预设把权限表单填好；API 只存 `duty` 和传来的
+`permissions`，不会按 duty 推导权限。
+
+注意：如果建号时没传 `permissions`，API 用的是角色默认值
+（staff 默认，见上节），不是 duty 预设——前端要把预设值真正传给
+`POST /api/admin/users` 才生效。预设只是建议值，管理员建号时可以
+逐项改。
+
+| duty | 预设（只列为 true 的键，其余均为 false） |
+| --- | --- |
+| 文员 | 仓库 `view`、`add`、`edit`、`export`；西装 `view`、`create`、`edit`、`export`；采购 `view` |
+| 采购 | 采购 `view`、`create`、`edit`、`export`；仓库 `view`、`check`；西装不给 |
+| 老板 | 三个网站都只有 `view` |
+| 程序员 | 三个网站都只有 `view` |
 
 ## 登录流程（SSO，经工作台）
 
@@ -153,15 +277,121 @@ npx wrangler d1 execute zptb-shared --remote --file=./seed-admin.sql
   换 token；换失败 → 回工作台登录。
 - 同步：打开应用时、每次保存后（防抖 ~2 秒）、网络恢复时、手动“同步”
   按钮（显示上次同步时间和待同步条数）。
-  - Push：`POST /api/sync/push`，body 是本地 `updated_at > last_sync` 的行。
+  - Push：`POST /api/sync/push`，body 是本地 `updated_at > last_sync` 的行，
+    按上节的规则校验权限；删行不要经 push 推，改提删除申请。
   - Pull：`GET /api/sync/pull?since=<last_sync>`，保存服务端返回的
     `server_time` 作为新的 `last_sync`。
-  - 首次接入：把本机现有数据全量 push 一次（对服务端来说都是新行）。
+  - 首次接入：把本机现有数据全量 push 一次（对服务端来说都是新行，
+    要新建权限：仓库 `add`、西装 `create`、采购 `create`，查货要
+    `check` / `inbound`；只有查看权限的账号推不上去）。
 - 照片：上传 `POST /api/photos`（带 `X-Photo-Site` 和 `X-Photo-Id`
-  头，body 是图片原字节）；查看 `GET /api/photos/<key>?site=<站名>`。
+  头，body 是图片原字节，需要对应站的 `add`/`create` 或 `edit` 权限）；
+  查看 `GET /api/photos/<key>?site=<站名>`（需要 `view`）。
   照片先压缩再传（沿用各站现有逻辑），离线时留在本机排队。
 - 工作台：登录页、按 view 权限过滤卡片、管理员的“用户管理”入口
-  （调 admin 接口：建号、改角色/权限/密码、停用/启用）。
+  （调 admin 接口：建号、改角色 / duty / 权限 / 密码、停用/启用，
+  以及删除申请审批、操作记录、一键清空、备份下载）。
+
+## 采购单可见范围（visible_to）
+
+采购单存在 `purchase_orders` 的 `data` 里，`data.visible_to` 可以
+指定这张单给谁看：
+
+- `visible_to` 是用户 id 的数组，或 `["*"]` 表示所有人可见；
+- 不填、或填的不是数组时，默认 `["*"]`（所有人可见）；
+- 由上传这张单的人在同步时定（采购员在采购站同步时选这张单给谁看，
+  默认全部人）。
+
+pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求者的
+用户 id、或请求者是 admin 时才返回；返回的 `data` 原样不动，
+`visible_to` 字段保留在里面。其他三张表没有这个过滤。
+
+注意：服务端在 push 时不校验 `visible_to` 的内容——填错（比如
+`[]`）的后果是除了 admin 谁也看不到这张单；上传前请前端校验。
+可见范围只影响 pull，不影响这张单本身的存储和备份。
+
+## 删除申请流程
+
+用户不能直接删服务端的行，流程是“申请 → 管理员批准/驳回”：
+
+1. 用户申请：`POST /api/delete-requests`，body
+   `{table, row_id, reason?}`。任何登录用户都可以申请，不限于
+   自己建的行。`table` 只能是四个业务表之一；`reason` 可不填，
+   最长 500 字符；同一行同时只能有一个待处理的申请（重复申请返回
+   400 `request_pending`）；行不存在、或已经被删除，返回 404
+   `row_not_found`。成功返回 201 `{request}`。
+2. 管理员查看：`GET /api/admin/delete-requests`，待处理的排在前面，
+   再按创建时间倒序。
+3. 管理员批准：`POST /api/admin/delete-requests/:id/approve`。
+   服务端把目标行打上 `deleted=1`（同时更新 `updated_at` /
+   `updated_by`），下次 pull 各设备收到墓碑行、删掉本地行。
+   申请状态变成 `approved`。批准时行已经被删了也不报错，
+   照样批准（行保持 `deleted=1`）。
+4. 管理员驳回：`POST /api/admin/delete-requests/:id/reject`，
+   行不动，申请状态变成 `rejected`。
+
+批准 / 驳回都要 `admin.approveDelete` 权限（admin 默认有）。
+已经决定过的申请再批准/驳回返回 400 `not_pending`，申请不存在
+返回 404 `not_found`。申请的创建、批准、驳回都会记进操作记录。
+
+## 一键清空
+
+`POST /api/admin/clear`，body `{scope, confirm: true}`，需要
+`admin.clear` 权限（admin 默认有）。
+
+- `scope`：`all`（全部业务数据）| `warehouse`（盘点 + 查货）|
+  `suit`（西装订单）| `procurement`（采购单）。
+- `confirm` 必须传 `true`，否则返回 400 `confirm_required`；
+  `scope` 非法返回 400 `invalid_request`。
+- 执行效果：把范围内所有行的 `deleted` 置为 1（同时更新
+  `updated_at` / `updated_by`），下次 pull 各设备收到墓碑行、
+  删掉本地行。返回 `{cleared: {<表名>: <行数>}}`（每张表的行数）。
+- R2 照片尽力清理：服务端从被清空的行里找出 `photos/` 开头的
+  key 并删除，失败不影响清空结果（个别孤儿照片可能残留）。
+- **只清业务数据**：永远不动 `users`、`sessions`、`auth_codes`、
+  `delete_requests`、`audit_log`。清空本身会记进操作记录。
+
+## 操作记录（audit log，操作记录）
+
+每次写操作都会记一条，存在 `audit_log` 表，管理员可查。
+每条记录：`id`、`user_id`、`username`、`action`、`table_name`、
+`row_id`、`detail`、`created_at`。
+
+记什么：
+
+| action | 什么时候记 | detail |
+| --- | --- | --- |
+| `push` | 每次 push 的每一条改动（各记一条） | `<表名>:<行id>` |
+| `delete_request_create` | 用户提删除申请 | 申请 id |
+| `delete_request_approve` | 管理员批准删除申请 | 申请 id |
+| `delete_request_reject` | 管理员驳回删除申请 | 申请 id |
+| `clear` | 一键清空 | `<scope>:<每张表的行数 JSON>` |
+| `user_create` | 管理员建号 | 新用户名 |
+| `user_patch` | 管理员改号（角色 / duty / 权限 / 密码 / 停用） | 用户名 |
+
+不记的：登录/登出、pull、照片上传/下载、一次性 code 的签发/兑换、
+备份下载。记日志是尽力而为：写日志失败不会让本来成功的操作失败。
+
+查询：`GET /api/admin/audit-log?limit=100&offset=0`（admin 才能查），
+最新在前。`limit` 默认 100，限制在 1–200 之间；`offset` 默认 0。
+返回 `{entries: [...], total: <总条数>}`。
+
+## 备份
+
+两份备份，都是同一份导出内容（`{exported_at, tables}`）：
+
+- **每周自动备份**：`wrangler.toml` 的 `[triggers]` 里配了
+  `crons = ["0 2 * * 0"]`，每周日 02:00 UTC 自动跑，把全库快照写进
+  R2（`zptbphotos` 桶，和照片同一个桶），路径是
+  `backups/<YYYY-MM-DD>/tables.json`（日期是 UTC 日期）。
+- **手动下载**：`GET /api/admin/backup`（admin 才能下），直接返回
+  同样的 JSON。
+
+导出内容：`users`（不含 `password_hash` / `salt`，含 `duty` 和
+`permissions`）、四个业务表（全部行，包括 `deleted=1` 的墓碑行）、
+`delete_requests`、`audit_log`。定时备份失败不会告警（静默跳过），
+想确认有没有备上，去 R2 看当天 `backups/<日期>/tables.json`
+在不在。
 
 ## API 契约
 
@@ -182,40 +412,34 @@ CORS：允许
 | 方法与路径 | 权限 | 请求 / 响应 |
 | --- | --- | --- |
 | `GET /api/health` | 无 | → `{ok:true}` |
-| `POST /api/auth/login` | 无 | `{username,password}` → `{token, user:{id,username,role,permissions}}`；错了返回 401 `invalid_credentials`（不区分是账号错、停用还是密码错） |
+| `POST /api/auth/login` | 无 | `{username,password}` → `{token, user:{id,username,role,duty,permissions}}`；错了返回 401 `invalid_credentials`（不区分是账号错、停用还是密码错） |
 | `POST /api/auth/logout` | 登录 | → `{ok:true}`，删掉本次会话 |
-| `GET /api/auth/me` | 登录 | → `{user:{id,username,role,disabled,permissions,created_at}}` |
+| `GET /api/auth/me` | 登录 | → `{user:{id,username,role,duty,disabled,permissions,created_at}}` |
 | `POST /api/auth/code` | 登录 | → `{code, expires_at}`；5 分钟有效，一次性，每人同时只留一个 |
 | `POST /api/auth/exchange` | 无（凭 code） | `{code}` → `{token, user}`；code 用过/过期返回 401 |
-| `POST /api/sync/push` | 按每条改动校验（见下） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied}`；服务端统一打 `updated_at`；超过 50 条自动分块 |
-| `GET /api/sync/pull?since=<ms>` | 按 view 权限过滤 | → `{rows:[{table,id,data,updated_at,deleted,updated_by}], server_time}`；含 `deleted=1` 的墓碑行，客户端据此删本地行 |
-| `POST /api/photos` | 对应站的 edit | 请求头 `X-Photo-Site: warehouse\|suit\|procurement`、`X-Photo-Id: <客户端UUID>`，body 是图片字节 → `{key}`；key 形如 `photos/<photoId>/<时间戳>.jpg` |
-| `GET /api/photos/<key>?site=<站名>` | 对应站的 view | → 图片字节（`image/jpeg`），没有返回 404 |
-| `POST /api/admin/users` | admin + `admin.users` | `{username,password,role?,permissions?}` → `201 {user}`；用户名重复返回 400 `username_taken`；密码最短 6 位 |
-| `GET /api/admin/users` | admin + `admin.users` | → `{users:[{id,username,role,disabled,permissions,created_at}]}`，绝不含密码哈希 |
-| `PATCH /api/admin/users/:id` | admin + `admin.users` | `{role?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
-
-`sync/push` 的 `table` 只能是
-`warehouse_sessions`、`warehouse_checks`、`suit_orders`、`purchase_orders`，
-每条改动按表校验权限：
-
-| 表 | 新建/改 | 删除（deleted=1） |
-| --- | --- | --- |
-| `warehouse_sessions`（一次盘点） | `warehouse.edit` | `warehouse.manage` |
-| `warehouse_checks`（查货/入库记录） | `warehouse.check` | `warehouse.manage` |
-| `suit_orders`（西装订单） | `suit.edit` | `suit.delete` |
-| `purchase_orders`（采购单） | `procurement.edit` | `procurement.edit` |
-
-其中一条没权限，整个 push 返回 403，客户端修正后重推。
-`sync/pull` 只返回用户有 view 权限的表的数据。
+| `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推 |
+| `GET /api/sync/pull?since=<ms>` | 按 view 权限过滤各表，采购单再按 `visible_to` 过滤 | → `{rows:[{table,id,data,updated_at,deleted,updated_by}], server_time}`；含 `deleted=1` 的墓碑行，客户端据此删本地行 |
+| `POST /api/photos` | 对应站的 `add`/`create` 或 `edit` 任一 | 请求头 `X-Photo-Site: warehouse\|suit\|procurement`、`X-Photo-Id: <客户端UUID>`，body 是图片字节 → `{key}`；key 形如 `photos/<photoId>/<时间戳>.jpg` |
+| `GET /api/photos/<key>?site=<站名>` | 对应站的 `view` | → 图片字节（`image/jpeg`），没有返回 404 |
+| `POST /api/delete-requests` | 登录（任何用户） | `{table, row_id, reason?}` → `201 {request}`；重复申请 400 `request_pending`，行不存在/已删 404 `row_not_found` |
+| `GET /api/admin/delete-requests` | admin | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
+| `POST /api/admin/delete-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；目标行打上 `deleted=1`，申请变 `approved`；已决定过返回 400 `not_pending` |
+| `POST /api/admin/delete-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；行不动，申请变 `rejected`；已决定过返回 400 `not_pending` |
+| `POST /api/admin/users` | admin | `{username,password,role?,duty?,permissions?}` → `201 {user}`；用户名重复返回 400 `username_taken`；密码最短 6 位；`duty` 最长 64 字符；不传 `permissions` 时按角色默认值 |
+| `GET /api/admin/users` | admin | → `{users:[{id,username,role,duty,disabled,permissions,created_at}]}`，绝不含密码哈希 |
+| `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
+| `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
+| `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
+| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log}}`；用户不含密码哈希和盐 |
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `wrangler.toml` | Worker 名 `zptb-api`，D1 绑定 `DB`（zptb-shared）、R2 绑定 `PHOTOS`（zptbphotos） |
-| `schema.sql` | 建表：`users`、`sessions`、`auth_codes` + 四个业务表 |
-| `src/index.js` | 全部路由、鉴权、权限校验、同步、照片 |
+| `wrangler.toml` | Worker 名 `zptb-api`，D1 绑定 `DB`（zptb-shared）、R2 绑定 `PHOTOS`（zptbphotos），`[triggers]` 每周日 02:00 UTC 自动备份 |
+| `schema.sql` | v2 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
+| `migrate-v2.sql` | v1 → v2 迁移：给 `users` 加 `duty` 列，新建 `delete_requests` 和 `audit_log`。只对线上 v1 库跑一次 |
+| `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份 |
 | `README.md` | 本文件 |
 
 ## 注意事项
@@ -232,4 +456,5 @@ CORS：允许
   （Enterprise + ICP），超出本项目范围。
 - D1 免费额度：每天读 500 万行、写 10 万行、存 5GB；R2 免费额度：
   每月 10GB 存储、100 万次写、1000 万次读。几个人用离上限还差两个
-  数量级。定期跑 `wrangler d1 export` 备份，不要依赖 Time Travel。
+  数量级。备份现在由每周定时任务自动写 R2，管理员也可以随时手动下载
+  （见“备份”），不用再定期跑 `wrangler d1 export`。

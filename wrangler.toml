@@ -18,3 +18,8 @@ database_id = "400fb696-67aa-479c-a3c8-be95b2411847"
 [[r2_buckets]]
 binding = "PHOTOS"
 bucket_name = "zptbphotos"
+
+# Weekly scheduled backup (v2): every Sunday 02:00 UTC the Worker
+# snapshots the D1 business tables into the R2 bucket.
+[triggers]
+crons = ["0 2 * * 0"]
