@@ -1,0 +1,20 @@
+name = "zptb-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Shared backend for the three ZPTB static sites:
+#   zptb-warehouse / zptb-suit / zptb-cai-gou
+# The three sites stay static Workers; they call this Worker over HTTPS.
+# D1 database and R2 bucket must already exist in the same Cloudflare
+# account before the first deploy (see README.md).
+# No secrets in this file or in git: session signing uses only the
+# per-user salts and random tokens stored in D1.
+
+[[d1_databases]]
+binding = "DB"
+database_name = "zptb-shared"
+database_id = "400fb696-67aa-479c-a3c8-be95b2411847"
+
+[[r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "zptbphotos"
