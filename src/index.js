@@ -419,6 +419,29 @@ async function handleMe(req, env, user) {
   return json({ user: safe }, 200, req);
 }
 
+// Any logged-in user may list the accounts — id, username, duty and
+// role only, never password_hash or salt — so a procurement user can
+// pick specific people for per-PO visibility (visible_to stores user
+// ids) and anyone can see who the accounts are. Disabled accounts are
+// excluded.
+async function handleListUsers(req, env, user) {
+  const res = await env.DB.prepare(
+    'SELECT id, username, duty, role FROM users WHERE disabled = 0 ORDER BY username ASC',
+  ).all();
+  return json(
+    {
+      users: (res.results || []).map((r) => ({
+        id: r.id,
+        username: r.username,
+        duty: r.duty || '',
+        role: r.role,
+      })),
+    },
+    200,
+    req,
+  );
+}
+
 // Hub mints a one-time code after login, then redirects to a site as
 // ?code=... ; the site exchanges it for a real token.
 async function handleMintCode(req, env, user) {
@@ -999,6 +1022,9 @@ export default {
       }
       if (path === '/api/auth/me' && method === 'GET') {
         return await handleMe(request, env, user);
+      }
+      if (path === '/api/users' && method === 'GET') {
+        return await handleListUsers(request, env, user);
       }
       if (path === '/api/auth/code' && method === 'POST') {
         return await handleMintCode(request, env, user);

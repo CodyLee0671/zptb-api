@@ -415,6 +415,7 @@ CORS：允许
 | `POST /api/auth/login` | 无 | `{username,password}` → `{token, user:{id,username,role,duty,permissions}}`；错了返回 401 `invalid_credentials`（不区分是账号错、停用还是密码错） |
 | `POST /api/auth/logout` | 登录 | → `{ok:true}`，删掉本次会话 |
 | `GET /api/auth/me` | 登录 | → `{user:{id,username,role,duty,disabled,permissions,created_at}}` |
+| `GET /api/users` | 登录 | → `{users:[{id,username,duty,role}]}`，只含未停用账号，按用户名排序；绝不含密码哈希和盐，供采购选采购单可见人、所有人看账号列表用 |
 | `POST /api/auth/code` | 登录 | → `{code, expires_at}`；5 分钟有效，一次性，每人同时只留一个 |
 | `POST /api/auth/exchange` | 无（凭 code） | `{code}` → `{token, user}`；code 用过/过期返回 401 |
 | `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推 |
