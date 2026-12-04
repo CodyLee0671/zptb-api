@@ -727,6 +727,14 @@ async function buildExport(db) {
   }
   const drRes = await db.prepare('SELECT * FROM delete_requests').all();
   tables.delete_requests = drRes.results || [];
+  // v6: data-edit requests, so a restore keeps pending approvals and
+  // the decided history. Guarded like the v4/v5 tables above.
+  try {
+    const erRes = await db.prepare('SELECT * FROM edit_requests').all();
+    tables.edit_requests = erRes.results || [];
+  } catch {
+    tables.edit_requests = [];
+  }
   const alRes = await db.prepare('SELECT * FROM audit_log').all();
   tables.audit_log = alRes.results || [];
   // v4: low-stock settings and per-episode alert state, so a restore
@@ -1544,6 +1552,106 @@ async function handleAdminPatchUser(req, env, user, targetId) {
   return json({ user: publicUser(updated) }, 200, req);
 }
 
+// ---------- edit requests (v6) ----------
+
+// Which item fields a data-edit request may change. The warehouse
+// code itself is never editable through this flow (the site shows it
+// read-only); identity fields (colour/size/composition/...) may
+// change, in which case approve refreshes the v5 code registry key
+// so a later push does not mistake the edited goods for different
+// goods sharing the code and rename it.
+const EDITABLE_FIELDS = ['value', 'color', 'size', 'composition', 'remark'];
+const EDIT_FIELD_ALIASES = { qty: 'value', quantity: 'value', remarks: 'remark' };
+
+// Validate + normalise a client-supplied changes object. Returns the
+// normalised object, or null when it is missing, empty, or carries an
+// unknown field or a bad value. Quantity accepts a number or a numeric
+// string and must be finite and >= 0; text fields are capped so a bad
+// client cannot store junk.
+function normalizeEditChanges(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const out = {};
+  for (const [rawKey, rawVal] of Object.entries(input)) {
+    const key = EDIT_FIELD_ALIASES[rawKey] || rawKey;
+    if (!EDITABLE_FIELDS.includes(key)) return null;
+    if (key === 'value') {
+      const n =
+        typeof rawVal === 'number'
+          ? rawVal
+          : typeof rawVal === 'string' && rawVal.trim() !== ''
+            ? Number(rawVal)
+            : NaN;
+      if (!Number.isFinite(n) || n < 0) return null;
+      out.value = n;
+    } else {
+      if (typeof rawVal !== 'string') return null;
+      const max = key === 'remark' ? 500 : key === 'composition' ? 200 : 100;
+      if (rawVal.length > max) return null;
+      out[key] = rawVal;
+    }
+  }
+  if (Object.keys(out).length === 0) return null;
+  return out;
+}
+
+// Find the warehouse session holding the item with this code, newest
+// first — the same "latest wins" order as collectLatestStock (by count
+// date, then by server time), so an edit always lands on the record
+// the goods lookup actually displays. Returns
+// { sessionId, data, item } or null when no live session holds the code.
+async function findLatestSessionWithCode(db, code) {
+  const res = await db
+    .prepare('SELECT id, data, updated_at FROM warehouse_sessions WHERE deleted = 0')
+    .all();
+  const rows = [];
+  for (const r of res.results || []) {
+    let data = null;
+    try {
+      data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    } catch {
+      // ignore rows with unparseable data
+    }
+    if (data && Array.isArray(data.items)) rows.push({ id: r.id, data, updated_at: r.updated_at });
+  }
+  rows.sort((a, b) => {
+    const da = String((a.data && a.data.date) || '');
+    const dbd = String((b.data && b.data.date) || '');
+    if (dbd !== da) return dbd < da ? -1 : 1;
+    return b.updated_at - a.updated_at;
+  });
+  const want = code.trim().toLowerCase();
+  for (const row of rows) {
+    const item = row.data.items.find(
+      (it) =>
+        it &&
+        typeof it === 'object' &&
+        typeof it.code === 'string' &&
+        it.code.trim().toLowerCase() === want,
+    );
+    if (item) return { sessionId: row.id, data: row.data, item };
+  }
+  return null;
+}
+
+// An edit_requests row with old_values / new_values parsed into
+// objects (they are stored as JSON text, like the session data).
+function publicEditRequest(row) {
+  if (!row) return row;
+  let oldValues = {};
+  let newValues = {};
+  try {
+    oldValues = JSON.parse(row.old_values || '{}');
+  } catch {
+    oldValues = {};
+  }
+  try {
+    newValues = JSON.parse(row.new_values || '{}');
+  } catch {
+    newValues = {};
+  }
+  return { ...row, old_values: oldValues, new_values: newValues };
+}
+
 // ---------- delete requests ----------
 
 // Any logged-in user may ask for a row to be deleted; only an admin
@@ -1693,6 +1801,235 @@ async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
     link: tableLink(request.table_name),
   });
   return json({ request: updated }, 200, req);
+}
+
+// ---------- edit requests (v6) ----------
+
+// A clerk asks to change a warehouse item's data (quantity / colour /
+// size / composition / remark) in 货物查询; an admin approves or
+// rejects it in the hub, like delete requests. Same protocol shape as
+// delete requests (201 {request}, 409 request_pending, 404
+// row_not_found), except creating needs warehouse.edit and the
+// duplicate-pending answer is 409, not 400.
+async function handleEditRequestCreate(req, env, user) {
+  if (!hasPerm(user.permissions, 'warehouse', 'edit')) {
+    throw new HttpError(403, 'forbidden');
+  }
+  const body = await readJson(req);
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  if (!code || code.length > 64) throw new HttpError(400, 'invalid_request');
+  const changes = normalizeEditChanges(body.changes);
+  if (!changes) throw new HttpError(400, 'invalid_request');
+  const reason = body.reason === undefined ? '' : body.reason;
+  if (typeof reason !== 'string' || reason.length > 500) {
+    throw new HttpError(400, 'invalid_request');
+  }
+  const sessionId =
+    typeof body.session_id === 'string' && body.session_id ? body.session_id : null;
+  // The item must exist in the server's warehouse data. The edit
+  // always lands on the latest session holding the code (see
+  // findLatestSessionWithCode); a supplied session_id is only a hint
+  // and must at least hold the code, otherwise the client's premise
+  // is wrong.
+  const found = await findLatestSessionWithCode(env.DB, code);
+  if (!found) throw new HttpError(404, 'row_not_found');
+  if (sessionId) {
+    const hinted = await env.DB.prepare(
+      'SELECT id, data FROM warehouse_sessions WHERE id = ? AND deleted = 0',
+    )
+      .bind(sessionId)
+      .first();
+    let hintHasCode = false;
+    if (hinted) {
+      try {
+        const d = typeof hinted.data === 'string' ? JSON.parse(hinted.data) : hinted.data;
+        hintHasCode =
+          Array.isArray(d.items) &&
+          d.items.some(
+            (it) =>
+              it &&
+              typeof it === 'object' &&
+              typeof it.code === 'string' &&
+              it.code.trim().toLowerCase() === code.toLowerCase(),
+          );
+      } catch {
+        hintHasCode = false;
+      }
+    }
+    if (!hintHasCode) throw new HttpError(404, 'row_not_found');
+  }
+  const pending = await env.DB.prepare(
+    "SELECT id FROM edit_requests WHERE code = ? AND status = 'pending'",
+  )
+    .bind(code)
+    .first();
+  if (pending) throw new HttpError(409, 'request_pending');
+  // Old values are snapshotted server-side from the stored item, so
+  // the record never depends on what the client claims they were.
+  const oldValues = {};
+  for (const key of Object.keys(changes)) {
+    if (key === 'value') {
+      const n = parseFloat(found.item.value);
+      oldValues.value = Number.isFinite(n) ? n : null;
+    } else {
+      oldValues[key] =
+        typeof found.item[key] === 'string' ? found.item[key] : (found.item[key] ?? null);
+    }
+  }
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    'INSERT INTO edit_requests (id, code, session_id, old_values, new_values, requested_by, requested_by_name, reason, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+  )
+    .bind(
+      id,
+      code,
+      found.sessionId,
+      JSON.stringify(oldValues),
+      JSON.stringify(changes),
+      user.id,
+      user.username,
+      reason,
+      'pending',
+      now,
+    )
+    .run();
+  const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+    .bind(id)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'edit_request_create',
+    tableName: 'warehouse_sessions',
+    rowId: found.sessionId,
+    detail: id,
+  });
+  // Notify all admins (v3 pattern): an edit request is waiting for review.
+  const notifyBody = reason
+    ? `${user.username} 申请修改货号 ${code} 的数据，原因：${reason}`
+    : `${user.username} 申请修改货号 ${code} 的数据`;
+  await notifyAdmins(env.DB, {
+    type: 'edit_request',
+    title: '有新的修改申请',
+    body: notifyBody,
+    link: 'admin-edit-requests',
+  });
+  return json({ request: publicEditRequest(request) }, 201, req);
+}
+
+// List edit requests, pending first, then newest first. Admins and
+// users with warehouse.manage may read it (the hub approval page and
+// the warehouse manage view); a plain clerk tracks their own request
+// from the create response.
+async function handleListEditRequests(req, env, user) {
+  if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'manage')) {
+    throw new HttpError(403, 'forbidden');
+  }
+  const res = await env.DB.prepare(
+    "SELECT * FROM edit_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC",
+  ).all();
+  return json({ requests: (res.results || []).map(publicEditRequest) }, 200, req);
+}
+
+async function handleAdminApproveEditRequest(req, env, user, requestId) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
+  const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const changes = publicEditRequest(request).new_values;
+  const found = await findLatestSessionWithCode(env.DB, request.code);
+  if (!found) throw new HttpError(404, 'row_not_found');
+  // Apply the approved values to the stored item. Only the whitelisted
+  // fields can ever be in new_values (enforced at creation), so the
+  // code and every other field are untouched.
+  for (const [key, value] of Object.entries(changes)) found.item[key] = value;
+  const now = Date.now();
+  await env.DB.prepare(
+    'UPDATE warehouse_sessions SET data = ?, updated_at = ?, updated_by = ? WHERE id = ?',
+  )
+    .bind(JSON.stringify(found.data), now, user.id, found.sessionId)
+    .run();
+  // The code keeps its number, but an identity field (colour / size /
+  // composition / ...) may have changed: refresh the v5 code registry
+  // key so a later push does not mistake the edited goods for
+  // different goods sharing the code and rename it. Best-effort: a
+  // registry failure must never fail an already-applied approval.
+  try {
+    const newKey = itemKeyForServer(found.item);
+    await env.DB.prepare('UPDATE codes SET item_key = ?, updated_at = ? WHERE code = ?')
+      .bind(newKey, now, request.code)
+      .run();
+  } catch {
+    // ignore: the registry heals itself on the next push
+  }
+  await env.DB.prepare(
+    "UPDATE edit_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
+  )
+    .bind(user.id, now, requestId)
+    .run();
+  const updated = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'edit_request_approve',
+    tableName: 'warehouse_sessions',
+    rowId: found.sessionId,
+    detail: requestId,
+  });
+  // Notify the requester (v3 pattern).
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'edit_decision',
+    title: '修改申请已通过',
+    body: `你申请修改货号 ${request.code} 的数据已通过。`,
+    link: 'warehouse',
+  });
+  // A quantity change can move the item across its low-stock
+  // threshold; re-evaluate like a push does. Best-effort, never throws.
+  await evaluateLowStock(env.DB, {});
+  return json({ request: publicEditRequest(updated) }, 200, req);
+}
+
+async function handleAdminRejectEditRequest(req, env, user, requestId) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
+  const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE edit_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ?",
+  )
+    .bind(user.id, now, requestId)
+    .run();
+  const updated = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+    .bind(requestId)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'edit_request_reject',
+    tableName: 'warehouse_sessions',
+    rowId: request.session_id,
+    detail: requestId,
+  });
+  // Notify the requester (v3 pattern).
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'edit_decision',
+    title: '修改申请被驳回',
+    body: `你申请修改货号 ${request.code} 的数据已被驳回。`,
+    link: 'warehouse',
+  });
+  return json({ request: publicEditRequest(updated) }, 200, req);
 }
 
 // ---------- admin: audit log / clear / backup ----------
@@ -2032,6 +2369,30 @@ export default {
           env,
           user,
           decodeURIComponent(rejectMatch[1]),
+        );
+      }
+      if (path === '/api/edit-requests' && method === 'POST') {
+        return await handleEditRequestCreate(request, env, user);
+      }
+      if (path === '/api/edit-requests' && method === 'GET') {
+        return await handleListEditRequests(request, env, user);
+      }
+      const approveEditMatch = /^\/api\/edit-requests\/([^/]+)\/approve$/.exec(path);
+      if (approveEditMatch && method === 'POST') {
+        return await handleAdminApproveEditRequest(
+          request,
+          env,
+          user,
+          decodeURIComponent(approveEditMatch[1]),
+        );
+      }
+      const rejectEditMatch = /^\/api\/edit-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectEditMatch && method === 'POST') {
+        return await handleAdminRejectEditRequest(
+          request,
+          env,
+          user,
+          decodeURIComponent(rejectEditMatch[1]),
         );
       }
       if (path === '/api/admin/audit-log' && method === 'GET') {

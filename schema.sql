@@ -103,6 +103,29 @@ CREATE TABLE IF NOT EXISTS delete_requests (
 
 CREATE INDEX IF NOT EXISTS idx_delete_requests_status_created ON delete_requests(status, created_at);
 
+-- v6: data-edit requests. A clerk asks to change a warehouse item's
+-- quantity / colour / size / composition / remark in 货物查询; an
+-- admin approves or rejects it in the hub, like delete requests.
+-- The warehouse code itself can never be changed through this flow.
+CREATE TABLE IF NOT EXISTS edit_requests (
+  id TEXT PRIMARY KEY, -- server-generated UUID
+  code TEXT NOT NULL, -- warehouse code of the item to change, e.g. FG-TS-001
+  session_id TEXT, -- warehouse_sessions row id holding the item (the latest one at request time)
+  old_values TEXT NOT NULL DEFAULT '{}', -- JSON: the changed fields before the edit
+  new_values TEXT NOT NULL DEFAULT '{}', -- JSON: the changed fields after the edit
+  requested_by TEXT NOT NULL, -- user id of the requester
+  requested_by_name TEXT NOT NULL, -- username of the requester
+  reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'approved' or 'rejected'
+  created_at INTEGER NOT NULL, -- ms epoch
+  decided_by TEXT, -- user id of the deciding admin
+  decided_at INTEGER -- ms epoch
+);
+
+CREATE INDEX IF NOT EXISTS idx_edit_requests_status_created ON edit_requests(status, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_edit_requests_code_status ON edit_requests(code, status);
+
 -- v2: audit log. Append-only record of who changed what
 -- (writes, deletes, account/permission changes).
 CREATE TABLE IF NOT EXISTS audit_log (

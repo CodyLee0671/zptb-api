@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v5）
+# zptb-api — ZPTB 共享后端（v6）
 
 一个 Cloudflare Worker，给三个静态网站共用一个数据库：
 
@@ -122,6 +122,52 @@ npx wrangler d1 execute zptb-shared --remote --file=./migrate-v5.sql
 `po_stocked_in` 表，表没建好之前调它会返回 500；push 里货号注册
 是尽力而为的——表没建好时注册直接跳过，同步本身不受影响（和 v4
 时一样）。
+
+## v6 改了什么（相对 v5）
+
+- **修改数据申请**：新表 `edit_requests`，仓库站货物查询里的“申请修
+  改数据”走管理员审批，批了才生效，跟删除申请一个路子。
+  - `POST /api/edit-requests`（要 `warehouse.edit` 权限）：申请改一
+    件货的数量 / 颜色 / 码数 / 成分 / 备注，body
+    `{code, session_id?, changes, reason?}`；`changes` 里只认这五个
+    字段（`qty` / `quantity` 当数量、`remarks` 当备注），货号本身改
+    不了。旧值由服务端按库里存的货照抄，不用客户端报。货不存在返
+    回 404 `row_not_found`；同一货号已有待处理的申请返回 409
+    `request_pending`。成功返回 201 `{request}`。
+  - `GET /api/edit-requests`（admin 或 `warehouse.manage` 权限）：
+    列出申请，待处理的在前，再按创建时间倒序。
+  - `POST /api/edit-requests/:id/approve`（仅管理员，要
+    `admin.approveDelete` 权限）：把新值写进服务端存的那条盘点记
+    录（永远改最新一次盘点里该货号的那条货；`session_id` 只是提示），
+    申请变 `approved`；改了颜色/码数等身份字段时，货号注册表里的
+    身份键跟着更新，免得下次同步把改过的货当成另一种货改号；数量
+    变化会重新算一次低库存。申请不存在返回 404 `not_found`，已经
+    决定过返回 400 `not_pending`，要改的货已经不在库里返回 404
+    `row_not_found`。
+  - `POST /api/edit-requests/:id/reject`（仅管理员，要
+    `admin.approveDelete` 权限）：申请变 `rejected`，库里数据不动。
+  - 通知和删除申请同一套：新申请通知所有管理员（`edit_request`），
+    批准/驳回通知申请人（`edit_decision`）；创建、批准、驳回都记进
+    操作记录；申请也进备份导出。
+- **兼容**：v5 的数据、token、账号全部继续有效。线上 v5 库要先跑
+  `migrate-v6.sql` 迁移，再部署 v6 代码（见下节）。
+
+## 从 v5 升级到 v6（迁移，只跑一次）
+
+线上已经在跑 v5 的库（`zptb-shared`），跑迁移文件：
+
+```bash
+python3 ~/workspace/custom-connectors/custom.cloudflare/bin/d1_query.py --file=./migrate-v6.sql
+```
+
+也可以用 Cloudflare D1 API 执行同一个文件的内容。迁移只做一件事：
+新建 `edit_requests` 表及索引，不改已有数据、不删任何东西。
+
+**只跑一次**：建表/建索引都用 `IF NOT EXISTS`，重跑没事。跑之前先查表在
+不在（`SELECT name FROM sqlite_master WHERE type='table' AND name='edit_requests'`），已经在了就表示迁移已应用过。
+
+顺序：**先跑迁移，再部署 v6 代码**。v6 的修改申请接口要写
+`edit_requests` 表，表没建好之前调它会返回 500。
 
 ## v3 改了什么（相对 v2）
 
@@ -445,6 +491,38 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 已经决定过的申请再批准/驳回返回 400 `not_pending`，申请不存在
 返回 404 `not_found`。申请的创建、批准、驳回都会记进操作记录。
 
+## 修改申请流程
+
+文员在仓库站货物查询里改货的数据（数量 / 颜色 / 码数 / 成分 / 备注），
+不能直接改，要走“申请 → 管理员批准/驳回”，跟删除申请一个路子：
+
+1. 文员申请：`POST /api/edit-requests`，body
+   `{code, session_id?, changes, reason?}`，要 `warehouse.edit` 权限。
+   `code` 是要改的货的货号（货号本身改不了）；`changes` 里只认数量
+   （`value` / `qty` / `quantity`）、`color`、`size`、`composition`、
+   `remark` / `remarks` 这几个字段，其他字段传了返回 400
+   `invalid_request`；数量必须是非负数；`reason` 可不填，最长 500
+   字符；`session_id` 可不填，填了也只是提示——服务端永远改最新
+   一次盘点里该货号的那条货。旧值由服务端按库里存的货照抄进申请。
+   同一货号同时只能有一个待处理的申请（重复申请返回 409
+   `request_pending`）；货不在库里返回 404 `row_not_found`。成功返
+   回 201 `{request}`（`old_values` / `new_values` 是对象）。
+2. 管理员查看：`GET /api/edit-requests`，admin 或有
+   `warehouse.manage` 权限的人能看，待处理的排在前面，再按创建时
+   间倒序。
+3. 管理员批准：`POST /api/edit-requests/:id/approve`。服务端把新值
+   写进那条盘点记录（同时更新 `updated_at` / `updated_by`），申请
+   状态变成 `approved`；改了颜色/码数等身份字段时，货号注册表里
+   的身份键跟着更新，免得下次同步把改过的货当成另一种货改号；数
+   量变化会重新算一次低库存（跌到阈值以下按低库存设置通知）。
+4. 管理员驳回：`POST /api/edit-requests/:id/reject`，库里数据不动，
+   申请状态变成 `rejected`。
+
+批准 / 驳回都要 `admin.approveDelete` 权限（admin 默认有）。
+已经决定过的申请再批准/驳回返回 400 `not_pending`，申请不存在
+返回 404 `not_found`，要改的货已经不在库里返回 404
+`row_not_found`。申请的创建、批准、驳回都会记进操作记录。
+
 ## 一键清空
 
 `POST /api/admin/clear`，body `{scope, confirm: true}`，需要
@@ -497,11 +575,13 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | type | 什么时候写 | 给谁 | link 跳到哪 |
 | --- | --- | --- | --- |
 | `delete_request` | 有人提删除申请 | 所有管理员 | `admin-delete-requests`（删除申请审批页） |
+| `edit_request`（v6） | 有人提修改数据申请 | 所有管理员 | `admin-edit-requests`（修改申请审批页） |
 | `po_new` | 同步上传一张新采购单 | 按这张单的 `visible_to` 能看到它的人，上传者本人除外 | `warehouse-check-domestic`（查货-国内货物页） |
 | `delete_decision` | 管理员批准/驳回删除申请 | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement` |
+| `edit_decision`（v6） | 管理员批准/驳回修改数据申请 | 当初申请人 | `warehouse`（仓库货物查询页） |
 | `low_stock`（v4） | 某编码的最新数量刚跌到阈值或以下 | 按低库存设置通知的人（默认老板 + 采购），上传者本人除外 | `warehouse-lookup`（仓库货物查询页） |
 
-`body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”；低库存写“库存不足：编码（品名）仅剩 X 件，低于设定的 Y 件。”（品名、单位取自最新那次盘点里这一行的数据，没有就不写）。
+`body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；修改申请写“谁申请修改哪个货号的数据、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”或“你申请修改货号什么的数据已通过/已被驳回”；低库存写“库存不足：编码（品名）仅剩 X 件，低于设定的 Y 件。”（品名、单位取自最新那次盘点里这一行的数据，没有就不写）。
 
 注意：通知不进备份导出；删通知没有接口，旧通知留在表里（数据量很小）。
 
@@ -717,12 +797,16 @@ CORS：允许
 | `GET /api/admin/delete-requests` | admin | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
 | `POST /api/admin/delete-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；目标行打上 `deleted=1`，申请变 `approved`；已决定过返回 400 `not_pending` |
 | `POST /api/admin/delete-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；行不动，申请变 `rejected`；已决定过返回 400 `not_pending` |
+| `POST /api/edit-requests` | `warehouse.edit` | `{code, session_id?, changes, reason?}` → `201 {request}`；`changes` 只认数量/颜色/码数/成分/备注；重复申请 409 `request_pending`，货不存在 404 `row_not_found` |
+| `GET /api/edit-requests` | admin 或 `warehouse.manage` | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
+| `POST /api/edit-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；新值写进最新一次盘点里该货号的记录，申请变 `approved`；身份字段变了会同步更新货号注册表；已决定过返回 400 `not_pending`，货不在库里返回 404 `row_not_found` |
+| `POST /api/edit-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；库里数据不动，申请变 `rejected`；已决定过返回 400 `not_pending` |
 | `POST /api/admin/users` | admin | `{username,password,role?,duty?,permissions?}` → `201 {user}`；用户名重复返回 400 `username_taken`；密码最短 6 位；`duty` 最长 64 字符；不传 `permissions` 时按角色默认值 |
 | `GET /api/admin/users` | admin | → `{users:[{id,username,role,duty,disabled,permissions,created_at}]}`，绝不含密码哈希 |
 | `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
 | `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
-| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log, settings, low_stock_alerts, po_stocked_in, codes}}`；用户不含密码哈希和盐 |
+| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, edit_requests, audit_log, settings, low_stock_alerts, po_stocked_in, codes}}`；用户不含密码哈希和盐 |
 | `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
 | `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
 | `GET /api/settings` | 登录 | → `{low_stock_threshold, low_stock_recipients, low_stock_recipients_default}`；没设过时阈值 10，通知人默认老板 + 采购（见“低库存提醒”） |
