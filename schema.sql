@@ -1,6 +1,8 @@
--- ZPTB shared backend schema v3 (Cloudflare D1 / SQLite)
+-- ZPTB shared backend schema v4 (Cloudflare D1 / SQLite)
 -- v2 adds: users.duty, delete_requests, audit_log (see below).
 -- v3 adds: notifications (hub bell).
+-- v4 adds: settings (low-stock notification configuration) and
+-- low_stock_alerts (per-code, per-episode dedup state).
 -- Fresh installs only: for an existing v1 database, apply
 -- migrate-v2.sql instead — do NOT re-apply this file to a live v1 DB.
 -- Apply with:
@@ -104,7 +106,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
   id TEXT PRIMARY KEY, -- server-generated UUID
   user_id TEXT NOT NULL,
   username TEXT NOT NULL,
-  action TEXT NOT NULL, -- 'push', 'delete_request_create', 'delete_request_approve', 'delete_request_reject', 'clear', 'user_create', 'user_patch'
+  action TEXT NOT NULL, -- 'push', 'delete_request_create', 'delete_request_approve', 'delete_request_reject', 'clear', 'user_create', 'user_patch', 'settings_update'
   table_name TEXT,
   row_id TEXT,
   detail TEXT NOT NULL DEFAULT '',
@@ -115,13 +117,15 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at);
 
 -- v3: notifications (hub bell). Written by the server when something
 -- needs a human's attention: a delete request is filed (admins), a new
--- purchase order is pushed (the people who can see it), or a delete
--- request is approved/rejected (the requester). Read via
+-- purchase order is pushed (the people who can see it), a delete
+-- request is approved/rejected (the requester), or a warehouse item's
+-- stock drops to/below its low-stock threshold (v4: the configured
+-- recipients, default 老板 + 采购). Read via
 -- GET /api/notifications, marked read via POST /api/notifications/read.
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY, -- server-generated UUID
   user_id TEXT NOT NULL, -- who this notification is for
-  type TEXT NOT NULL, -- 'delete_request' | 'po_new' | 'delete_decision'
+  type TEXT NOT NULL, -- 'delete_request' | 'po_new' | 'delete_decision' | 'low_stock'
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   link TEXT, -- hub front-end anchor, e.g. 'admin-delete-requests'
@@ -130,3 +134,26 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, read_at, created_at);
+
+-- v4: low-stock notification settings + per-episode alert state.
+-- settings is a key/value store for admin-set configuration (hub):
+--   low_stock_threshold: integer string, default '10' when absent
+--   low_stock_recipients: JSON array of user ids; absent = every enabled
+--     user with duty 老板 or 采购 (resolved at read time, so newly
+--     created boss/procurement accounts are picked up automatically).
+-- low_stock_alerts remembers which codes already notified for the
+-- current low episode, so a code notifies once until it recovers
+-- above its threshold and drops again.
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY, -- e.g. 'low_stock_threshold', 'low_stock_recipients'
+  value TEXT NOT NULL, -- threshold: integer string; recipients: JSON array of user ids
+  updated_at INTEGER NOT NULL -- ms epoch
+);
+
+CREATE TABLE IF NOT EXISTS low_stock_alerts (
+  code TEXT PRIMARY KEY, -- warehouse code, e.g. FG-TS-001
+  notified INTEGER NOT NULL DEFAULT 0, -- 1 = a low_stock notification was sent for the current low episode
+  threshold REAL, -- effective threshold when last evaluated
+  quantity REAL, -- latest quantity when last evaluated
+  updated_at INTEGER NOT NULL -- ms epoch of last evaluation
+);

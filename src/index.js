@@ -70,6 +70,15 @@ const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes, one-time
 const PBKDF2_ITERATIONS = 100000;
 const MAX_BATCH_STATEMENTS = 50; // D1 batch limit per call
 
+// Low-stock notifications (v4): a warehouse item whose latest quantity
+// drops to/below its threshold notifies the configured recipients.
+// The admin default threshold is 10; per-item values (set at stock-in
+// or when writing a purchase order) override it. Recipients default to
+// every enabled user with duty 老板 or 采购.
+const DEFAULT_LOW_STOCK_THRESHOLD = 10;
+const LOW_STOCK_MAX_THRESHOLD = 1000000;
+const LOW_STOCK_RECIPIENT_DUTIES = ['老板', '采购'];
+
 const enc = new TextEncoder();
 
 // ---------- small helpers ----------
@@ -439,6 +448,231 @@ async function notifyNewPurchaseOrder(db, uploader, change) {
   }
 }
 
+// ---------- low-stock notifications (v4) ----------
+
+// A threshold is a non-negative integer up to LOW_STOCK_MAX_THRESHOLD.
+// Accepts a JSON number or a digit string (the warehouse/procurement
+// sites send form values as strings); anything else is invalid.
+function parseThresholdValue(v) {
+  if (typeof v === 'number') {
+    if (!Number.isInteger(v) || v < 0 || v > LOW_STOCK_MAX_THRESHOLD) return null;
+    return v;
+  }
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!/^\d+$/.test(s)) return null;
+    const n = Number(s);
+    if (!Number.isSafeInteger(n) || n > LOW_STOCK_MAX_THRESHOLD) return null;
+    return n;
+  }
+  return null;
+}
+
+// Effective low-stock settings: the stored values when the admin has
+// set them, otherwise the defaults. Recipients default to every
+// enabled user with duty 老板 or 采购, resolved at read time so a
+// newly created boss/procurement account is picked up automatically.
+async function getLowStockSettings(db) {
+  const res = await db
+    .prepare('SELECT key, value FROM settings WHERE key IN (?, ?)')
+    .bind('low_stock_threshold', 'low_stock_recipients')
+    .all();
+  const byKey = {};
+  for (const r of res.results || []) byKey[r.key] = r.value;
+  let threshold = DEFAULT_LOW_STOCK_THRESHOLD;
+  if (byKey.low_stock_threshold !== undefined) {
+    const t = parseThresholdValue(byKey.low_stock_threshold);
+    if (t !== null) threshold = t;
+  }
+  let recipients = null;
+  let recipientsIsDefault = false;
+  if (byKey.low_stock_recipients !== undefined) {
+    try {
+      const parsed = JSON.parse(byKey.low_stock_recipients);
+      if (Array.isArray(parsed)) {
+        recipients = parsed.filter((id) => typeof id === 'string' && id);
+      }
+    } catch {
+      // fall through to the duty default
+    }
+  }
+  if (recipients === null) {
+    recipientsIsDefault = true;
+    const dRes = await db
+      .prepare(
+        'SELECT id FROM users WHERE disabled = 0 AND duty IN (?, ?) ORDER BY username ASC',
+      )
+      .bind(...LOW_STOCK_RECIPIENT_DUTIES)
+      .all();
+    recipients = (dRes.results || []).map((r) => r.id);
+  }
+  return { threshold, recipients, recipientsIsDefault };
+}
+
+// Latest quantity per warehouse code, mirroring the warehouse site's
+// goods lookup: sessions newest first (by count date, then by server
+// time), the first occurrence of each code wins. Only items with a
+// non-empty warehouse code and a numeric quantity count; an empty or
+// non-numeric value ("—" on the site) is never low.
+async function collectLatestStock(db) {
+  const res = await db
+    .prepare('SELECT data, updated_at FROM warehouse_sessions WHERE deleted = 0 ORDER BY updated_at ASC')
+    .all();
+  const rows = [];
+  for (const r of res.results || []) {
+    let data = null;
+    try {
+      data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    } catch {
+      // ignore rows with unparseable data
+    }
+    if (data && Array.isArray(data.items)) rows.push({ data, updated_at: r.updated_at });
+  }
+  rows.sort((a, b) => {
+    const da = String((a.data && a.data.date) || '');
+    const dbd = String((b.data && b.data.date) || '');
+    if (dbd !== da) return dbd < da ? -1 : 1;
+    return b.updated_at - a.updated_at;
+  });
+  const latest = new Map();
+  for (const { data } of rows) {
+    for (const item of data.items) {
+      if (!item || typeof item !== 'object') continue;
+      const code = typeof item.code === 'string' ? item.code.trim() : '';
+      if (!code || latest.has(code)) continue;
+      const qty = parseFloat(item.value);
+      if (!Number.isFinite(qty)) continue;
+      latest.set(code, {
+        qty,
+        unit: typeof item.unit === 'string' && item.unit ? item.unit : '',
+        name: typeof item.name === 'string' ? item.name : '',
+      });
+    }
+  }
+  return latest;
+}
+
+// Per-item low-stock thresholds, newest value wins per code. Sources,
+// in the order they are scanned (candidates carry their row's server
+// time, so the newest set value wins regardless of source):
+//   - warehouse_sessions items: item.code + item.low_stock_threshold
+//     (set when stocking goods in — the warehouse site copies the
+//     value onto the stocked item);
+//   - warehouse_checks rows: row.newCode || row.code +
+//     row.low_stock_threshold (inbound / stock-check records);
+//   - purchase_orders rows: row.code + row.low_stock_threshold
+//     (set when writing the purchase order; only applies when the row
+//     carries the warehouse code — otherwise the warehouse site copies
+//     the value onto the stocked item at stock-in time).
+async function collectItemThresholds(db) {
+  const candidates = [];
+  const scan = (rows, getItems, getCode) => {
+    for (const r of rows) {
+      let data = null;
+      try {
+        data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+      } catch {
+        // ignore rows with unparseable data
+      }
+      const items = getItems(data);
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        const code = getCode(item);
+        const t = parseThresholdValue(item.low_stock_threshold);
+        if (typeof code === 'string' && code.trim() && t !== null) {
+          candidates.push({ code: code.trim(), threshold: t, at: r.updated_at });
+        }
+      }
+    }
+  };
+  const sRes = await db
+    .prepare('SELECT data, updated_at FROM warehouse_sessions WHERE deleted = 0 ORDER BY updated_at ASC')
+    .all();
+  scan(sRes.results || [], (d) => (d ? d.items : null), (it) => it.code);
+  const cRes = await db
+    .prepare('SELECT data, updated_at FROM warehouse_checks WHERE deleted = 0 ORDER BY updated_at ASC')
+    .all();
+  scan(cRes.results || [], (d) => (d ? d.rows : null), (it) => it.newCode || it.code);
+  const pRes = await db
+    .prepare('SELECT data, updated_at FROM purchase_orders WHERE deleted = 0 ORDER BY updated_at ASC')
+    .all();
+  scan(pRes.results || [], (d) => (d ? d.rows : null), (it) => it.code);
+  candidates.sort((a, b) => a.at - b.at);
+  const thresholds = new Map();
+  for (const c of candidates) thresholds.set(c.code, c.threshold);
+  return thresholds;
+}
+
+// Recompute low stock for every code and notify once per low episode.
+// Runs after a warehouse/purchase-order push and after the admin
+// changes the settings. Best-effort: never throws, so an evaluation
+// failure can never fail the request that triggered it.
+async function evaluateLowStock(db, { excludeUserId = null } = {}) {
+  try {
+    const settings = await getLowStockSettings(db);
+    const latest = await collectLatestStock(db);
+    const itemThresholds = await collectItemThresholds(db);
+    // Recipients: the configured list (or the duty default), restricted
+    // to accounts that still exist and are enabled. The user whose push
+    // triggered this evaluation is never notified about their own push.
+    const enabledRes = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
+    const enabled = new Set((enabledRes.results || []).map((r) => r.id));
+    const recipients = settings.recipients.filter(
+      (id) => enabled.has(id) && id !== excludeUserId,
+    );
+    const alertRes = await db.prepare('SELECT code, notified FROM low_stock_alerts').all();
+    const prev = new Map((alertRes.results || []).map((r) => [r.code, r.notified === 1]));
+    const now = Date.now();
+    const seen = new Set();
+    for (const [code, info] of latest) {
+      seen.add(code);
+      const threshold = itemThresholds.has(code) ? itemThresholds.get(code) : settings.threshold;
+      const isLow = info.qty <= threshold;
+      const wasNotified = prev.get(code) === true;
+      if (isLow) {
+        if (!wasNotified) {
+          const namePart = info.name ? `（${info.name}）` : '';
+          const unit = info.unit || '件';
+          const body = `库存不足：${code}${namePart}仅剩 ${info.qty} ${unit}，低于设定的 ${threshold} ${unit}。`;
+          for (const userId of recipients) {
+            await notifyUser(db, {
+              userId,
+              type: 'low_stock',
+              title: '库存不足提醒',
+              body,
+              link: 'warehouse-lookup',
+            });
+          }
+        }
+        await db
+          .prepare(
+            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, 1, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = 1, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
+          )
+          .bind(code, threshold, info.qty, now)
+          .run();
+      } else if (wasNotified) {
+        // Recovered above the threshold: the episode is over, so the
+        // next drop notifies again.
+        await db
+          .prepare(
+            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, 0, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = 0, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
+          )
+          .bind(code, threshold, info.qty, now)
+          .run();
+      }
+    }
+    // Codes no longer in stock data: their episode is over too.
+    for (const code of prev.keys()) {
+      if (!seen.has(code)) {
+        await db.prepare('DELETE FROM low_stock_alerts WHERE code = ?').bind(code).run();
+      }
+    }
+  } catch {
+    // swallow: low-stock evaluation must never break the request
+  }
+}
+
 // Parse a push row's data (string JSON or already an object) and return
 // its top-level `kind` field, if any. Used to spot warehouse inbound
 // stock-in records, which the warehouse site saves with kind 'domestic'.
@@ -495,6 +729,22 @@ async function buildExport(db) {
   tables.delete_requests = drRes.results || [];
   const alRes = await db.prepare('SELECT * FROM audit_log').all();
   tables.audit_log = alRes.results || [];
+  // v4: low-stock settings and per-episode alert state, so a restore
+  // keeps the admin's threshold/recipients and does not re-notify for
+  // an episode that already notified. Guarded: a database that has
+  // not run migrate-v4 yet must not break the backup.
+  try {
+    const stRes = await db.prepare('SELECT key, value, updated_at FROM settings').all();
+    tables.settings = stRes.results || [];
+  } catch {
+    tables.settings = [];
+  }
+  try {
+    const laRes = await db.prepare('SELECT code, notified, threshold, quantity, updated_at FROM low_stock_alerts').all();
+    tables.low_stock_alerts = laRes.results || [];
+  } catch {
+    tables.low_stock_alerts = [];
+  }
   return { exported_at: Date.now(), tables };
 }
 
@@ -703,6 +953,20 @@ async function handlePush(req, env, user) {
     seenPOIds.add(c.id);
     const existed = !!existingByTable.purchase_orders && existingByTable.purchase_orders.has(c.id);
     if (!existed) await notifyNewPurchaseOrder(env.DB, user, c);
+  }
+  // Low-stock evaluation (v4): a push that changes warehouse or
+  // purchase-order data can move quantities or per-item thresholds, so
+  // re-check every code. Best-effort; never fails the push. The user
+  // whose push this is never gets notified about their own push.
+  if (
+    changes.some(
+      (c) =>
+        c.table === 'warehouse_sessions' ||
+        c.table === 'warehouse_checks' ||
+        c.table === 'purchase_orders',
+    )
+  ) {
+    await evaluateLowStock(env.DB, { excludeUserId: user.id });
   }
   return json({ ok: true, server_time: now, applied: changes.length }, 200, req);
 }
@@ -1123,6 +1387,16 @@ async function handleAdminClear(req, env, user) {
       .run();
     cleared[table] = result && result.meta ? result.meta.changes : 0;
   }
+  // v4: clearing warehouse data ends every low-stock episode, so the
+  // alert state goes with it — otherwise the next push could silently
+  // skip a notification for a code that is still low.
+  if (scope === 'all' || scope === 'warehouse') {
+    try {
+      await env.DB.prepare('DELETE FROM low_stock_alerts').run();
+    } catch {
+      // ignore: the clear itself already succeeded
+    }
+  }
   // Best-effort R2 cleanup: failures never fail the clear.
   for (const key of photoKeys) {
     try {
@@ -1145,6 +1419,93 @@ async function handleAdminClear(req, env, user) {
 async function handleAdminBackup(req, env, user) {
   requireAdmin(user);
   return json(await buildExport(env.DB), 200, req);
+}
+
+// ---------- low-stock settings (v4) ----------
+
+// Any logged-in user may read the effective settings: the warehouse
+// site calls this on the goods-lookup page to learn the threshold
+// (it falls back to 10 when the call fails, e.g. before migrate-v4).
+async function handleGetSettings(req, env, user) {
+  const settings = await getLowStockSettings(env.DB);
+  return json(
+    {
+      low_stock_threshold: settings.threshold,
+      low_stock_recipients: settings.recipients,
+      low_stock_recipients_default: settings.recipientsIsDefault,
+    },
+    200,
+    req,
+  );
+}
+
+// Only an admin may change the settings. Partial updates are allowed:
+// only the keys present in the body change. A changed threshold or
+// recipient list takes effect at once — items already below the new
+// threshold notify now (no uploader to exclude here: the admin is
+// configuring notifications, not pushing stock data).
+async function handlePostSettings(req, env, user) {
+  requireAdmin(user);
+  const body = await readJson(req);
+  const hasThreshold = body.low_stock_threshold !== undefined;
+  const hasRecipients = body.low_stock_recipients !== undefined;
+  if (!hasThreshold && !hasRecipients) throw new HttpError(400, 'invalid_request');
+  const now = Date.now();
+  const changed = [];
+  if (hasThreshold) {
+    const t = parseThresholdValue(body.low_stock_threshold);
+    if (t === null) throw new HttpError(400, 'invalid_request');
+    await env.DB.prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    )
+      .bind('low_stock_threshold', String(t), now)
+      .run();
+    changed.push('low_stock_threshold=' + t);
+  }
+  if (hasRecipients) {
+    if (!Array.isArray(body.low_stock_recipients)) throw new HttpError(400, 'invalid_request');
+    const ids = [];
+    for (const id of body.low_stock_recipients) {
+      if (typeof id !== 'string' || !id) throw new HttpError(400, 'invalid_request');
+      if (!ids.includes(id)) ids.push(id);
+    }
+    if (ids.length > 100) throw new HttpError(400, 'invalid_request');
+    if (ids.length > 0) {
+      const placeholders = ids.map(() => '?').join(',');
+      const res = await env.DB.prepare(`SELECT id FROM users WHERE id IN (${placeholders})`)
+        .bind(...ids)
+        .all();
+      const found = new Set((res.results || []).map((r) => r.id));
+      for (const id of ids) {
+        if (!found.has(id)) throw new HttpError(400, 'invalid_request');
+      }
+    }
+    await env.DB.prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    )
+      .bind('low_stock_recipients', JSON.stringify(ids), now)
+      .run();
+    changed.push('low_stock_recipients=[' + ids.length + ']');
+  }
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'settings_update',
+    tableName: 'settings',
+    rowId: null,
+    detail: changed.join(', '),
+  });
+  await evaluateLowStock(env.DB, {});
+  const settings = await getLowStockSettings(env.DB);
+  return json(
+    {
+      low_stock_threshold: settings.threshold,
+      low_stock_recipients: settings.recipients,
+      low_stock_recipients_default: settings.recipientsIsDefault,
+    },
+    200,
+    req,
+  );
 }
 
 // ---------- notifications (v3) ----------
@@ -1307,6 +1668,12 @@ export default {
       }
       if (path === '/api/notifications/read' && method === 'POST') {
         return await handleMarkNotificationsRead(request, env, user);
+      }
+      if (path === '/api/settings' && method === 'GET') {
+        return await handleGetSettings(request, env, user);
+      }
+      if (path === '/api/settings' && method === 'POST') {
+        return await handlePostSettings(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');

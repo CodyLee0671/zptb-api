@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v3）
+# zptb-api — ZPTB 共享后端（v4）
 
 一个 Cloudflare Worker，给三个静态网站共用一个数据库：
 
@@ -35,6 +35,44 @@
   手动下载一份。
 - **兼容**：v1 的数据、token、账号全部继续有效。线上 v1 库要先跑
   `migrate-v2.sql` 迁移，再部署 v2 代码（见下节）。
+
+## v4 改了什么（相对 v3）
+
+- **低库存提醒**：新表 `settings`（管理员在工作台设的低库存配置）
+  和 `low_stock_alerts`（按编码、按“低库存事件”去重的状态）。
+  - `GET /api/settings`（任何登录用户）：返回默认阈值和通知人。
+  - `POST /api/settings`（仅管理员）：改默认阈值和通知人。
+  - 每件货可以自己带一个低库存值：入库时（仓库站）和写采购单时
+    （采购站）填，字段名 `low_stock_threshold`，存在那一行的
+    `data` 里；没填的货用管理员设的默认值（默认 10）。
+  - 仓库同步上传后，服务端算每种编码的最新数量；刚跌到阈值或
+    以下时，给通知人各发一条铃铛通知（`low_stock`，点开跳到仓库
+    货物查询）；同一编码在一次低库存事件里只通知一次，数量回升
+    到阈值以上再跌下来才再通知。
+  - 默认通知老板（duty `老板`）和采购（duty `采购`）；管理员可以
+    在工作台改通知人。
+- **兼容**：v3 的数据、token、账号全部继续有效。线上 v3 库要先跑
+  `migrate-v4.sql` 迁移，再部署 v4 代码（见下节）。
+
+## 从 v3 升级到 v4（迁移，只跑一次）
+
+线上已经在跑 v3 的库（`zptb-shared`），跑迁移文件：
+
+```bash
+npx wrangler d1 execute zptb-shared --remote --file=./migrate-v4.sql
+```
+
+也可以用 Cloudflare D1 API 执行同一个文件的内容。迁移只做两件事：
+新建 `settings` 表和 `low_stock_alerts` 表，不改已有数据、不删任何
+东西。
+
+**只跑一次**：建表都用 `IF NOT EXISTS`，重跑没事。跑之前先查表在
+不在（`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('settings', 'low_stock_alerts')`），两个都在就表示迁移已应用过。
+
+顺序：**先跑迁移，再部署 v4 代码**。v4 的 `GET /api/settings` 要读
+`settings` 表，表没建好之前查设置会返回 500（仓库站调不到就静默
+用默认 10，不会报错；但低库存通知的判断也不会跑——判断本身是
+尽力而为，失败不会让同步失败）。
 
 ## v3 改了什么（相对 v2）
 
@@ -392,6 +430,7 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | `clear` | 一键清空 | `<scope>:<每张表的行数 JSON>` |
 | `user_create` | 管理员建号 | 新用户名 |
 | `user_patch` | 管理员改号（角色 / duty / 权限 / 密码 / 停用） | 用户名 |
+| `settings_update` | 管理员改低库存设置（v4） | 改了哪几项，如 `low_stock_threshold=50, low_stock_recipients=[2]` |
 
 不记的：登录/登出、pull、照片上传/下载、一次性 code 的签发/兑换、
 备份下载。记日志是尽力而为：写日志失败不会让本来成功的操作失败。
@@ -411,10 +450,89 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | `delete_request` | 有人提删除申请 | 所有管理员 | `admin-delete-requests`（删除申请审批页） |
 | `po_new` | 同步上传一张新采购单 | 按这张单的 `visible_to` 能看到它的人，上传者本人除外 | `warehouse-check-domestic`（查货-国内货物页） |
 | `delete_decision` | 管理员批准/驳回删除申请 | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement` |
+| `low_stock`（v4） | 某编码的最新数量刚跌到阈值或以下 | 按低库存设置通知的人（默认老板 + 采购），上传者本人除外 | `warehouse-lookup`（仓库货物查询页） |
 
-`body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”。
+`body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”；低库存写“库存不足：编码（品名）仅剩 X 件，低于设定的 Y 件。”（品名、单位取自最新那次盘点里这一行的数据，没有就不写）。
 
 注意：通知不进备份导出；删通知没有接口，旧通知留在表里（数据量很小）。
+
+## 低库存提醒（v4）
+
+### 管理员设置：`GET /api/settings` / `POST /api/settings`
+
+```json
+// GET /api/settings（任何登录用户）→
+{
+  "low_stock_threshold": 10,
+  "low_stock_recipients": ["<老板的用户id>", "<采购的用户id>"],
+  "low_stock_recipients_default": true
+}
+```
+
+- `low_stock_threshold`：默认阈值，没填过就是 **10**。
+- `low_stock_recipients`：通知人的用户 id 数组。没设过时返回默认值：
+  所有**未停用**、duty 是 `老板` 或 `采购` 的账号（按用户名排序）。
+  `low_stock_recipients_default` 为 `true` 表示当前用的是这个默认值。
+- `POST /api/settings`（仅 admin）：body 里只传要改的键，没传的键不
+  动；两个键都不传返回 400 `invalid_request`。
+  - `low_stock_threshold`：非负整数，最大 1000000；数字或纯数字
+    字符串都可以（`"25"` 会存成 25）；小数、负数、非数字返回 400
+    `invalid_request`。
+  - `low_stock_recipients`：用户 id 的数组；空数组 `[]` 表示谁也不
+    通知；出现不存在的用户 id 返回 400 `invalid_request`（停用的
+    账号可以填，但通知时会被跳过）。重复的 id 会去重，最多 100 个。
+  - 成功返回改完之后的有效设置（和 GET 同样的形状）。改动会记进
+    操作记录（action `settings_update`）。
+- 改完设置**立即生效**：改阈值或改通知人之后，服务端马上重算一次；
+  已经低于新阈值的货会立刻通知（这一次不排除任何人——管理员是在
+  配通知，不是在传库存数据）。
+
+### 每件货自己的阈值：字段名 `low_stock_threshold`
+
+入库时（仓库站）和写采购单时（采购站）可以给一件货单独设一个值，
+存在那一行的 `data` 里，和这一行一起同步上来：
+
+| 存在哪 | 怎么放 | 认哪个编码 |
+| --- | --- | --- |
+| 仓库盘点 `warehouse_sessions` 的 `data.items[]` | 每项加 `low_stock_threshold`（数字） | `item.code` |
+| 仓库查货/入库记录 `warehouse_checks` 的 `data.rows[]` | 每行加 `low_stock_threshold`（数字） | `row.newCode`，没有就用 `row.code` |
+| 采购单 `purchase_orders` 的 `data.rows[]` | 每行加 `low_stock_threshold`（数字） | `row.code`（采购单上这行填的仓库编码） |
+
+**注意——采购单上设的值什么时候生效**：采购单上的行通常还没有仓
+库编码（编码是入库时才生成的），所以只写在采购单上的值，服务端
+暂时对不上任何编码。**仓库站在“一键入库”把货入进来的时候，必须
+把采购单那行上的 `low_stock_threshold` 抄到新入库的货上**（入库存
+盘点项里，或入库记录行里，二选一，服务端两边都认）。抄过去之后，
+这件货就按它自己的值判断。
+
+没设过自己的值的货，用管理员设的默认阈值。
+
+### 什么时候判断、什么时候通知
+
+- **触发点**：一次同步上传（`POST /api/sync/push`）里有仓库盘点、
+  查货/入库记录或采购单的改动时，服务端在写完数据后重算一次；管
+  理员改设置（`POST /api/settings`）时也重算一次。
+- **最新数量**：按仓库站货物查询的算法——盘点按盘点日期从新到旧，
+  每种编码取第一次出现的数量；数量为空或不是数字的货不参与（和查
+  询页上显示“—”的货一样，永远不算低库存）。
+- **有效阈值**：这件货自己的值（上面三张表里最新设的那一个）优先，
+  没有就用管理员的默认值。
+- **去重（一次低库存事件只通知一次）**：服务端在 `low_stock_alerts`
+  表里按编码记状态。数量刚跌到阈值或以下、且这次事件还没通知过，
+  才发通知；之后数量一直低着，再上传也不重复发；数量回升到阈值以
+  上，事件结束；再跌下来，重新通知一次。货从最新数据里消失（比如
+  最新盘点里没它了），事件也算结束。
+- **通知谁**：按设置里的通知人（默认老板 + 采购），只发给现在还存在
+  且未停用的账号；**上传这次数据的那个人不通知**（自己传的数，不用
+  铃铛再提醒自己一遍）。
+- **通知内容**：`type` 是 `low_stock`，标题 `库存不足提醒`，`link`
+  是 `warehouse-lookup`（工作台铃铛点开跳到仓库货物查询页——工作
+  台要新加这个 link 的跳转，和已有的 `warehouse`、`warehouse-check-domestic`
+  一样处理）。
+- **尽力而为**：判断和写通知失败不会让同步或改设置失败。
+- **一键清空**：清仓库范围（`warehouse` 或 `all`）时，`low_stock_alerts`
+  里的状态一起清掉（数据都没了，事件自然结束）；清西装/采购范围时
+  不动它。
 
 ## 备份
 
@@ -429,7 +547,9 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 
 导出内容：`users`（不含 `password_hash` / `salt`，含 `duty` 和
 `permissions`）、四个业务表（全部行，包括 `deleted=1` 的墓碑行）、
-`delete_requests`、`audit_log`。定时备份失败不会告警（静默跳过），
+`delete_requests`、`audit_log`、`settings`、`low_stock_alerts`（v4：
+低库存设置和去重状态也备份，恢复后阈值/通知人不丢，已经通知过的
+事件不会再通知一遍）。定时备份失败不会告警（静默跳过），
 想确认有没有备上，去 R2 看当天 `backups/<日期>/tables.json`
 在不在。
 
@@ -471,18 +591,23 @@ CORS：允许
 | `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
 | `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
-| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log}}`；用户不含密码哈希和盐 |
+| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log, settings, low_stock_alerts}}`；用户不含密码哈希和盐 |
 | `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
 | `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
+| `GET /api/settings` | 登录 | → `{low_stock_threshold, low_stock_recipients, low_stock_recipients_default}`；没设过时阈值 10，通知人默认老板 + 采购（见“低库存提醒”） |
+| `POST /api/settings` | admin | `{low_stock_threshold?, low_stock_recipients?}`（只传要改的键）→ 改完后的有效设置（和 GET 同形）；阈值须是非负整数（≤1000000），通知人须是已存在的用户 id；改完立即重算低库存 |
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `wrangler.toml` | Worker 名 `zptb-api`，D1 绑定 `DB`（zptb-shared）、R2 绑定 `PHOTOS`（zptbphotos），`[triggers]` 每周日 02:00 UTC 自动备份 |
-| `schema.sql` | v3 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log` + `notifications`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
+| `schema.sql` | v4 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log` + `notifications` + `settings` + `low_stock_alerts`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
 | `migrate-v2.sql` | v1 → v2 迁移：给 `users` 加 `duty` 列，新建 `delete_requests` 和 `audit_log`。只对线上 v1 库跑一次 |
 | `migrate-v3.sql` | v2 → v3 迁移：新建 `notifications` 及索引。只对线上 v2 库跑一次 |
+| `migrate-v4.sql` | v3 → v4 迁移：新建 `settings` 和 `low_stock_alerts`。只对线上 v3 库跑一次 |
+| `test-v3.mjs` | v3 本地测试（通知）：`node test-v3.mjs`，不联网、不碰线上库 |
+| `test-v4.mjs` | v4 本地测试（低库存设置 + 按件阈值 + 去重）：`node test-v4.mjs`，不联网、不碰线上库 |
 | `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份 |
 | `README.md` | 本文件 |
 
