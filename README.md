@@ -173,6 +173,26 @@ python3 ~/workspace/custom-connectors/custom.cloudflare/bin/d1_query.py --file=.
 顺序：**先跑迁移，再部署 v6 代码**。v6 的修改申请接口要写
 `edit_requests` 表，表没建好之前调它会返回 500。
 
+## v7 改了什么（相对 v6）
+
+- **出库权限**：新权限键 `warehouse.outbound`（出库）。仓库站出库
+  页产生的出库记录（`warehouse_sessions` 里 `source` 为 `stockout`
+  的行）推送时，不分新旧，一律要 `warehouse.outbound` 权限，没有
+  就整个 push 返回 403 `{error:'forbidden', detail:'missing permission
+  warehouse.outbound'}`；其他盘点记录仍按原来的新行 `warehouse.add` /
+  旧行 `warehouse.edit` 校验，不受影响。出入库记录查看跟着
+  `warehouse.view`（pull 本来就按 `view` 过滤表），修改申请提交跟着
+  `warehouse.edit`、审批只限管理员（都是 v6 已有的校验，不用改）。
+- **默认不锁人**：staff 默认值里 `outbound` 是 `true`，所以 v6 之前
+  建的账号（存的 permissions JSON 里没有这个键）解析出来仍是
+  `outbound: true`，照常能出库；管理员在工作台把某人的出库关掉
+  （存成 `false`）后才拦得住。admin 默认全部是 `true`。工作台职责
+  预设（文员 / 采购 / 老板 / 程序员）不含出库，要出库的人由管理员
+  在账号权限里单独勾上。
+- **不用迁移**：权限存在 `users.permissions` JSON 里，没有新表、
+  不改已有数据；直接部署 v7 代码即可，旧账号、旧 token、旧数据全部
+  继续有效。
+
 ## v3 改了什么（相对 v2）
 
 - **通知**：新表 `notifications`，工作台右上角小铃铛读它。三个触发点：
@@ -290,7 +310,7 @@ node -e "console.log(require('node:crypto').randomUUID())"
 ```sql
 INSERT INTO users (id, username, password_hash, salt, role, duty, permissions, disabled, created_at)
 VALUES ('<上面生成的UUID>', 'Cody', '<hash>', '<salt>', 'admin', '',
-  '{"warehouse":{"view":true,"add":true,"edit":true,"check":true,"inbound":true,"export":true,"manage":true},"suit":{"view":true,"create":true,"edit":true,"export":true},"procurement":{"view":true,"create":true,"edit":true,"export":true},"admin":{"users":true,"permissions":true,"approveDelete":true,"clear":true}}',
+  '{"warehouse":{"view":true,"add":true,"edit":true,"check":true,"inbound":true,"outbound":true,"export":true,"manage":true},"suit":{"view":true,"create":true,"edit":true,"export":true},"procurement":{"view":true,"create":true,"edit":true,"export":true},"admin":{"users":true,"permissions":true,"approveDelete":true,"clear":true}}',
   0, 1796256000000);
 ```
 
@@ -321,7 +341,7 @@ npx wrangler d1 execute zptb-shared --remote --file=./seed-admin.sql
 
 ```json
 {
-  "warehouse":   { "view": true, "add": true, "edit": true, "check": false, "inbound": false, "export": true, "manage": false },
+  "warehouse":   { "view": true, "add": true, "edit": true, "check": false, "inbound": false, "outbound": true, "export": true, "manage": false },
   "suit":        { "view": true, "create": true, "edit": true, "export": true },
   "procurement": { "view": true, "create": true, "edit": true, "export": true },
   "admin":       { "users": false, "permissions": false, "approveDelete": false, "clear": false }
@@ -360,8 +380,8 @@ permissions JSON，直接按全部权限处理。所以 v1 形状的旧 JSON、
 前端隐藏按钮。`export`、`manage`、`admin.users`、`admin.permissions`
 这四个键例外：v2 没有任何接口校验它们，只由前端按权限隐藏/禁用
 对应功能（导出、设置页、用户管理入口）。服务端真正校验的是
-`view` / `add` / `edit` / `create` / `check` / `inbound`，以及
-`admin.approveDelete` 和 `admin.clear`。
+`view` / `add` / `edit` / `create` / `check` / `inbound` /
+`outbound`，以及 `admin.approveDelete` 和 `admin.clear`。
 
 角色改了、权限改了、账号停用了，立即生效（每次请求都重读用户行，
 已发出的 token 也一样）。停用账号会立刻删掉该用户全部会话。
@@ -374,7 +394,7 @@ permissions JSON，直接按全部权限处理。所以 v1 形状的旧 JSON、
 
 | 表 | 新行 | 旧行（改） |
 | --- | --- | --- |
-| `warehouse_sessions`（一次盘点） | `warehouse.add` | `warehouse.edit` |
+| `warehouse_sessions`（一次盘点） | `source` 为 `stockout` 的出库记录要 `warehouse.outbound`，否则 `warehouse.add` | 同左（新旧不分，都按 `source`） |
 | `warehouse_checks`（查货 / 入库记录） | `kind` 为 `domestic` 要 `warehouse.inbound`，否则要 `warehouse.check` | 同左（新旧不分，都按 `kind`） |
 | `suit_orders`（西装订单） | `suit.create` | `suit.edit` |
 | `purchase_orders`（采购单） | `procurement.create` | `procurement.edit` |

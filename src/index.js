@@ -24,8 +24,9 @@ const ALLOWED_ORIGINS = new Set([
 // view = the table is included in sync/pull results. Write/delete
 // permissions are NOT decided here: handlePush decides them per row
 // (new vs existing, and warehouse_checks rows with kind 'domestic'
-// need warehouse.inbound), and deletes no longer go through sync at
-// all — they go through delete-requests (see §5 in README).
+// need warehouse.inbound, and warehouse_sessions rows with source
+// 'stockout' need warehouse.outbound), and deletes no longer go
+// through sync at all — they go through delete-requests (see §5 in README).
 const TABLE_PERMS = {
   warehouse_sessions: {
     view: ['warehouse', 'view'],
@@ -142,14 +143,19 @@ async function verifyPassword(password, saltB64, hashB64) {
 function defaultPermissions(role) {
   if (role === 'admin') {
     return {
-      warehouse: { view: true, add: true, edit: true, check: true, inbound: true, export: true, manage: true },
+      warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true },
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
   return {
-    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, export: true, manage: false },
+    // outbound defaults to true for staff: every existing account was
+    // created before this key existed, so their stored JSON has no
+    // outbound field and they must keep being able to stock out.
+    // An admin can turn it off per user in the hub; the stored false
+    // then wins over this default (see normalizePermissions).
+    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: true, export: true, manage: false },
     suit: { view: true, create: true, edit: true, export: true },
     procurement: { view: true, create: true, edit: true, export: true },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
@@ -213,7 +219,13 @@ function json(data, status, req) {
 function errJson(err, req) {
   const status = err instanceof HttpError ? err.status : 500;
   const code = err instanceof HttpError ? err.code : 'internal_error';
-  return json({ error: code }, status, req);
+  const body = { error: code };
+  // HttpErrors carry a human-readable message (e.g. which permission
+  // a push was missing); surface it as `detail` so clients can show a
+  // clear reason instead of a bare 'forbidden'. Never include the
+  // message of an unexpected error: it may contain internals.
+  if (err instanceof HttpError && err.message && err.message !== code) body.detail = err.message;
+  return json(body, status, req);
 }
 async function readJson(req) {
   let body;
@@ -680,6 +692,18 @@ function dataKind(data) {
   try {
     const obj = typeof data === 'string' ? JSON.parse(data) : data;
     return obj && typeof obj === 'object' ? obj.kind : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Session source for warehouse_sessions rows (e.g. 'stockin',
+// 'stockout', or undefined for plain count sheets). Same tolerant
+// parsing as dataKind: a string data value is JSON-parsed first.
+function dataSource(data) {
+  try {
+    const obj = typeof data === 'string' ? JSON.parse(data) : data;
+    return obj && typeof obj === 'object' ? obj.source : undefined;
   } catch {
     return undefined;
   }
@@ -1238,7 +1262,16 @@ async function handlePush(req, env, user) {
     const exists = !!existingByTable[c.table] && existingByTable[c.table].has(c.id);
     let perm;
     if (c.table === 'warehouse_sessions') {
-      perm = exists ? ['warehouse', 'edit'] : ['warehouse', 'add'];
+      // Stock-out records (source 'stockout') need warehouse.outbound,
+      // new or existing: taking goods out is its own permission, not
+      // covered by add/edit. Every other session keeps the existing
+      // new → add / existing → edit rule.
+      perm =
+        dataSource(c.data) === 'stockout'
+          ? ['warehouse', 'outbound']
+          : exists
+            ? ['warehouse', 'edit']
+            : ['warehouse', 'add'];
     } else if (c.table === 'warehouse_checks') {
       // Permission depends only on the row kind: inbound stock-in
       // records (kind 'domestic') need warehouse.inbound; all other
