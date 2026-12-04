@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v4）
+# zptb-api — ZPTB 共享后端（v5）
 
 一个 Cloudflare Worker，给三个静态网站共用一个数据库：
 
@@ -73,6 +73,55 @@ npx wrangler d1 execute zptb-shared --remote --file=./migrate-v4.sql
 `settings` 表，表没建好之前查设置会返回 500（仓库站调不到就静默
 用默认 10，不会报错；但低库存通知的判断也不会跑——判断本身是
 尽力而为，失败不会让同步失败）。
+
+## v5 改了什么（相对 v4）
+
+- **采购单已入库标记**：新表 `po_stocked_in`，入库状态存在服务端，
+  不再只靠各手机自己的 localStorage。
+  - `POST /api/po-stock-in`（要 `warehouse.inbound` 权限）：入库时
+    调一次，记下这张采购单已入库、什么时候、谁入的；同一张单第二
+    次入库直接返回 409 `already_stocked_in`，并带上第一次入库的日
+    期和查货人——换台手机也拦得住，数量不会再翻倍。
+  - `GET /api/po-stock-in`（要 `warehouse.view` 权限）：列出所有已
+    入库的采购单，客户端登录后刷新一次本地标记。
+  - 两次调用都记进操作记录（`po_stock_in` / `po_stock_in_duplicate`）。
+- **货号注册表**：新表 `codes`，服务端成了货号的权威。
+  同步上传仓库盘点时，服务端按货品的“身份”（小分类 + 颜色 +
+  码数 + 品名 + 归属；布料再加成分、克重、支数、密度、经纬、门幅）
+  检查每一个带货号的货：
+  - 货号没人用过 → 登记下来，原样保留。
+  - 货号已登记且是同一种货 → 保留（同一种货沿用原号）。
+  - 货号已登记但是另一种货 → 服务端自动改一个新号（同一系列
+    下一个没用过的序号），存在库里的就是改完的号；push 的返回里
+    用 `renamed_codes` 告诉客户端改了哪些（`[{old_code, new_code,
+    item_key}]`），客户端要按这个更新本机数据并告诉用户。
+  - push 永远不会因为撞号而失败——只改号，不报错。
+  - 注册表第一次用时自动从已有盘点里补齐（v4 时期已上传的货号
+    不用重新上传）。
+- **兼容**：v4 的数据、token、账号全部继续有效。线上 v4 库要先跑
+  `migrate-v5.sql` 迁移，再部署 v5 代码（见下节）。push 的返回多
+  了一个 `renamed_codes` 字段（没改号时是空数组 `[]`），旧客户端
+  忽略它就行。
+
+## 从 v4 升级到 v5（迁移，只跑一次）
+
+线上已经在跑 v4 的库（`zptb-shared`），跑迁移文件：
+
+```bash
+npx wrangler d1 execute zptb-shared --remote --file=./migrate-v5.sql
+```
+
+也可以用 Cloudflare D1 API 执行同一个文件的内容。迁移只做两件事：
+新建 `po_stocked_in` 表和 `codes` 表及索引，不改已有数据、不删任何
+东西。
+
+**只跑一次**：建表/建索引都用 `IF NOT EXISTS`，重跑没事。跑之前先查表在
+不在（`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('po_stocked_in', 'codes')`），两个都在就表示迁移已应用过。
+
+顺序：**先跑迁移，再部署 v5 代码**。v5 的 `POST /api/po-stock-in` 要写
+`po_stocked_in` 表，表没建好之前调它会返回 500；push 里货号注册
+是尽力而为的——表没建好时注册直接跳过，同步本身不受影响（和 v4
+时一样）。
 
 ## v3 改了什么（相对 v2）
 
@@ -533,6 +582,86 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 - **一键清空**：清仓库范围（`warehouse` 或 `all`）时，`low_stock_alerts`
   里的状态一起清掉（数据都没了，事件自然结束）；清西装/采购范围时
   不动它。
+- **一键清空（v5）**：清仓库范围（`warehouse` 或 `all`）时，货号注册
+  表 `codes` 也一起清掉（仓库空了，货号可以重新发）；已入库标记
+  `po_stocked_in` 在清仓库、清采购、`all` 时都清掉（货没了或单没了，
+  标记也就没意义了）。只清西装范围时两个表都不动。
+
+## 采购单已入库标记与货号注册表（v5）
+
+### 为什么要有这两个东西
+
+仓库站是多台手机在用。v4 之前有两个保证只靠各手机自己做：
+
+1. **已入库标记只在手机本地**：A 手机把一张采购单入了库，B 手机
+   不知道，还能再入一次，数量就翻倍了。
+2. **货号只在上传前由本机比对**：两台手机同时传，或者那次拉取
+   失败了还照常传，就可能同号不同货；查询按货号去重只取最新一
+   条，另一件货就被盖住了。
+
+v5 把这两道检查搬到服务端：入库状态和货号归属都以服务端的记录
+为准，手机只负责传数据和按返回结果改本地。
+
+### 已入库标记：`POST /api/po-stock-in` / `GET /api/po-stock-in`
+
+```json
+// POST /api/po-stock-in（要 warehouse.inbound 权限），body：
+{ "po_id": "<采购单的服务端 id>", "session_id": "<入库记录 id，可不传>" }
+// 第一次入库 → 200
+{ "ok": true, "stocked_in_at": 1796367914000, "stocked_in_by": "ruku" }
+// 同一张单第二次入库 → 409（第一次的日期和查货人原样返回）
+{ "error": "already_stocked_in", "stocked_in_at": 1796367914000, "stocked_in_by": "ruku" }
+```
+
+- 客户端在“一键入库”成功后调一次 POST（不要只在本地写标记）。
+  拿到 409 就告诉用户“这张单已经入过库了，什么时候、谁入的”，
+  不要再入一遍。
+- 客户端登录后（或打开国内货物页之前）调一次 GET，刷新本地的已
+  入库标记，这样别的手机入过的单，本机也不会再入。
+- `po_id` 必须用采购单的服务端 id。用 Excel 导进来的采购单在服务
+  端没有这一行：客户端要先给它生成一个稳定的 id 并把它同步上去，
+  再拿这个 id 调入库接口——否则服务端拦不住（服务端不校验这张单
+  在不在，因为 Excel 导入的单可能还没同步上来）。
+- 两次调用都记进操作记录（`po_stock_in` / `po_stock_in_duplicate`，
+  尽力而为，记失败不影响接口本身）。
+
+### 货号注册表：push 时自动检查、自动改号
+
+客户端什么都不用多传：同步上传仓库盘点时，服务端自动检查每一
+个带货号的货（`data.items[]` 里 `code` 不为空的项）：
+
+| 情况 | 服务端怎么做 |
+| --- | --- |
+| 货号没人用过 | 登记下来，原样保留 |
+| 货号已登记且是同一种货 | 保留（同一种货沿用原号） |
+| 货号已登记但是另一种货 | 自动改一个新号（同一系列下一个没用过的序号），存在库里的就是改完的号；push 返回里用 `renamed_codes` 告诉客户端 |
+| 货号是新的（没人登记过） | 直接登记，原样保留 |
+
+- **同一种货的判断**：按货品的“身份”比对——成衣/辅料是小分类 +
+  颜色 + 码数 + 品名 + 归属；布料再加成分、克重、支数、密度、
+  经向、纬向、门幅。身份里的文字先去首尾空格、再转小写再比。
+  小分类不用客户端那个每台手机都不一样的随机 id，而用货号本身
+  的系列前缀（`FG-TS`、`FB-CO`……）来认——前缀和（大分类、
+  小分类）是一一对应的，所以分法和客户端完全一致。
+- **改号是稳定的**：同一件货反复上传（比如客户端没收到上一次
+  的返回、以为没传上去又传了一遍），每次都会改到同一个新号，
+  不会越改越多。
+- **push 永远不会因为撞号而失败**：只改号，不报错。`renamed_codes`
+  没改号时是空数组 `[]`。
+- **客户端必须做的事**：push 返回里如果 `renamed_codes` 非空，按
+  里面的 `old_code → new_code` 更新本机那件货的货号（包括盘点表、
+  历史记录和计数器），并在同步完成的提示里告诉用户改了哪些号。
+  不更新的话，下次上传还会再改一次（结果一样，不会出错，但用户
+  会反复看到改号提示）。
+- **注册表第一次用时自动补齐**：v4 时期已上传的货号不用重新上传，
+  第一次 v5 同步时服务端自动从已有盘点里登记一遍（先上传的先得号）。
+  货号一旦登记就不再释放——删了盘点也不会把号让出来重发（和客户
+  端“删掉的序号永不重用”一致）。
+- **注册表查不到也不要紧**：如果 v5 的表还没建好（迁移还没跑），
+  注册检查直接跳过，同步按 v4 的样子照常进行。
+- **备份和清空**：备份里含 `po_stocked_in` 和 `codes` 两张表（恢复
+  后已入库状态和货号归属不丢）；一键清空时按上面“低库存提醒”一节
+  末尾的规则一起清。
 
 ## 备份
 
@@ -549,7 +678,9 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 `permissions`）、四个业务表（全部行，包括 `deleted=1` 的墓碑行）、
 `delete_requests`、`audit_log`、`settings`、`low_stock_alerts`（v4：
 低库存设置和去重状态也备份，恢复后阈值/通知人不丢，已经通知过的
-事件不会再通知一遍）。定时备份失败不会告警（静默跳过），
+事件不会再通知一遍）、`po_stocked_in`、`codes`（v5：已入库状态和
+货号归属也备份，恢复后不会让一张单重复入库、也不会把号重发给
+别的货）。定时备份失败不会告警（静默跳过），
 想确认有没有备上，去 R2 看当天 `backups/<日期>/tables.json`
 在不在。
 
@@ -578,7 +709,7 @@ CORS：允许
 | `GET /api/users` | 登录 | → `{users:[{id,username,duty,role}]}`，只含未停用账号，按用户名排序；绝不含密码哈希和盐，供采购选采购单可见人、所有人看账号列表用 |
 | `POST /api/auth/code` | 登录 | → `{code, expires_at}`；5 分钟有效，一次性，每人同时只留一个 |
 | `POST /api/auth/exchange` | 无（凭 code） | `{code}` → `{token, user}`；code 用过/过期返回 401 |
-| `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推 |
+| `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied, renamed_codes}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推；`renamed_codes` 是本次被服务端改号的货（`[{old_code, new_code, item_key}]`，没改号时是 `[]`，见“采购单已入库标记与货号注册表”） |
 | `GET /api/sync/pull?since=<ms>` | 按 view 权限过滤各表，采购单再按 `visible_to` 过滤 | → `{rows:[{table,id,data,updated_at,deleted,updated_by}], server_time}`；含 `deleted=1` 的墓碑行，客户端据此删本地行 |
 | `POST /api/photos` | 对应站的 `add`/`create` 或 `edit` 任一 | 请求头 `X-Photo-Site: warehouse\|suit\|procurement`、`X-Photo-Id: <客户端UUID>`，body 是图片字节 → `{key}`；key 形如 `photos/<photoId>/<时间戳>.jpg` |
 | `GET /api/photos/<key>?site=<站名>` | 对应站的 `view` | → 图片字节（`image/jpeg`），没有返回 404 |
@@ -591,24 +722,28 @@ CORS：允许
 | `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
 | `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
-| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log, settings, low_stock_alerts}}`；用户不含密码哈希和盐 |
+| `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, audit_log, settings, low_stock_alerts, po_stocked_in, codes}}`；用户不含密码哈希和盐 |
 | `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
 | `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
 | `GET /api/settings` | 登录 | → `{low_stock_threshold, low_stock_recipients, low_stock_recipients_default}`；没设过时阈值 10，通知人默认老板 + 采购（见“低库存提醒”） |
 | `POST /api/settings` | admin | `{low_stock_threshold?, low_stock_recipients?}`（只传要改的键）→ 改完后的有效设置（和 GET 同形）；阈值须是非负整数（≤1000000），通知人须是已存在的用户 id；改完立即重算低库存 |
+| `POST /api/po-stock-in` | `warehouse.inbound` | `{po_id, session_id?}` → `200 {ok:true, stocked_in_at, stocked_in_by}`；同一张单第二次入库返回 409 `{error:'already_stocked_in', stocked_in_at, stocked_in_by}`（第一次入库的日期和查货人）；`po_id` 为空/不是字符串返回 400 `invalid_request` |
+| `GET /api/po-stock-in` | `warehouse.view` | → `{stocked_in:[{po_id, stocked_in_at, stocked_in_by}]}`，按入库时间排序；供客户端登录后刷新本地已入库标记 |
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `wrangler.toml` | Worker 名 `zptb-api`，D1 绑定 `DB`（zptb-shared）、R2 绑定 `PHOTOS`（zptbphotos），`[triggers]` 每周日 02:00 UTC 自动备份 |
-| `schema.sql` | v4 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log` + `notifications` + `settings` + `low_stock_alerts`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
+| `schema.sql` | v5 建表：`users`、`sessions`、`auth_codes` + 四个业务表 + `delete_requests` + `audit_log` + `notifications` + `settings` + `low_stock_alerts` + `po_stocked_in` + `codes`。只用于全新装机，不要对线上 v1 库重跑（见“从 v1 升级到 v2”） |
 | `migrate-v2.sql` | v1 → v2 迁移：给 `users` 加 `duty` 列，新建 `delete_requests` 和 `audit_log`。只对线上 v1 库跑一次 |
 | `migrate-v3.sql` | v2 → v3 迁移：新建 `notifications` 及索引。只对线上 v2 库跑一次 |
 | `migrate-v4.sql` | v3 → v4 迁移：新建 `settings` 和 `low_stock_alerts`。只对线上 v3 库跑一次 |
+| `migrate-v5.sql` | v4 → v5 迁移：新建 `po_stocked_in` 和 `codes` 及索引。只对线上 v4 库跑一次 |
 | `test-v3.mjs` | v3 本地测试（通知）：`node test-v3.mjs`，不联网、不碰线上库 |
 | `test-v4.mjs` | v4 本地测试（低库存设置 + 按件阈值 + 去重）：`node test-v4.mjs`，不联网、不碰线上库 |
-| `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份 |
+| `test-v5.mjs` | v5 本地测试（采购单已入库标记 + 货号注册表）：`node test-v5.mjs`，不联网、不碰线上库 |
+| `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份、货号注册、入库标记 |
 | `README.md` | 本文件 |
 
 ## 注意事项

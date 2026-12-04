@@ -745,7 +745,356 @@ async function buildExport(db) {
   } catch {
     tables.low_stock_alerts = [];
   }
+  // v5: PO stock-in flags and the warehouse code registry, so a
+  // restore keeps which POs are already stocked in and which codes
+  // belong to which goods (otherwise a restored database would let
+  // a PO be stocked in twice, or a code be re-issued for different
+  // goods). Guarded like the v4 tables above.
+  try {
+    const psiRes = await db.prepare('SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in').all();
+    tables.po_stocked_in = psiRes.results || [];
+  } catch {
+    tables.po_stocked_in = [];
+  }
+  try {
+    const codesRes = await db.prepare('SELECT code, item_key, session_id, updated_at FROM codes').all();
+    tables.codes = codesRes.results || [];
+  } catch {
+    tables.codes = [];
+  }
   return { exported_at: Date.now(), tables };
+}
+
+// ---------- v5: warehouse code registry + PO stock-in flags ----------
+
+// The warehouse site mints item codes on the phone (FG-TS-001, ...),
+// so two phones can mint the same code for different goods, or two
+// different codes for the same goods. The v5 registry makes the
+// server the authority: every code pushed in a warehouse session is
+// checked here, conflicts are renamed on the server, and the push
+// response tells the client which codes changed (renamed_codes).
+// The registry keys goods by an item identity key that must partition
+// goods exactly like the warehouse site's itemKey():
+//   garments/accessories: subcategory + colour + size + name + ownership
+//   fabric: subcategory + colour + composition + GSM + count + density
+//     + warp + weft + width + name + ownership
+// Two differences from the client's spelling, both deliberate:
+//   - The client keys by subcategory display name (sub.zh) and
+//     category code; the server has no category tables, so it keys by
+//     the code prefix instead (FG-TS, FB-CO, ...). The prefix is a
+//     1:1 function of (category, subcategory), so the partition is
+//     identical. (Subcategory ids are per-device random ids, so they
+//     cannot be used: two phones give the same subcategory different
+//     ids.)
+//   - The client branches on category kind (fabric vs the rest); the
+//     server uses one unified key (the union of both field lists —
+//     garment rows carry empty fabric fields and vice versa), so no
+//     kind lookup is needed. The partition is identical for every row
+//     the site's own forms can produce.
+// NOTE: the on-disk copy of the warehouse site at
+// ~/workspace/work/cangku-pandian/site/index.html (commit 142c714)
+// is stale: its itemKey() has no density/warp/weft/width for fabric.
+// The key below follows the repaired client (density/warp/weft/width
+// included), per the v5 task spec. If the client ever changes its
+// itemKey fields, this function must change in lockstep.
+function nrmKey(s) {
+  return (s === undefined || s === null ? '' : String(s)).trim().toLowerCase();
+}
+function itemKeyForServer(item) {
+  const prefix = parseWarehouseCode(typeof item.code === 'string' ? item.code : '').prefix;
+  return [
+    prefix,
+    nrmKey(item.color),
+    nrmKey(item.size),
+    nrmKey(item.composition),
+    nrmKey(item.gsm),
+    nrmKey(item.count),
+    nrmKey(item.density),
+    nrmKey(item.warp),
+    nrmKey(item.weft),
+    nrmKey(item.width),
+    nrmKey(item.name),
+    typeof item.ownership === 'string' ? item.ownership : '',
+  ].join('|');
+}
+
+// Split a warehouse code into its series prefix and serial number:
+// "FG-TS-001" -> { prefix: "FG-TS", serial: 1 }; "FB-001" ->
+// { prefix: "FB", serial: 1 }. A code with no trailing "-<digits>"
+// (should not happen — the site always mints "-001" style codes) is
+// treated as a prefix of its own with serial 0, so the rename
+// fallback still works.
+function parseWarehouseCode(code) {
+  const m = /^(.*)-(\d+)$/.exec(typeof code === 'string' ? code.trim() : '');
+  if (!m) return { prefix: typeof code === 'string' ? code.trim() : '', serial: 0 };
+  return { prefix: m[1], serial: parseInt(m[2], 10) };
+}
+function formatWarehouseCode(prefix, serial) {
+  return prefix + '-' + String(serial).padStart(3, '0');
+}
+
+// Backfill the registry from sessions pushed before v5: the first
+// reconcile on a migrated database seeds codes from every
+// non-deleted warehouse session (oldest first, first code wins per
+// code and per item key). Runs at most once — afterwards the registry
+// is maintained by reconcile itself. A code already held by different
+// goods in old data is seeded once (first wins); the other item is
+// renamed on its next push, so old collisions heal themselves.
+async function seedCodeRegistry(db) {
+  const countRow = await db.prepare('SELECT COUNT(*) AS n FROM codes').first();
+  if (countRow && countRow.n > 0) return;
+  const res = await db
+    .prepare(
+      'SELECT id, data, updated_at FROM warehouse_sessions WHERE deleted = 0 ORDER BY updated_at ASC',
+    )
+    .all();
+  const byCode = new Map();
+  const byKey = new Map();
+  for (const r of res.results || []) {
+    let data = null;
+    try {
+      data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    } catch {
+      continue;
+    }
+    if (!data || !Array.isArray(data.items)) continue;
+    for (const item of data.items) {
+      if (!item || typeof item !== 'object') continue;
+      const code = typeof item.code === 'string' ? item.code.trim() : '';
+      if (!code) continue;
+      const key = itemKeyForServer(item);
+      if (byCode.has(code)) continue; // first wins per code
+      byCode.set(code, key);
+      try {
+        await db
+          .prepare(
+            'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
+          )
+          .bind(code, key, r.id, r.updated_at)
+          .run();
+      } catch {
+        // ignore: a concurrent seed may have inserted it
+      }
+    }
+  }
+}
+
+// Check every coded item in the pushed warehouse sessions against
+// the registry and rewrite codes where needed. Returns the renames
+// [{old_code, new_code, item_key}] so the client can update its local
+// copy and tell the user. Mutates the passed changes in place (their
+// data objects) so the stored session JSON already contains the
+// rewritten codes.
+//   - code unknown + key unknown: register it, keep the code.
+//   - code known with the same key: same goods, keep the code.
+//   - code known with a different key: same code, different goods —
+//     rename. If the same goods already hold another code, reuse it
+//     (this also keeps re-pushes stable when the client never applied
+//     an earlier rename, e.g. the push response was lost); otherwise
+//     mint the next free serial in the same series.
+//   A brand-new code is always registered as-is, even if the same
+//   goods already hold a different code: reusing a known code for
+//   known goods is the client's pre-push job (its findExistingCode);
+//   the server only resolves same-code conflicts, never rewrites a
+//   code that is not taken.
+// The whole push never fails because of a code conflict: an item
+// whose rename cannot be completed keeps its code and the push goes
+// on. Registry errors (e.g. the v5 tables were never migrated) are
+// thrown to the caller, which skips reconciliation and pushes as v4.
+async function reconcileWarehouseCodes(db, changes) {
+  const renamed = [];
+  await seedCodeRegistry(db);
+  const regRes = await db.prepare('SELECT code, item_key FROM codes').all();
+  const byCode = new Map(); // code -> item_key
+  const byKey = new Map(); // item_key -> code (first registered wins)
+  for (const r of regRes.results || []) {
+    if (!byCode.has(r.code)) byCode.set(r.code, r.item_key);
+    if (!byKey.has(r.item_key)) byKey.set(r.item_key, r.code);
+  }
+  // Serial numbers already used per prefix (registry + this push).
+  const usedSerials = new Map(); // prefix -> Set(serial)
+  const markUsed = (code) => {
+    const { prefix, serial } = parseWarehouseCode(code);
+    if (!prefix) return;
+    if (!usedSerials.has(prefix)) usedSerials.set(prefix, new Set());
+    usedSerials.get(prefix).add(serial);
+  };
+  for (const code of byCode.keys()) markUsed(code);
+  const now = Date.now();
+  const register = async (code, key, sessionId) => {
+    markUsed(code); // reserve the serial even if the insert loses a race
+    try {
+      const res = await db
+        .prepare(
+          'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
+        )
+        .bind(code, key, sessionId, now)
+        .run();
+      const changed = res && res.meta ? res.meta.changes : 1;
+      if (changed === 0) return false; // lost a race: someone else registered it
+      byCode.set(code, key);
+      if (!byKey.has(key)) byKey.set(key, code);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const nextFreeCode = (prefix) => {
+    const used = usedSerials.get(prefix) || new Set();
+    let serial = 1;
+    while (used.has(serial)) serial++;
+    return formatWarehouseCode(prefix, serial);
+  };
+  for (const c of changes) {
+    if (c.table !== 'warehouse_sessions') continue;
+    if (c.deleted === 1 || c.deleted === true) continue;
+    let data = null;
+    try {
+      data = typeof c.data === 'string' ? JSON.parse(c.data) : c.data;
+    } catch {
+      continue;
+    }
+    if (!data || typeof data !== 'object' || !Array.isArray(data.items)) continue;
+    let mutated = false;
+    for (const item of data.items) {
+      if (!item || typeof item !== 'object') continue;
+      const code = typeof item.code === 'string' ? item.code.trim() : '';
+      if (!code) continue; // uncoded rows never enter the registry
+      const key = itemKeyForServer(item);
+      const owner = byCode.get(code);
+      if (owner === undefined) {
+        // Brand-new code: register it as-is (the client-side dedup
+        // is responsible for reusing a known code for known goods;
+        // the server only resolves same-code conflicts, never
+        // rewrites a code that is not taken).
+        await register(code, key, c.id);
+      } else if (owner === key) {
+        // Same goods, same code: keep.
+      } else {
+        // Same code, different goods: rename.
+        const known = byKey.get(key);
+        let newCode;
+        if (known !== undefined) {
+          newCode = known;
+        } else {
+          const { prefix } = parseWarehouseCode(code);
+          newCode = nextFreeCode(prefix || code);
+          let ok = await register(newCode, key, c.id);
+          let guard = 0;
+          while (!ok && guard < 10) {
+            newCode = nextFreeCode(prefix || code);
+            ok = await register(newCode, key, c.id);
+            guard++;
+          }
+          if (!ok) continue; // give up on this item: keep its code, do not fail the push
+        }
+        item.code = newCode;
+        renamed.push({ old_code: code, new_code: newCode, item_key: key });
+        mutated = true;
+      }
+    }
+    if (mutated && typeof c.data === 'string') c.data = JSON.stringify(data);
+    // (When c.data was already an object, the mutation is in place.)
+  }
+  return renamed;
+}
+
+// ---------- v5: PO stock-in flags ----------
+
+// Mark a purchase order as stocked in. Requires warehouse.inbound
+// (the same permission as the warehouse inbound check itself). The
+// first stock-in wins: a second attempt for the same po_id returns
+// 409 already_stocked_in with the ORIGINAL date and checker, so the
+// client can tell the user when and by whom it was already stocked.
+// The PO is not required to exist in purchase_orders: an
+// Excel-imported PO has no server row until the client pushes it, so
+// the client must use the PO's server id (for Excel imports, generate
+// a stable id and push the PO first). The insert is guarded against
+// a concurrent duplicate: a lost race re-reads the row and returns
+// the same 409 instead of a 500.
+async function handlePoStockIn(req, env, user) {
+  if (!hasPerm(user.permissions, 'warehouse', 'inbound')) {
+    throw new HttpError(403, 'forbidden');
+  }
+  const body = await readJson(req);
+  const poId = typeof body.po_id === 'string' ? body.po_id.trim() : '';
+  if (!poId || poId.length > 128) throw new HttpError(400, 'invalid_request');
+  const sessionId =
+    typeof body.session_id === 'string' && body.session_id ? body.session_id : null;
+  const existing = await env.DB.prepare(
+    'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in WHERE po_id = ?',
+  )
+    .bind(poId)
+    .first();
+  if (existing) {
+    await logAudit(env.DB, {
+      userId: user.id,
+      username: user.username,
+      action: 'po_stock_in_duplicate',
+      tableName: 'purchase_orders',
+      rowId: poId,
+      detail: `already stocked in by ${existing.stocked_in_by} at ${existing.stocked_in_at}`,
+    });
+    return json(
+      {
+        error: 'already_stocked_in',
+        stocked_in_at: existing.stocked_in_at,
+        stocked_in_by: existing.stocked_in_by,
+      },
+      409,
+      req,
+    );
+  }
+  const now = Date.now();
+  try {
+    await env.DB.prepare(
+      'INSERT INTO po_stocked_in (po_id, stocked_in_at, stocked_in_by, session_id) VALUES (?, ?, ?, ?)',
+    )
+      .bind(poId, now, user.username, sessionId)
+      .run();
+  } catch {
+    // Lost a race with a concurrent stock-in of the same PO: re-read
+    // and answer with the same 409 instead of failing the request.
+    const raced = await env.DB.prepare(
+      'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in WHERE po_id = ?',
+    )
+      .bind(poId)
+      .first();
+    if (raced) {
+      return json(
+        {
+          error: 'already_stocked_in',
+          stocked_in_at: raced.stocked_in_at,
+          stocked_in_by: raced.stocked_in_by,
+        },
+        409,
+        req,
+      );
+    }
+    throw new HttpError(500, 'internal_error');
+  }
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'po_stock_in',
+    tableName: 'purchase_orders',
+    rowId: poId,
+    detail: sessionId || '',
+  });
+  return json({ ok: true, stocked_in_at: now, stocked_in_by: user.username }, 200, req);
+}
+
+// List every stocked-in purchase order, so a client can refresh its
+// local flags after login or after another phone stocked something
+// in. Any user who can view the warehouse may read it.
+async function handleListPoStockedIn(req, env, user) {
+  if (!hasPerm(user.permissions, 'warehouse', 'view')) {
+    throw new HttpError(403, 'forbidden');
+  }
+  const res = await env.DB.prepare(
+    'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in ORDER BY stocked_in_at ASC',
+  ).all();
+  return json({ stocked_in: res.results || [] }, 200, req);
 }
 
 // ---------- handlers ----------
@@ -898,6 +1247,17 @@ async function handlePush(req, env, user) {
       throw new HttpError(403, 'forbidden', `missing permission ${perm[0]}.${perm[1]}`);
     }
   }
+  // v5: warehouse code registry. Rewrites conflicting codes in the
+  // pushed sessions (and records the renames for the client) before
+  // anything is stored, so the stored JSON already has the final
+  // codes. Best-effort: a registry failure must never fail the push —
+  // in that case the push proceeds exactly as v4 did.
+  let renamedCodes = [];
+  try {
+    renamedCodes = await reconcileWarehouseCodes(env.DB, changes);
+  } catch {
+    renamedCodes = [];
+  }
   const stmts = changes.map((c) =>
     env.DB.prepare(
       `INSERT INTO ${c.table} (id, data, updated_at, deleted, updated_by) VALUES (?, ?, ?, ?, ?)
@@ -968,7 +1328,7 @@ async function handlePush(req, env, user) {
   ) {
     await evaluateLowStock(env.DB, { excludeUserId: user.id });
   }
-  return json({ ok: true, server_time: now, applied: changes.length }, 200, req);
+  return json({ ok: true, server_time: now, applied: changes.length, renamed_codes: renamedCodes }, 200, req);
 }
 
 async function handlePull(req, env, user) {
@@ -1397,6 +1757,26 @@ async function handleAdminClear(req, env, user) {
       // ignore: the clear itself already succeeded
     }
   }
+  // v5: the code registry is derived from warehouse sessions, so it
+  // goes with a warehouse clear (a fresh warehouse may re-issue
+  // codes); the PO stock-in flags go with a warehouse or procurement
+  // clear (the stock is gone, or the POs are gone — either way the
+  // flags no longer describe anything real). Clearing only the suit
+  // scope touches neither.
+  if (scope === 'all' || scope === 'warehouse') {
+    try {
+      await env.DB.prepare('DELETE FROM codes').run();
+    } catch {
+      // ignore: the clear itself already succeeded
+    }
+  }
+  if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
+    try {
+      await env.DB.prepare('DELETE FROM po_stocked_in').run();
+    } catch {
+      // ignore: the clear itself already succeeded
+    }
+  }
   // Best-effort R2 cleanup: failures never fail the clear.
   for (const key of photoKeys) {
     try {
@@ -1674,6 +2054,12 @@ export default {
       }
       if (path === '/api/settings' && method === 'POST') {
         return await handlePostSettings(request, env, user);
+      }
+      if (path === '/api/po-stock-in' && method === 'POST') {
+        return await handlePoStockIn(request, env, user);
+      }
+      if (path === '/api/po-stock-in' && method === 'GET') {
+        return await handleListPoStockedIn(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');

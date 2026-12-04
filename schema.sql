@@ -1,10 +1,13 @@
--- ZPTB shared backend schema v4 (Cloudflare D1 / SQLite)
+-- ZPTB shared backend schema v5 (Cloudflare D1 / SQLite)
 -- v2 adds: users.duty, delete_requests, audit_log (see below).
 -- v3 adds: notifications (hub bell).
 -- v4 adds: settings (low-stock notification configuration) and
 -- low_stock_alerts (per-code, per-episode dedup state).
--- Fresh installs only: for an existing v1 database, apply
--- migrate-v2.sql instead — do NOT re-apply this file to a live v1 DB.
+-- v5 adds: po_stocked_in (which purchase orders are already stocked
+-- in) and codes (the warehouse code registry: which code belongs to
+-- which goods, so the server can rename a conflicting code on push).
+-- Fresh installs only: for an existing v4 database, apply
+-- migrate-v5.sql instead — do NOT re-apply this file to a live v4 DB.
 -- Apply with:
 --   npx wrangler d1 execute zptb-shared --remote --file=./schema.sql
 --
@@ -106,7 +109,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
   id TEXT PRIMARY KEY, -- server-generated UUID
   user_id TEXT NOT NULL,
   username TEXT NOT NULL,
-  action TEXT NOT NULL, -- 'push', 'delete_request_create', 'delete_request_approve', 'delete_request_reject', 'clear', 'user_create', 'user_patch', 'settings_update'
+  action TEXT NOT NULL, -- 'push', 'delete_request_create', 'delete_request_approve', 'delete_request_reject', 'clear', 'user_create', 'user_patch', 'settings_update', 'po_stock_in', 'po_stock_in_duplicate'
   table_name TEXT,
   row_id TEXT,
   detail TEXT NOT NULL DEFAULT '',
@@ -157,3 +160,31 @@ CREATE TABLE IF NOT EXISTS low_stock_alerts (
   quantity REAL, -- latest quantity when last evaluated
   updated_at INTEGER NOT NULL -- ms epoch of last evaluation
 );
+
+-- v5: PO stock-in flags. One row per purchase order that has been
+-- stocked into the warehouse. The first stock-in wins: a second
+-- attempt for the same po_id is rejected (409 already_stocked_in)
+-- with the original date and checker, so a PO can never be stocked
+-- in twice — even from a different phone, which cannot see the
+-- first phone's localStorage flag.
+CREATE TABLE IF NOT EXISTS po_stocked_in (
+  po_id TEXT PRIMARY KEY, -- purchase order id (server id; for an Excel-imported PO, the stable client-generated id)
+  stocked_in_at INTEGER NOT NULL, -- ms epoch of the first stock-in
+  stocked_in_by TEXT NOT NULL, -- username of the checker who stocked it in
+  session_id TEXT -- warehouse_checks record id that did the stock-in (optional)
+);
+
+-- v5: warehouse code registry. The server is the authority for which
+-- code belongs to which goods: every code pushed in a warehouse
+-- session is checked against this table (see reconcileWarehouseCodes
+-- in src/index.js). item_key is the goods identity key (same
+-- partition as the warehouse site's itemKey()); codes are never
+-- freed when a session is deleted, so a serial is never re-issued.
+CREATE TABLE IF NOT EXISTS codes (
+  code TEXT PRIMARY KEY, -- warehouse code, e.g. FG-TS-001
+  item_key TEXT NOT NULL, -- identity key of the goods holding this code
+  session_id TEXT, -- warehouse_sessions row id that registered the code
+  updated_at INTEGER NOT NULL -- ms epoch of last registration/update
+);
+
+CREATE INDEX IF NOT EXISTS idx_codes_item_key ON codes(item_key);
