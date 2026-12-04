@@ -1816,7 +1816,12 @@ async function handleEditRequestCreate(req, env, user) {
     throw new HttpError(403, 'forbidden');
   }
   const body = await readJson(req);
-  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  // Field aliases from the warehouse client: it sends item_id for the
+  // goods code and row_id for the session id (and may send code as an
+  // empty string when the item has no code yet). Prefer the canonical
+  // names, fall back to the aliases.
+  let code = typeof body.code === 'string' ? body.code.trim() : '';
+  if (!code && typeof body.item_id === 'string') code = body.item_id.trim();
   if (!code || code.length > 64) throw new HttpError(400, 'invalid_request');
   const changes = normalizeEditChanges(body.changes);
   if (!changes) throw new HttpError(400, 'invalid_request');
@@ -1825,7 +1830,11 @@ async function handleEditRequestCreate(req, env, user) {
     throw new HttpError(400, 'invalid_request');
   }
   const sessionId =
-    typeof body.session_id === 'string' && body.session_id ? body.session_id : null;
+    typeof body.session_id === 'string' && body.session_id
+      ? body.session_id
+      : typeof body.row_id === 'string' && body.row_id
+        ? body.row_id
+        : null;
   // The item must exist in the server's warehouse data. The edit
   // always lands on the latest session holding the code (see
   // findLatestSessionWithCode); a supplied session_id is only a hint

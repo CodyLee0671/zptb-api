@@ -133,7 +133,11 @@ npx wrangler d1 execute zptb-shared --remote --file=./migrate-v5.sql
     字段（`qty` / `quantity` 当数量、`remarks` 当备注），货号本身改
     不了。旧值由服务端按库里存的货照抄，不用客户端报。货不存在返
     回 404 `row_not_found`；同一货号已有待处理的申请返回 409
-    `request_pending`。成功返回 201 `{request}`。
+    `request_pending`。成功返回 201 `{request}`。客户端别名：仓库站
+    发的是 `{item_id, row_id, changes}`——`item_id` 在 `code` 为空或
+    缺失时当货号用（注意客户端的 `item_id` 是行 UUID，不是货号，所
+    以 `code` 为空时实际会 404 `row_not_found`，属实报错；有货号的
+    正常提交都带 `code`），`row_id` 在 `session_id` 缺失时当会话提示用。
   - `GET /api/edit-requests`（admin 或 `warehouse.manage` 权限）：
     列出申请，待处理的在前，再按创建时间倒序。
   - `POST /api/edit-requests/:id/approve`（仅管理员，要
@@ -797,7 +801,7 @@ CORS：允许
 | `GET /api/admin/delete-requests` | admin | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
 | `POST /api/admin/delete-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；目标行打上 `deleted=1`，申请变 `approved`；已决定过返回 400 `not_pending` |
 | `POST /api/admin/delete-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；行不动，申请变 `rejected`；已决定过返回 400 `not_pending` |
-| `POST /api/edit-requests` | `warehouse.edit` | `{code, session_id?, changes, reason?}` → `201 {request}`；`changes` 只认数量/颜色/码数/成分/备注；重复申请 409 `request_pending`，货不存在 404 `row_not_found` |
+| `POST /api/edit-requests` | `warehouse.edit` | `{code, session_id?, changes, reason?}` → `201 {request}`；`changes` 只认数量/颜色/码数/成分/备注；重复申请 409 `request_pending`，货不存在 404 `row_not_found`。客户端别名：`item_id` 可代替 `code`（`code` 为空或缺失时取 `item_id`；`item_id` 是客户端内部行 UUID 时会 404 `row_not_found`，属实报错），`row_id` 可代替 `session_id`（只认字符串） |
 | `GET /api/edit-requests` | admin 或 `warehouse.manage` | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
 | `POST /api/edit-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；新值写进最新一次盘点里该货号的记录，申请变 `approved`；身份字段变了会同步更新货号注册表；已决定过返回 400 `not_pending`，货不在库里返回 404 `row_not_found` |
 | `POST /api/edit-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；库里数据不动，申请变 `rejected`；已决定过返回 400 `not_pending` |

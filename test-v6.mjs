@@ -414,6 +414,34 @@ check('po-stock-in still 200', r.status === 200 && r.data.ok === true, JSON.stri
 r = await call('/api/po-stock-in', { method: 'POST', token: tRuku, body: { po_id: po9 } });
 check('po-stock-in duplicate still 409', r.status === 409 && r.data.error === 'already_stocked_in', JSON.stringify(r.data));
 
+console.log('== (i) client field aliases (item_id / row_id) ==');
+// FG-TS-001 is at value 5 after section (d); no pending request for it now.
+r = await call('/api/edit-requests', { method: 'POST', token: tWenyuan, body: { item_id: 'FG-TS-001', row_id: S1, changes: { value: 8 } } });
+check(
+  'create with item_id + row_id aliases 201, code resolved, session hint kept',
+  r.status === 201 && r.data.request.code === 'FG-TS-001' && r.data.request.session_id === S1 && r.data.request.old_values.value === 5 && r.data.request.new_values.value === 8,
+  JSON.stringify(r.data),
+);
+const reqF = r.data.request.id;
+r = await call(`/api/edit-requests/${reqF}/approve`, { method: 'POST', token: tCody });
+check('approve alias request 200', r.status === 200 && r.data.request.status === 'approved', JSON.stringify(r.data));
+sessions = await pullSessions(tCody);
+check('alias approval writes value 8', sessions[S1] && sessions[S1].items.find((i) => i.code === 'FG-TS-001').value === 8, JSON.stringify(sessions[S1]));
+r = await call('/api/edit-requests', { method: 'POST', token: tWenyuan, body: { code: '', item_id: 'FG-TS-002', changes: { value: 3 } } });
+check('empty code falls back to item_id 201', r.status === 201 && r.data.request.code === 'FG-TS-002', JSON.stringify(r.data));
+const reqG = r.data.request.id;
+r = await call(`/api/edit-requests/${reqG}/reject`, { method: 'POST', token: tCody });
+check('reject alias request 200, no pending left', r.status === 200 && r.data.request.status === 'rejected', JSON.stringify(r.data));
+r = await call('/api/edit-requests', { method: 'POST', token: tWenyuan, body: { item_id: randomUUID(), changes: { value: 1 } } });
+check('item_id that is not a code is 404 row_not_found (honest error)', r.status === 404 && r.data.error === 'row_not_found', JSON.stringify(r.data));
+r = await call('/api/edit-requests', { method: 'POST', token: tWenyuan, body: { code: 'FG-TS-003', row_id: S2, changes: { value: 9 } } });
+check('row_id hint not holding the code is 404', r.status === 404 && r.data.error === 'row_not_found', JSON.stringify(r.data));
+r = await call('/api/edit-requests', { method: 'POST', token: tWenyuan, body: { item_id: 'FG-TS-004', changes: { remark: '别名测试' } } });
+check('item_id alone (no code field) 201', r.status === 201 && r.data.request.code === 'FG-TS-004', JSON.stringify(r.data));
+const reqH = r.data.request.id;
+r = await call(`/api/edit-requests/${reqH}/reject`, { method: 'POST', token: tCody });
+check('reject item_id-only request 200', r.status === 200 && r.data.request.status === 'rejected', JSON.stringify(r.data));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {
   console.log('failures:', failures.join(', '));
