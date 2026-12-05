@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v11）
+# zptb-api — ZPTB 共享后端（v12）
 
 一个 Cloudflare Worker，给四个静态网站共用一个数据库：
 
@@ -11,6 +11,40 @@
 
 四个网站本身保持静态不变，只改 JS：登录后把数据同步到这里。
 照片存在 R2，文字数据存在 D1。全部免费额度内，预期 $0/月。
+
+## v12 改了什么（大货订单删除审批，相对 v11）
+
+大货订单的删除申请不再只有管理员能批：老板 / 文员主管
+（文员A）/ 管理员任意一人（即有 `bulk.approve` 的人）都能批，
+和状态审批、编辑审批共用同一权限。其它表（仓库 / 西装 /
+采购 / 客户）的删除申请不变，仍只有管理员能批。无新表、
+不用迁移，删除申请仍存 `delete_requests`。
+
+- 提申请还是 `POST /api/delete-requests`
+  `{table:'bulk_orders', row_id, reason?}`。通知除所有管理员外，
+  也发给所有有 `bulk.approve` 的人（type `delete_request`，
+  link `admin-delete-requests`，body 带订单号、申请人、原因）；
+  管理员若也有 `bulk.approve` 只收一条，不重复。
+- `GET /api/bulk/delete-requests`，要 `bulk.view`。审批人看全部
+  pending 的大货删除申请；普通人看自己发起的（全部状态）。
+  每行附 `order_no` 和 `order_summary`
+  （`customer_name` / `company` / `phone` / `delivery_date` /
+  `status` / `total` / `deposit` / `currency`，防御式读取，
+  没有的为 `null`；订单已删后摘要只剩行 id 充当订单号）。
+- `POST /api/bulk/delete-requests/:id/approve|reject`，要
+  `bulk.approve`。只处理 `table_name='bulk_orders'` 的申请，
+  其它表的申请在这里一律 404，批不了仓库/西装/采购的行。
+  批准与管理员批准一致：目标行打墓碑（`data='{}'`、
+  `deleted=1`，并发守卫原子），申请变 `approved`；驳回行不动。
+  决定后通知申请人（type `delete_decision`，link `bulk`，
+  body 带订单号）。返回 `{request}`（附 `order_no` +
+  `order_summary`，批准时摘要取删除前的值）。已决定过返回
+  400 `not_pending`。
+- 管理员原路径 `GET /api/admin/delete-requests`、
+  `POST /api/admin/delete-requests/:id/approve|reject` 不变，
+  管理员照样能批大货订单的删除申请。审计 action 不变：
+  `delete_request_create` / `delete_request_approve` /
+  `delete_request_reject`。
 
 ## v11 改了什么（大货订单编辑审批，相对 v10）
 
@@ -696,7 +730,9 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 
 ## 删除申请流程
 
-用户不能直接删服务端的行，流程是“申请 → 管理员批准/驳回”：
+用户不能直接删服务端的行，流程是“申请 → 批准/驳回”。
+大货订单（`bulk_orders`）的删除申请老板 / 文员A / 管理员
+任意一人可批（见 v12 章节）；其它表只有管理员能批：
 
 1. 用户申请：`POST /api/delete-requests`，body
    `{table, row_id, reason?}`。任何登录用户都可以申请，不限于
@@ -704,15 +740,22 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
    最长 500 字符；同一行同时只能有一个待处理的申请（重复申请返回
    400 `request_pending`）；行不存在、或已经被删除，返回 404
    `row_not_found`。成功返回 201 `{request}`。
-2. 管理员查看：`GET /api/admin/delete-requests`，待处理的排在前面，
-   再按创建时间倒序。
-3. 管理员批准：`POST /api/admin/delete-requests/:id/approve`。
+2. 查看：管理员 `GET /api/admin/delete-requests`（全部表），
+   待处理的排在前面，再按创建时间倒序；大货订单的申请审批人
+   也可走 `GET /api/bulk/delete-requests`（只看大货，附订单号
+   和订单摘要），普通人看自己发起的。
+3. 批准：管理员 `POST /api/admin/delete-requests/:id/approve`；
+   大货订单审批人也可走
+   `POST /api/bulk/delete-requests/:id/approve`（要
+   `bulk.approve`，其它表的申请在这里 404）。
    服务端把目标行打上 `deleted=1`（同时更新 `updated_at` /
    `updated_by`），下次 pull 各设备收到墓碑行、删掉本地行。
    申请状态变成 `approved`。批准时行已经被删了也不报错，
    照样批准（行保持 `deleted=1`）。
-4. 管理员驳回：`POST /api/admin/delete-requests/:id/reject`，
-   行不动，申请状态变成 `rejected`。
+4. 驳回：管理员 `POST /api/admin/delete-requests/:id/reject`；
+   大货订单审批人也可走
+   `POST /api/bulk/delete-requests/:id/reject`。行不动，
+   申请状态变成 `rejected`。
 
 批准 / 驳回都要 `admin.approveDelete` 权限（admin 默认有）。
 已经决定过的申请再批准/驳回返回 400 `not_pending`，申请不存在
@@ -795,8 +838,8 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | --- | --- | --- |
 | `push` | 每次 push 的每一条改动（各记一条） | `<表名>:<行id>` |
 | `delete_request_create` | 用户提删除申请 | 申请 id |
-| `delete_request_approve` | 管理员批准删除申请 | 申请 id |
-| `delete_request_reject` | 管理员驳回删除申请 | 申请 id |
+| `delete_request_approve` | 批准删除申请（大货可为老板/文员A/管理员） | 申请 id |
+| `delete_request_reject` | 驳回删除申请（大货可为老板/文员A/管理员） | 申请 id |
 | `clear` | 一键清空 | `<scope>:<每张表的行数 JSON>` |
 | `user_create` | 管理员建号 | 新用户名 |
 | `user_patch` | 管理员改号（角色 / duty / 权限 / 密码 / 停用） | 用户名 |
@@ -817,10 +860,10 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 
 | type | 什么时候写 | 给谁 | link 跳到哪 |
 | --- | --- | --- | --- |
-| `delete_request` | 有人提删除申请 | 所有管理员 | `admin-delete-requests`（删除申请审批页） |
+| `delete_request` | 有人提删除申请 | 所有管理员；大货订单的申请另加所有有 `bulk.approve` 的人（老板/文员A，与管理员去重） | `admin-delete-requests`（删除申请审批页） |
 | `edit_request`（v6） | 有人提修改数据申请 | 所有管理员 | `admin-edit-requests`（修改申请审批页） |
 | `po_new` | 同步上传一张新采购单 | 按这张单的 `visible_to` 能看到它的人，上传者本人除外 | `warehouse-check-domestic`（查货-国内货物页） |
-| `delete_decision` | 管理员批准/驳回删除申请 | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement` |
+| `delete_decision` | 批准/驳回删除申请（大货可由老板/文员A/管理员批，其它表管理员批） | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement`、大货 `bulk` |
 | `edit_decision`（v6） | 管理员批准/驳回修改数据申请 | 当初申请人 | `warehouse`（仓库货物查询页） |
 | `order_status_request`（v10） | 普通文员申请改大货订单状态 | 所有有 `bulk.approve` 的人 + 管理员 | `bulk`（大货订单页） |
 | `order_status_decision`（v10） | 状态申请被批准/驳回 | 当初申请人 | `bulk`（大货订单页） |
@@ -1045,6 +1088,9 @@ CORS：允许
 | `GET /api/admin/delete-requests` | admin | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
 | `POST /api/admin/delete-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；目标行打上 `deleted=1`，申请变 `approved`；已决定过返回 400 `not_pending` |
 | `POST /api/admin/delete-requests/:id/reject` | admin + `admin.approveDelete` | → `{request}`；行不动，申请变 `rejected`；已决定过返回 400 `not_pending` |
+| `GET /api/bulk/delete-requests` | `bulk.view` | → `{requests:[...]}`（只含大货订单删除申请，每行附 `order_no` + `order_summary`）；审批人看全部 pending，普通人看自己发起的（见 v12 章节） |
+| `POST /api/bulk/delete-requests/:id/approve` | `bulk.approve` | → `{request}`（附 `order_no` + `order_summary`）；订单行打墓碑并抹掉内容，申请变 `approved`，通知发起人；非大货表的申请 404，已决定过 400 `not_pending` |
+| `POST /api/bulk/delete-requests/:id/reject` | `bulk.approve` | → `{request}`（附 `order_no` + `order_summary`）；订单不动，申请变 `rejected`，通知发起人；非大货表的申请 404，已决定过 400 `not_pending` |
 | `POST /api/edit-requests` | `warehouse.edit` | `{code, session_id?, changes, reason?}` → `201 {request}`；`changes` 只认数量/颜色/码数/成分/备注；重复申请 409 `request_pending`，货不存在 404 `row_not_found`。客户端别名：`item_id` 可代替 `code`（`code` 为空或缺失时取 `item_id`；`item_id` 是客户端内部行 UUID 时会 404 `row_not_found`，属实报错），`row_id` 可代替 `session_id`（只认字符串） |
 | `GET /api/edit-requests` | admin 或 `warehouse.manage` | → `{requests:[...]}`，待处理的在前，再按创建时间倒序 |
 | `POST /api/edit-requests/:id/approve` | admin + `admin.approveDelete` | → `{request}`；新值写进最新一次盘点里该货号的记录，申请变 `approved`；身份字段变了会同步更新货号注册表；已决定过返回 400 `not_pending`，货不在库里返回 404 `row_not_found` |
@@ -1090,6 +1136,7 @@ CORS：允许
 | `test-v10.mjs` | v10 本地测试（大货订单权限/同步/状态审批/文件/配置/清空）：`node test-v10.mjs`，不联网、不碰线上库 |
 | `migrate-v11.sql` | v10 → v11 迁移：新建 `bulk_edit_requests` 及索引。Worker 也会懒建表，迁移跑一次即可 |
 | `test-v11.mjs` | v11 本地测试（大货订单编辑审批）：`node test-v11.mjs`，不联网、不碰线上库 |
+| `test-v12.mjs` | v12 本地测试（大货订单删除审批）：`node test-v12.mjs`，不联网、不碰线上库 |
 | `test-v5.mjs` | v5 本地测试（采购单已入库标记 + 货号注册表）：`node test-v5.mjs`，不联网、不碰线上库 |
 | `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份、货号注册、入库标记 |
 | `README.md` | 本文件 |

@@ -669,18 +669,23 @@ async function notifyUser(db, { userId, type, title, body, link, tableName = nul
   }
 }
 
-// Notify every enabled admin (used for delete requests).
+// Notify every enabled admin (used for delete requests). Returns the
+// ids notified so a caller that also notifies another approver group
+// (bulk-order delete requests) can dedupe people in both groups.
 async function notifyAdmins(db, { type, title, body, link, tableName = null }) {
+  const notified = [];
   try {
     const res = await db
       .prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0")
       .all();
     for (const r of res.results || []) {
       await notifyUser(db, { userId: r.id, type, title, body, link, tableName });
+      notified.push(r.id);
     }
   } catch {
     // swallow: notifications must never break the request
   }
+  return notified;
 }
 
 // Read a purchase order's display fields tolerantly: the procurement
@@ -2176,8 +2181,10 @@ function publicEditRequest(row) {
 // ---------- delete requests ----------
 
 // Any logged-in user may ask for a row to be deleted; only an admin
-// with admin.approveDelete may approve or reject it. Users can no
-// longer delete rows via sync push.
+// with admin.approveDelete may approve or reject it — except
+// bulk_orders rows, which any bulk.approve holder （老板 / 文员A /
+// admin) may also decide via /api/bulk/delete-requests*. Users can
+// no longer delete rows via sync push.
 const TABLE_WRITE_PERMS = {
   warehouse_sessions: [['warehouse', 'edit'], ['warehouse', 'manage']],
   warehouse_checks: [['warehouse', 'check'], ['warehouse', 'manage']],
@@ -2250,13 +2257,26 @@ async function handleDeleteRequestCreate(req, env, user) {
     tableName: table, rowId, detail: id,
   });
   const tableName = TABLE_DISPLAY_NAMES[table] || table;
-  const notifyBody = reason
-    ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
-    : `${user.username} 申请删除${tableName}的一行数据`;
-  await notifyAdmins(env.DB, {
+  // Bulk-order deletions can be decided by any bulk.approve holder
+  // （老板 / 文员A / admin), not only admins, so those approvers get
+  // the bell too; an admin who also holds bulk.approve is notified
+  // once (notifyAdmins reports who it already told).
+  const notifyBody = table === 'bulk_orders'
+    ? `${user.username} 申请删除大货订单 ${orderDisplayNo(row.data, rowId)}${reason ? '，原因：' + reason : ''}，请审批。`
+    : reason
+      ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
+      : `${user.username} 申请删除${tableName}的一行数据`;
+  const adminIds = await notifyAdmins(env.DB, {
     type: 'delete_request', title: '有新的删除申请', body: notifyBody,
     link: 'admin-delete-requests', tableName: table,
   });
+  if (table === 'bulk_orders') {
+    await notifyOrderApprovers(env.DB, {
+      type: 'delete_request', title: '有新的删除申请', body: notifyBody,
+      link: 'admin-delete-requests', tableName: 'bulk_orders',
+      excludeIds: adminIds,
+    });
+  }
   return json({ request }, 201, req);
 }
 
@@ -2269,96 +2289,172 @@ async function handleAdminListDeleteRequests(req, env, user) {
   return json({ requests: res.results || [] }, 200, req);
 }
 
-async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+// Display summary of a bulk order for the delete-approval list. The
+// orders site owns the data shape, so read the plausible spellings
+// defensively and null out anything unusable.
+function bulkOrderSummary(data, fallbackId) {
+  const obj = parseDataObject(data) || {};
+  const customer = obj.customer && typeof obj.customer === 'object' ? obj.customer : {};
+  const pick = (...values) => {
+    for (const v of values) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return null;
+  };
+  return {
+    order_no: orderDisplayNo(obj, fallbackId),
+    customer_name: pick(customer.name, obj.customer_name, obj.customerName, obj.name),
+    company: pick(customer.company, obj.company, obj.company_name, obj.companyName),
+    phone: pick(customer.phone, obj.customer_phone, obj.phone),
+    delivery_date: pick(obj.delivery_date, obj.deliveryDate, obj.due_date, obj.dueDate),
+    status: typeof obj.status === 'string' && obj.status ? obj.status : null,
+    total: pick(obj.total, obj.total_amount, obj.totalAmount, obj.amount),
+    deposit: pick(obj.deposit),
+    currency: pick(obj.currency),
+  };
+}
+
+function publicBulkDeleteRequest(row, summary) {
+  return { ...row, order_no: summary.order_no, order_summary: summary };
+}
+
+// GET /api/bulk/delete-requests
+// Bulk-order delete requests only: bulk.approve holders （老板 /
+// 文员A / admin) see every pending one; other bulk.view users see
+// their own (all states, so they can track the outcome).
+async function handleListBulkDeleteRequests(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const res = isApprover
+    ? await env.DB.prepare(
+        "SELECT * FROM delete_requests WHERE table_name = 'bulk_orders' AND status = 'pending' ORDER BY created_at DESC LIMIT 500",
+      ).all()
+    : await env.DB.prepare(
+        "SELECT * FROM delete_requests WHERE table_name = 'bulk_orders' AND requested_by = ? ORDER BY created_at DESC LIMIT 500",
+      ).bind(user.id).all();
+  const summaries = new Map();
+  const requests = [];
+  for (const r of res.results || []) {
+    if (!summaries.has(r.row_id)) {
+      const row = await env.DB.prepare('SELECT data FROM bulk_orders WHERE id = ?')
+        .bind(r.row_id).first();
+      summaries.set(r.row_id, bulkOrderSummary(row?.data, r.row_id));
+    }
+    requests.push(publicBulkDeleteRequest(r, summaries.get(r.row_id)));
+  }
+  return json({ requests }, 200, req);
+}
+
+// Shared approve/reject core for delete requests. The admin routes
+// decide any table; the bulk routes (bulkOnly) decide bulk_orders
+// only and answer 404 for anything else, so a bulk.approve holder
+// can never delete warehouse/suit/procurement rows through them.
+// Returns the updated request plus, for bulk orders, the order
+// number/summary captured before the payload is scrubbed.
+async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = false } = {}) {
   const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
     .bind(requestId)
     .first();
-  if (!request) throw new HttpError(404, 'not_found');
+  if (!request || (bulkOnly && request.table_name !== 'bulk_orders')) {
+    throw new HttpError(404, 'not_found');
+  }
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
   const row = await env.DB.prepare(`SELECT id, data, deleted FROM ${request.table_name} WHERE id = ?`)
     .bind(request.row_id)
     .first();
-  if (!row) throw new HttpError(404, 'row_not_found');
+  const isBulk = request.table_name === 'bulk_orders';
+  const orderSummary = isBulk ? bulkOrderSummary(row?.data, request.row_id) : null;
   const now = Date.now();
-  const pendingGuard = "EXISTS (SELECT 1 FROM delete_requests WHERE id = ? AND status = 'pending')";
-  const stmts = [
-    // Scrub the payload like an admin clear does; the tombstone that
-    // pull delivers carries no business data. The EXISTS guard makes
-    // a concurrent reject win cleanly: no claim, no deletion.
-    env.DB.prepare(
-      `UPDATE ${request.table_name} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ? WHERE id = ? AND ${pendingGuard}`,
-    ).bind(now, user.id, request.row_id, requestId),
-    env.DB.prepare(
-      "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-    ).bind(user.id, now, requestId),
-  ];
-  // Derived state tied to the deleted row goes with it.
-  const data = parseDataObject(row.data);
-  if (request.table_name === 'warehouse_sessions') {
-    stmts.push(env.DB.prepare('DELETE FROM codes WHERE session_id = ?').bind(request.row_id));
-    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
-    const codes = [...new Set((data?.items || []).map((it) => normalizeWarehouseCode(it?.code)).filter(Boolean))];
-    for (let i = 0; i < codes.length; i += 90) {
-      const chunk = codes.slice(i, i + 90);
-      stmts.push(env.DB.prepare(
-        `DELETE FROM low_stock_alerts WHERE UPPER(code) IN (${chunk.map(() => '?').join(',')})`,
-      ).bind(...chunk));
+  if (approve) {
+    if (!row) throw new HttpError(404, 'row_not_found');
+    const pendingGuard = "EXISTS (SELECT 1 FROM delete_requests WHERE id = ? AND status = 'pending')";
+    const stmts = [
+      // Scrub the payload like an admin clear does; the tombstone that
+      // pull delivers carries no business data. The EXISTS guard makes
+      // a concurrent reject win cleanly: no claim, no deletion.
+      env.DB.prepare(
+        `UPDATE ${request.table_name} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ? WHERE id = ? AND ${pendingGuard}`,
+      ).bind(now, user.id, request.row_id, requestId),
+      env.DB.prepare(
+        "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+      ).bind(user.id, now, requestId),
+    ];
+    // Derived state tied to the deleted row goes with it.
+    const data = parseDataObject(row.data);
+    if (request.table_name === 'warehouse_sessions') {
+      stmts.push(env.DB.prepare('DELETE FROM codes WHERE session_id = ?').bind(request.row_id));
+      stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
+      const codes = [...new Set((data?.items || []).map((it) => normalizeWarehouseCode(it?.code)).filter(Boolean))];
+      for (let i = 0; i < codes.length; i += 90) {
+        const chunk = codes.slice(i, i + 90);
+        stmts.push(env.DB.prepare(
+          `DELETE FROM low_stock_alerts WHERE UPPER(code) IN (${chunk.map(() => '?').join(',')})`,
+        ).bind(...chunk));
+      }
+    } else if (request.table_name === 'warehouse_checks') {
+      stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
+    } else if (request.table_name === 'purchase_orders') {
+      stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE po_id = ?').bind(request.row_id));
     }
-  } else if (request.table_name === 'warehouse_checks') {
-    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
-  } else if (request.table_name === 'purchase_orders') {
-    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE po_id = ?').bind(request.row_id));
+    const results = await runBatches(env.DB, stmts);
+    if (!results[1]?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
+  } else {
+    const result = await env.DB.prepare(
+      "UPDATE delete_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+    ).bind(user.id, now, requestId).run();
+    if (!result?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   }
-  const results = await runBatches(env.DB, stmts);
-  if (!results[1]?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
     .bind(requestId)
     .first();
   await logAudit(env.DB, {
-    userId: user.id, username: user.username, action: 'delete_request_approve',
+    userId: user.id, username: user.username,
+    action: approve ? 'delete_request_approve' : 'delete_request_reject',
     tableName: request.table_name, rowId: request.row_id, detail: requestId,
   });
-  const approveTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
+  const tableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
   await notifyUser(env.DB, {
-    userId: request.requested_by, type: 'delete_decision', title: '删除申请已通过',
-    body: `你申请删除${approveTableName}的一行数据已通过。`,
+    userId: request.requested_by, type: 'delete_decision',
+    title: approve ? '删除申请已通过' : '删除申请被驳回',
+    body: isBulk
+      ? `你申请删除大货订单 ${orderSummary.order_no} ${approve ? '已通过' : '已被驳回'}。`
+      : `你申请删除${tableName}的一行数据${approve ? '已通过' : '已被驳回'}。`,
     link: tableLink(request.table_name), tableName: request.table_name,
   });
-  if (request.table_name.startsWith('warehouse') || request.table_name === 'purchase_orders') {
+  if (approve &&
+      (request.table_name.startsWith('warehouse') || request.table_name === 'purchase_orders')) {
     await evaluateLowStock(env.DB, {});
   }
+  return { updated, orderSummary };
+}
+
+async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
+  const { updated } = await decideDeleteRequest(env, user, requestId, true);
   return json({ request: updated }, 200, req);
 }
 
 async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
   requireAdmin(user);
   requireAdminPerm(user, 'approveDelete');
-  const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
-    .bind(requestId)
-    .first();
-  if (!request) throw new HttpError(404, 'not_found');
-  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
-  const now = Date.now();
-  const result = await env.DB.prepare(
-    "UPDATE delete_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-  ).bind(user.id, now, requestId).run();
-  if (!result?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
-  const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
-    .bind(requestId)
-    .first();
-  await logAudit(env.DB, {
-    userId: user.id, username: user.username, action: 'delete_request_reject',
-    tableName: request.table_name, rowId: request.row_id, detail: requestId,
-  });
-  const rejectTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
-  await notifyUser(env.DB, {
-    userId: request.requested_by, type: 'delete_decision', title: '删除申请被驳回',
-    body: `你申请删除${rejectTableName}的一行数据已被驳回。`,
-    link: tableLink(request.table_name), tableName: request.table_name,
-  });
+  const { updated } = await decideDeleteRequest(env, user, requestId, false);
   return json({ request: updated }, 200, req);
+}
+
+// POST /api/bulk/delete-requests/:id/approve|reject
+// Any bulk.approve holder （老板 / 文员A / admin) may decide a
+// bulk-order delete request; other tables are 404 here.
+async function handleDecideBulkDeleteRequest(req, env, user, requestId, approve) {
+  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
+  }
+  const { updated, orderSummary } = await decideDeleteRequest(
+    env, user, requestId, approve, { bulkOnly: true });
+  return json({ request: publicBulkDeleteRequest(updated, orderSummary) }, 200, req);
 }
 
 // ---------- edit requests (v6) ----------
@@ -2622,14 +2718,18 @@ function orderStatusOf(data) {
 // Everyone who may approve a status change: enabled users whose
 // effective permissions carry bulk.approve (boss preset, a senior
 // clerk ticked per-account, and admins unless explicitly limited).
-async function notifyOrderApprovers(db, { type, title, body }) {
+async function notifyOrderApprovers(db, {
+  type, title, body, link = 'bulk', tableName = 'bulk_orders', excludeIds = [],
+}) {
+  const excluded = new Set(excludeIds);
   try {
     const res = await db
       .prepare('SELECT id, role, duty, permissions FROM users WHERE disabled = 0')
       .all();
     for (const r of res.results || []) {
+      if (excluded.has(r.id)) continue;
       if (hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'bulk', 'approve')) {
-        await notifyUser(db, { userId: r.id, type, title, body, link: 'bulk', tableName: 'bulk_orders' });
+        await notifyUser(db, { userId: r.id, type, title, body, link, tableName });
       }
     }
   } catch {
@@ -3678,6 +3778,17 @@ export default {
       const rejectStatusMatch = /^\/api\/bulk\/status-requests\/([^/]+)\/reject$/.exec(path);
       if (rejectStatusMatch && method === 'POST') {
         return await handleDecideOrderStatusRequest(request, env, user, decodeURIComponent(rejectStatusMatch[1]), false);
+      }
+      if (path === '/api/bulk/delete-requests' && method === 'GET') {
+        return await handleListBulkDeleteRequests(request, env, user);
+      }
+      const approveBulkDeleteMatch = /^\/api\/bulk\/delete-requests\/([^/]+)\/approve$/.exec(path);
+      if (approveBulkDeleteMatch && method === 'POST') {
+        return await handleDecideBulkDeleteRequest(request, env, user, decodeURIComponent(approveBulkDeleteMatch[1]), true);
+      }
+      const rejectBulkDeleteMatch = /^\/api\/bulk\/delete-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectBulkDeleteMatch && method === 'POST') {
+        return await handleDecideBulkDeleteRequest(request, env, user, decodeURIComponent(rejectBulkDeleteMatch[1]), false);
       }
       if (path === '/api/bulk/edit-requests' && method === 'GET') {
         return await handleListBulkEditRequests(request, env, user);
