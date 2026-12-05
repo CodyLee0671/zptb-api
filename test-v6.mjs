@@ -409,6 +409,9 @@ check(
 
 console.log('== (h) v5 routes still work ==');
 const po9 = randomUUID();
+await call('/api/sync/push', { method: 'POST', token: tCody, body: { changes: [
+  { table: 'purchase_orders', id: po9, data: { visible_to: ['*'], items: [] } },
+] } });
 r = await call('/api/po-stock-in', { method: 'POST', token: tRuku, body: { po_id: po9 } });
 check('po-stock-in still 200', r.status === 200 && r.data.ok === true, JSON.stringify(r.data));
 r = await call('/api/po-stock-in', { method: 'POST', token: tRuku, body: { po_id: po9 } });

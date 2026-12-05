@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS notifications (
   body TEXT NOT NULL,
   link TEXT, -- hub front-end anchor, e.g. 'admin-delete-requests'
   created_at INTEGER NOT NULL, -- ms epoch
-  read_at INTEGER -- ms epoch when marked read; NULL = unread
+  read_at INTEGER, -- ms epoch when marked read; NULL = unread
+  table_name TEXT -- v9: business table this notification concerns (NULL on old rows)
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, read_at, created_at);
@@ -211,3 +212,27 @@ CREATE TABLE IF NOT EXISTS codes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_codes_item_key ON codes(item_key);
+
+-- v9: login / code-exchange rate limiting. Key is a hash, never raw
+-- ip/username. Rows are cleaned up by the scheduled job.
+CREATE TABLE IF NOT EXISTS login_attempts (
+  key TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL,
+  locked_until INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+-- v9: photo ownership registry. New photo keys embed the site
+-- (photos/<site>/<photoId>/...); this row binds key -> site/uploader
+-- so a viewer of one site cannot read another site's photos.
+CREATE TABLE IF NOT EXISTS photo_objects (
+  key TEXT PRIMARY KEY,
+  site TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_photo_objects_site ON photo_objects(site);

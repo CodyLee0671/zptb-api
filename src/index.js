@@ -68,8 +68,18 @@ const SITE_VIEW_PERM = {
 
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes, one-time
-const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_ITERATIONS = 600000;
+const LEGACY_PBKDF2_ITERATIONS = 100000;
+const MIN_PASSWORD_LENGTH = 8;
 const MAX_BATCH_STATEMENTS = 50; // D1 batch limit per call
+const MAX_PUSH_CHANGES = 500;
+const MAX_CHANGE_DATA_BYTES = 5 * 1024 * 1024;
+const MAX_ROW_ID_LENGTH = 128;
+const MAX_PULL_ROWS = 1000;
+const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
+const LOGIN_MAX_FAILURES = 10;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const EXCHANGE_MAX_FAILURES = 20;
 
 // Low-stock notifications (v4): a warehouse item whose latest quantity
 // drops to/below its threshold notifies the configured recipients.
@@ -119,23 +129,39 @@ async function sha256Hex(text) {
   return bytesToHex(new Uint8Array(d));
 }
 
-async function hashPassword(password, saltB64) {
+async function derivePassword(password, saltB64, iterations) {
   const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, [
     'deriveBits',
   ]);
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: base64ToBytes(saltB64), iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: base64ToBytes(saltB64), iterations, hash: 'SHA-256' },
     key,
     256,
   );
   return bytesToBase64(new Uint8Array(bits));
 }
-// NOTE: plain string comparison, not constant-time. The hash is a
-// high-entropy PBKDF2 output and login is behind Cloudflare's edge;
-// a timing attack on this endpoint is not a realistic risk for this
-// small trusted team. Revisit if the user base ever grows.
+// New hashes carry their iteration count so the cost can be raised
+// again later. Bare base64 hashes are the pre-v9 format (100k).
+async function hashPassword(password, saltB64) {
+  const hash = await derivePassword(password, saltB64, PBKDF2_ITERATIONS);
+  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${hash}`;
+}
+function passwordHashIterations(hashB64) {
+  const m = /^pbkdf2-sha256\$(\d+)\$/.exec(hashB64 || '');
+  return m ? Number.parseInt(m[1], 10) : LEGACY_PBKDF2_ITERATIONS;
+}
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 async function verifyPassword(password, saltB64, hashB64) {
-  return (await hashPassword(password, saltB64)) === hashB64;
+  const iterations = passwordHashIterations(hashB64);
+  const expected = hashB64.startsWith('pbkdf2-sha256$')
+    ? hashB64.slice(hashB64.lastIndexOf('$') + 1)
+    : hashB64;
+  return timingSafeEqual(await derivePassword(password, saltB64, iterations), expected);
 }
 
 // ---------- permissions ----------
@@ -162,39 +188,71 @@ function defaultPermissions(role) {
   };
 }
 
-// Overlay caller-supplied values on the role defaults; unknown keys and
-// non-boolean values are ignored, so a partial object can never widen
-// access beyond the role default by accident.
-function normalizePermissions(role, input) {
-  const base = defaultPermissions(role);
+// Overlay caller-supplied values on a base permission object; unknown
+// keys and non-boolean values are ignored.
+function normalizePermissions(role, input, base = defaultPermissions(role)) {
+  const out = JSON.parse(JSON.stringify(base));
   if (input && typeof input === 'object' && !Array.isArray(input)) {
-    for (const section of Object.keys(base)) {
+    for (const section of Object.keys(out)) {
       const src = input[section];
       if (src && typeof src === 'object' && !Array.isArray(src)) {
-        for (const key of Object.keys(base[section])) {
-          if (typeof src[key] === 'boolean') base[section][key] = src[key];
+        for (const key of Object.keys(out[section])) {
+          if (typeof src[key] === 'boolean') out[section][key] = src[key];
         }
       }
     }
   }
+  return out;
+}
+// Every known key explicitly false. New staff accounts are stored in
+// this complete shape (with only the supplied true values turned on),
+// so a missing key in a NEW account can never be auto-completed into
+// access by the legacy defaults in parsePermissions.
+function blankPermissions() {
+  const base = defaultPermissions('staff');
+  for (const section of Object.keys(base)) {
+    for (const key of Object.keys(base[section])) base[section][key] = false;
+  }
   return base;
+}
+function completePermissions(role, input) {
+  return normalizePermissions(role, input, blankPermissions());
 }
 function hasPerm(perms, section, key) {
   return !!(perms && perms[section] && perms[section][key] === true);
 }
 function parsePermissions(raw, role) {
-  // Admins always get every permission, regardless of what is stored:
-  // the seeded admin row still carries the v1-shaped permissions JSON,
-  // and a stale shape must never restrict an admin. Non-admin users
-  // parse their stored JSON over the staff defaults.
-  if (role === 'admin') return defaultPermissions('admin');
+  let parsed = null;
   try {
-    const p = JSON.parse(raw || '{}');
-    if (p && typeof p === 'object') return normalizePermissions(role, p);
+    parsed = JSON.parse(raw || '{}');
   } catch {
-    // fall through to defaults
+    parsed = null;
   }
-  return defaultPermissions(role);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    // A corrupt/empty stored value must not widen a staff account.
+    // Admins keep the historical all-true fallback for the seeded
+    // v1-shaped row.
+    return role === 'admin' ? defaultPermissions('admin') : blankPermissions();
+  }
+  if (role === 'admin') {
+    // Missing admin keys default to allowed (existing admins are not
+    // locked out), but an explicitly stored false now wins, so a
+    // limited admin really is limited.
+    return normalizePermissions('admin', parsed, defaultPermissions('admin'));
+  }
+  if (Object.keys(parsed).length === 0) return blankPermissions();
+  // Stored staff permissions are authoritative: missing keys are
+  // false, never auto-completed from the broad staff defaults. The
+  // one legacy exception is warehouse.outbound — accounts created
+  // before that key existed have no outbound field and must keep
+  // being able to stock out. New accounts are stored complete (see
+  // completePermissions), so an omitted outbound is explicit false.
+  const out = normalizePermissions(role, parsed, blankPermissions());
+  const wh = parsed.warehouse;
+  if (!wh || typeof wh !== 'object' || typeof wh.outbound !== 'boolean') {
+    out.warehouse.outbound = true;
+  }
+  return out;
 }
 
 // ---------- CORS / responses ----------
@@ -225,6 +283,9 @@ function errJson(err, req) {
   // clear reason instead of a bare 'forbidden'. Never include the
   // message of an unexpected error: it may contain internals.
   if (err instanceof HttpError && err.message && err.message !== code) body.detail = err.message;
+  if (err instanceof HttpError && err.extra && typeof err.extra === 'object') {
+    Object.assign(body, err.extra);
+  }
   return json(body, status, req);
 }
 async function readJson(req) {
@@ -238,6 +299,117 @@ async function readJson(req) {
     throw new HttpError(400, 'invalid_json');
   }
   return body;
+}
+
+
+// ---------- shared data helpers (v9) ----------
+
+function parseDataObject(data) {
+  if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  if (typeof data === 'string') {
+    try {
+      const obj = JSON.parse(data);
+      return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+    } catch { return null; }
+  }
+  return null;
+}
+function normalizeWarehouseCode(code) {
+  return typeof code === 'string' ? code.trim().toUpperCase() : '';
+}
+// A PO visible_to is valid only as an array of short string ids (or
+// '*'). Missing/corrupt values return null and mean ADMIN-ONLY —
+// never silently world-readable.
+function validVisibleTo(data) {
+  const obj = parseDataObject(data);
+  if (!obj || !Array.isArray(obj.visible_to) || obj.visible_to.length > 500) return null;
+  if (!obj.visible_to.every((v) => typeof v === 'string' && v && v.length <= 128)) return null;
+  return obj.visible_to;
+}
+function canSeePurchaseOrder(user, data, deleted = false) {
+  if (user.role === 'admin') return true;
+  const visibleTo = validVisibleTo(data);
+  if (!visibleTo) {
+    // A scrubbed tombstone ({}) carries no audience list; deliver it
+    // to procurement viewers so people who could formerly see the PO
+    // still learn it is gone. Live corrupt POs stay admin-only.
+    return deleted === true;
+  }
+  return visibleTo.includes('*') || visibleTo.includes(user.id);
+}
+async function runBatches(db, stmts) {
+  const out = [];
+  for (let i = 0; i < stmts.length; i += MAX_BATCH_STATEMENTS) {
+    out.push(...(await db.batch(stmts.slice(i, i + MAX_BATCH_STATEMENTS))));
+  }
+  return out;
+}
+async function tableExists(db, table) {
+  try {
+    const row = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").bind(table).first();
+    return !!row;
+  } catch { return false; }
+}
+const auxReady = new WeakSet();
+// v9 auxiliary tables/columns. Created lazily so deploying the Worker
+// before running migrate-v9.sql cannot break login/photos; the
+// migration file records the same schema for fresh installs.
+async function ensureAuxTables(db) {
+  if (auxReady.has(db)) return;
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS login_attempts (
+      key TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL, locked_until INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS photo_objects (
+      key TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT,
+      content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_photo_objects_site ON photo_objects(site, created_at)'),
+  ]);
+  // Structured scope on notifications so clear does not have to match
+  // generated body text for new notifications.
+  try {
+    const cols = await db.prepare('PRAGMA table_info(notifications)').all();
+    const names = new Set((cols.results || []).map((r) => r.name));
+    if (names.size && !names.has('table_name')) {
+      await db.prepare('ALTER TABLE notifications ADD COLUMN table_name TEXT').run();
+    }
+  } catch { /* older DB without notifications: notify stays best-effort */ }
+  auxReady.add(db);
+}
+function clientIp(req) {
+  return req.headers.get('CF-Connecting-IP') ||
+    (req.headers.get('X-Forwarded-For') || '').split(',')[0].trim() || 'unknown';
+}
+async function checkRateLimit(db, key, maxFailures) {
+  await ensureAuxTables(db);
+  const row = await db.prepare('SELECT failures, window_start, locked_until FROM login_attempts WHERE key = ?').bind(key).first();
+  const now = Date.now();
+  if (row && row.locked_until > now) {
+    const err = new HttpError(429, 'too_many_attempts', 'too many failed attempts; try again later');
+    err.extra = { retry_after_ms: row.locked_until - now };
+    throw err;
+  }
+  return row;
+}
+async function recordRateFailure(db, key, maxFailures) {
+  await ensureAuxTables(db);
+  const now = Date.now();
+  const row = await db.prepare('SELECT failures, window_start FROM login_attempts WHERE key = ?').bind(key).first();
+  const inWindow = row && now - row.window_start < LOGIN_WINDOW_MS;
+  const failures = inWindow ? row.failures + 1 : 1;
+  const windowStart = inWindow ? row.window_start : now;
+  const lockedUntil = failures >= maxFailures ? now + LOGIN_WINDOW_MS : 0;
+  await db.prepare(`INSERT INTO login_attempts (key, failures, window_start, locked_until, updated_at)
+    VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET failures = excluded.failures,
+    window_start = excluded.window_start, locked_until = excluded.locked_until, updated_at = excluded.updated_at`)
+    .bind(key, failures, windowStart, lockedUntil, now).run();
+}
+async function clearRateLimit(db, key) {
+  try {
+    await ensureAuxTables(db);
+    await db.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run();
+  } catch { /* best effort */ }
 }
 
 // ---------- auth ----------
@@ -297,7 +469,7 @@ function requireAdmin(user) {
   // restrict an admin here. Fine-grained gates (approveDelete, clear,
   // ...) use requireAdminPerm below instead.
   if (user.role !== 'admin') {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', 'admin role required');
   }
 }
 
@@ -308,7 +480,7 @@ function requireAdmin(user) {
 // cannot silently widen access.
 function requireAdminPerm(user, key) {
   if (user.role !== 'admin' || !hasPerm(user.permissions, 'admin', key)) {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', `missing permission admin.${key}`);
   }
 }
 
@@ -366,27 +538,39 @@ function tableLink(table) {
 
 // Best-effort: never throws, so a notification failure can never fail
 // the request it announces. Same pattern as logAudit.
-async function notifyUser(db, { userId, type, title, body, link }) {
+async function notifyUser(db, { userId, type, title, body, link, tableName = null }) {
   try {
+    await ensureAuxTables(db);
     await db
       .prepare(
-        'INSERT INTO notifications (id, user_id, type, title, body, link, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+        'INSERT INTO notifications (id, user_id, type, title, body, link, created_at, read_at, table_name) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)',
       )
-      .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now())
+      .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now(), tableName)
       .run();
+    return true;
   } catch {
-    // swallow: notifications must never break the request
+    try {
+      await db
+        .prepare(
+          'INSERT INTO notifications (id, user_id, type, title, body, link, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)',
+        )
+        .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now())
+        .run();
+      return true;
+    } catch {
+      return false; // callers that dedupe (low stock) need to know
+    }
   }
 }
 
 // Notify every enabled admin (used for delete requests).
-async function notifyAdmins(db, { type, title, body, link }) {
+async function notifyAdmins(db, { type, title, body, link, tableName = null }) {
   try {
     const res = await db
       .prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0")
       .all();
     for (const r of res.results || []) {
-      await notifyUser(db, { userId: r.id, type, title, body, link });
+      await notifyUser(db, { userId: r.id, type, title, body, link, tableName });
     }
   } catch {
     // swallow: notifications must never break the request
@@ -407,7 +591,7 @@ function poSummary(data) {
   } else if (data && typeof data === 'object') {
     obj = data;
   }
-  if (!obj) return { parts: [], visibleTo: ['*'] };
+  if (!obj) return { parts: [], visibleTo: null };
   const shipDate = obj.shipDate || obj.shippingDate || obj.date || '';
   const transportRaw = obj.transport || obj.shipMethod || 'sea';
   const transport = transportRaw === 'air' ? 'air' : 'sea';
@@ -420,7 +604,7 @@ function poSummary(data) {
   if (eta) parts.push(`预计到达时间：${eta}`);
   parts.push(`共 ${rows.length} 项`);
   if (container) parts.push(`柜号：${container}`);
-  const visibleTo = Array.isArray(obj.visible_to) ? obj.visible_to : ['*'];
+  const visibleTo = validVisibleTo(obj);
   return { parts, visibleTo };
 }
 
@@ -432,7 +616,7 @@ async function notifyNewPurchaseOrder(db, uploader, change) {
   const { parts, visibleTo } = poSummary(change.data);
   const body = parts.join('，');
   try {
-    if (visibleTo.length === 0) return; // visible to nobody but admins; notify nobody
+    if (!visibleTo || visibleTo.length === 0) return; // admin-only / nobody: notify nobody
     let recipients;
     if (visibleTo.includes('*')) {
       const res = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
@@ -453,6 +637,7 @@ async function notifyNewPurchaseOrder(db, uploader, change) {
         title: '收到一张新的采购单',
         body,
         link: 'warehouse-check-domestic',
+        tableName: 'purchase_orders',
       });
     }
   } catch {
@@ -521,47 +706,64 @@ async function getLowStockSettings(db) {
   return { threshold, recipients, recipientsIsDefault };
 }
 
-// Latest quantity per warehouse code, mirroring the warehouse site's
-// goods lookup: sessions newest first (by count date, then by server
-// time), the first occurrence of each code wins. Only items with a
-// non-empty warehouse code and a numeric quantity count; an empty or
-// non-numeric value ("—" on the site) is never low.
+// Current quantity per warehouse code, replayed oldest -> newest
+// with the warehouse site's cumulative rule: a count sheet (any
+// source other than stockin/stockout) SETS the baseline, a stock-in
+// ADDS, a stock-out SUBTRACTS. Rows inside one session are summed
+// first. Ordering uses the record's real time (data.at, else
+// data.date+data.time, else the server updated_at), not merely the
+// count date — same-day in/out records must replay in true order.
+function sessionEventTime(data, updatedAt) {
+  if (data && Number.isFinite(data.at) && data.at > 0) return data.at;
+  if (data && typeof data.date === 'string' && data.date) {
+    const time = typeof data.time === 'string' && /^\d{1,2}:\d{2}/.test(data.time) ? data.time : '00:00';
+    const parsed = Date.parse(`${data.date}T${time}:00`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return updatedAt || 0;
+}
 async function collectLatestStock(db) {
   const res = await db
-    .prepare('SELECT data, updated_at FROM warehouse_sessions WHERE deleted = 0 ORDER BY updated_at ASC')
+    .prepare('SELECT data, updated_at FROM warehouse_sessions WHERE deleted = 0')
     .all();
   const rows = [];
   for (const r of res.results || []) {
-    let data = null;
-    try {
-      data = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-    } catch {
-      // ignore rows with unparseable data
+    const data = parseDataObject(r.data);
+    if (data && Array.isArray(data.items)) {
+      rows.push({ data, at: sessionEventTime(data, r.updated_at), updated_at: r.updated_at });
     }
-    if (data && Array.isArray(data.items)) rows.push({ data, updated_at: r.updated_at });
   }
-  rows.sort((a, b) => {
-    const da = String((a.data && a.data.date) || '');
-    const dbd = String((b.data && b.data.date) || '');
-    if (dbd !== da) return dbd < da ? -1 : 1;
-    return b.updated_at - a.updated_at;
-  });
-  const latest = new Map();
+  rows.sort((a, b) => a.at - b.at || a.updated_at - b.updated_at);
+  const stock = new Map();
   for (const { data } of rows) {
+    const perCode = new Map();
     for (const item of data.items) {
       if (!item || typeof item !== 'object') continue;
-      const code = typeof item.code === 'string' ? item.code.trim() : '';
-      if (!code || latest.has(code)) continue;
-      const qty = parseFloat(item.value);
+      const code = normalizeWarehouseCode(item.code);
+      if (!code) continue;
+      const qty = item.value === '' || item.value == null ? NaN : Number(item.value);
       if (!Number.isFinite(qty)) continue;
-      latest.set(code, {
-        qty,
-        unit: typeof item.unit === 'string' && item.unit ? item.unit : '',
-        name: typeof item.name === 'string' ? item.name : '',
+      const prev = perCode.get(code);
+      perCode.set(code, {
+        qty: (prev ? prev.qty : 0) + qty,
+        unit: typeof item.unit === 'string' && item.unit ? item.unit : (prev?.unit || ''),
+        name: typeof item.name === 'string' && item.name ? item.name : (prev?.name || ''),
+      });
+    }
+    for (const [code, info] of perCode) {
+      const prev = stock.get(code);
+      let qty;
+      if (data.source === 'stockin') qty = (prev ? prev.qty : 0) + info.qty;
+      else if (data.source === 'stockout') qty = (prev ? prev.qty : 0) - info.qty;
+      else qty = info.qty;
+      stock.set(code, {
+        qty: Math.round(qty * 1000) / 1000,
+        unit: info.unit || prev?.unit || '',
+        name: info.name || prev?.name || '',
       });
     }
   }
-  return latest;
+  return stock;
 }
 
 // Per-item low-stock thresholds, newest value wins per code. Sources,
@@ -593,7 +795,7 @@ async function collectItemThresholds(db) {
         const code = getCode(item);
         const t = parseThresholdValue(item.low_stock_threshold);
         if (typeof code === 'string' && code.trim() && t !== null) {
-          candidates.push({ code: code.trim(), threshold: t, at: r.updated_at });
+          candidates.push({ code: normalizeWarehouseCode(code), threshold: t, at: r.updated_at });
         }
       }
     }
@@ -643,25 +845,33 @@ async function evaluateLowStock(db, { excludeUserId = null } = {}) {
       const isLow = info.qty <= threshold;
       const wasNotified = prev.get(code) === true;
       if (isLow) {
+        let notified = wasNotified;
         if (!wasNotified) {
           const namePart = info.name ? `（${info.name}）` : '';
           const unit = info.unit || '件';
           const body = `库存不足：${code}${namePart}仅剩 ${info.qty} ${unit}，低于设定的 ${threshold} ${unit}。`;
+          let delivered = 0;
           for (const userId of recipients) {
-            await notifyUser(db, {
+            if (await notifyUser(db, {
               userId,
               type: 'low_stock',
               title: '库存不足提醒',
               body,
               link: 'warehouse-lookup',
-            });
+              tableName: 'warehouse_sessions',
+            })) delivered++;
           }
+          // Only a delivered notification consumes the episode. No
+          // recipients (or the only recipient pushed it themselves),
+          // or a failed write, leaves notified=0 so a later
+          // evaluation can still alert.
+          notified = delivered > 0;
         }
         await db
           .prepare(
-            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, 1, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = 1, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
+            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = excluded.notified, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
           )
-          .bind(code, threshold, info.qty, now)
+          .bind(code, notified ? 1 : 0, threshold, info.qty, now)
           .run();
       } else if (wasNotified) {
         // Recovered above the threshold: the episode is over, so the
@@ -736,65 +946,51 @@ function collectPhotoKeys(data, out) {
 }
 
 // Full JSON export used by GET /api/admin/backup and by the scheduled
-// weekly backup. Users rows exclude password_hash and salt; business
-// rows are the raw stored rows.
+// weekly backup. Users rows exclude password_hash and salt.
+// A table that exists but cannot be read FAILS the backup: silently
+// substituting an empty array would produce a "successful" backup
+// that has lost data. Tables from later migrations that do not exist
+// yet are recorded as missing in the manifest instead.
+const BACKUP_TABLES = [
+  ['users', 'SELECT id, username, role, duty, permissions, disabled, created_at FROM users', true],
+  ['warehouse_sessions', 'SELECT id, data, updated_at, deleted, updated_by FROM warehouse_sessions', true],
+  ['warehouse_checks', 'SELECT id, data, updated_at, deleted, updated_by FROM warehouse_checks', true],
+  ['suit_orders', 'SELECT id, data, updated_at, deleted, updated_by FROM suit_orders', true],
+  ['purchase_orders', 'SELECT id, data, updated_at, deleted, updated_by FROM purchase_orders', true],
+  ['delete_requests', 'SELECT * FROM delete_requests', true],
+  ['audit_log', 'SELECT * FROM audit_log', true],
+  ['edit_requests', 'SELECT * FROM edit_requests', false],
+  ['settings', 'SELECT key, value, updated_at FROM settings', false],
+  ['low_stock_alerts', 'SELECT code, notified, threshold, quantity, updated_at FROM low_stock_alerts', false],
+  ['po_stocked_in', 'SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in', false],
+  ['codes', 'SELECT code, item_key, session_id, updated_at FROM codes', false],
+  ['photo_objects', 'SELECT key, site, owner_id, content_type, size, created_at FROM photo_objects', false],
+  ['notifications', 'SELECT * FROM notifications', false],
+];
+const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
-  const usersRes = await db
-    .prepare('SELECT id, username, role, duty, permissions, disabled, created_at FROM users')
-    .all();
-  const tables = { users: usersRes.results || [] };
-  for (const table of ['warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders']) {
-    const res = await db
-      .prepare(`SELECT id, data, updated_at, deleted, updated_by FROM ${table}`)
-      .all();
-    tables[table] = res.results || [];
+  const tables = {};
+  const counts = {};
+  const missingTables = [];
+  for (const [name, sql, required] of BACKUP_TABLES) {
+    if (!(await tableExists(db, name))) {
+      if (required) throw new Error(`backup failed: required table ${name} is missing`);
+      missingTables.push(name);
+      continue;
+    }
+    const res = await db.prepare(sql).all(); // throws on read failure
+    tables[name] = res.results || [];
+    counts[name] = tables[name].length;
   }
-  const drRes = await db.prepare('SELECT * FROM delete_requests').all();
-  tables.delete_requests = drRes.results || [];
-  // v6: data-edit requests, so a restore keeps pending approvals and
-  // the decided history. Guarded like the v4/v5 tables above.
-  try {
-    const erRes = await db.prepare('SELECT * FROM edit_requests').all();
-    tables.edit_requests = erRes.results || [];
-  } catch {
-    tables.edit_requests = [];
-  }
-  const alRes = await db.prepare('SELECT * FROM audit_log').all();
-  tables.audit_log = alRes.results || [];
-  // v4: low-stock settings and per-episode alert state, so a restore
-  // keeps the admin's threshold/recipients and does not re-notify for
-  // an episode that already notified. Guarded: a database that has
-  // not run migrate-v4 yet must not break the backup.
-  try {
-    const stRes = await db.prepare('SELECT key, value, updated_at FROM settings').all();
-    tables.settings = stRes.results || [];
-  } catch {
-    tables.settings = [];
-  }
-  try {
-    const laRes = await db.prepare('SELECT code, notified, threshold, quantity, updated_at FROM low_stock_alerts').all();
-    tables.low_stock_alerts = laRes.results || [];
-  } catch {
-    tables.low_stock_alerts = [];
-  }
-  // v5: PO stock-in flags and the warehouse code registry, so a
-  // restore keeps which POs are already stocked in and which codes
-  // belong to which goods (otherwise a restored database would let
-  // a PO be stocked in twice, or a code be re-issued for different
-  // goods). Guarded like the v4 tables above.
-  try {
-    const psiRes = await db.prepare('SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in').all();
-    tables.po_stocked_in = psiRes.results || [];
-  } catch {
-    tables.po_stocked_in = [];
-  }
-  try {
-    const codesRes = await db.prepare('SELECT code, item_key, session_id, updated_at FROM codes').all();
-    tables.codes = codesRes.results || [];
-  } catch {
-    tables.codes = [];
-  }
-  return { exported_at: Date.now(), tables };
+  return {
+    exported_at: Date.now(),
+    tables,
+    manifest: {
+      counts,
+      missing_tables: missingTables,
+      retention_days: BACKUP_RETENTION_DAYS,
+    },
+  };
 }
 
 // ---------- v5: warehouse code registry + PO stock-in flags ----------
@@ -833,7 +1029,7 @@ function nrmKey(s) {
   return (s === undefined || s === null ? '' : String(s)).trim().toLowerCase();
 }
 function itemKeyForServer(item) {
-  const prefix = parseWarehouseCode(typeof item.code === 'string' ? item.code : '').prefix;
+  const prefix = parseWarehouseCode(normalizeWarehouseCode(item.code)).prefix;
   return [
     prefix,
     nrmKey(item.color),
@@ -858,8 +1054,8 @@ function itemKeyForServer(item) {
 // fallback still works.
 function parseWarehouseCode(code) {
   const m = /^(.*)-(\d+)$/.exec(typeof code === 'string' ? code.trim() : '');
-  if (!m) return { prefix: typeof code === 'string' ? code.trim() : '', serial: 0 };
-  return { prefix: m[1], serial: parseInt(m[2], 10) };
+  if (!m) return { prefix: normalizeWarehouseCode(code), serial: 0 };
+  return { prefix: m[1].trim().toUpperCase(), serial: parseInt(m[2], 10) };
 }
 function formatWarehouseCode(prefix, serial) {
   return prefix + '-' + String(serial).padStart(3, '0');
@@ -881,7 +1077,7 @@ async function seedCodeRegistry(db) {
     )
     .all();
   const byCode = new Map();
-  const byKey = new Map();
+  const stmts = [];
   for (const r of res.results || []) {
     let data = null;
     try {
@@ -892,23 +1088,17 @@ async function seedCodeRegistry(db) {
     if (!data || !Array.isArray(data.items)) continue;
     for (const item of data.items) {
       if (!item || typeof item !== 'object') continue;
-      const code = typeof item.code === 'string' ? item.code.trim() : '';
+      const code = normalizeWarehouseCode(item.code);
       if (!code) continue;
       const key = itemKeyForServer(item);
       if (byCode.has(code)) continue; // first wins per code
       byCode.set(code, key);
-      try {
-        await db
-          .prepare(
-            'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
-          )
-          .bind(code, key, r.id, r.updated_at)
-          .run();
-      } catch {
-        // ignore: a concurrent seed may have inserted it
-      }
+      stmts.push(db.prepare(
+        'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
+      ).bind(code, key, r.id, r.updated_at));
     }
   }
+  await runBatches(db, stmts);
 }
 
 // Check every coded item in the pushed warehouse sessions against
@@ -933,15 +1123,16 @@ async function seedCodeRegistry(db) {
 // whose rename cannot be completed keeps its code and the push goes
 // on. Registry errors (e.g. the v5 tables were never migrated) are
 // thrown to the caller, which skips reconciliation and pushes as v4.
-async function reconcileWarehouseCodes(db, changes) {
+async function reconcileWarehouseCodes(db, changes, registryStmts = [], warnings = []) {
   const renamed = [];
   await seedCodeRegistry(db);
   const regRes = await db.prepare('SELECT code, item_key FROM codes').all();
   const byCode = new Map(); // code -> item_key
   const byKey = new Map(); // item_key -> code (first registered wins)
   for (const r of regRes.results || []) {
-    if (!byCode.has(r.code)) byCode.set(r.code, r.item_key);
-    if (!byKey.has(r.item_key)) byKey.set(r.item_key, r.code);
+    const code = normalizeWarehouseCode(r.code);
+    if (!byCode.has(code)) byCode.set(code, r.item_key);
+    if (!byKey.has(r.item_key)) byKey.set(r.item_key, code);
   }
   // Serial numbers already used per prefix (registry + this push).
   const usedSerials = new Map(); // prefix -> Set(serial)
@@ -953,23 +1144,18 @@ async function reconcileWarehouseCodes(db, changes) {
   };
   for (const code of byCode.keys()) markUsed(code);
   const now = Date.now();
-  const register = async (code, key, sessionId) => {
-    markUsed(code); // reserve the serial even if the insert loses a race
-    try {
-      const res = await db
-        .prepare(
-          'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
-        )
-        .bind(code, key, sessionId, now)
-        .run();
-      const changed = res && res.meta ? res.meta.changes : 1;
-      if (changed === 0) return false; // lost a race: someone else registered it
-      byCode.set(code, key);
-      if (!byKey.has(key)) byKey.set(key, code);
-      return true;
-    } catch {
-      return false;
-    }
+  // Registry inserts are queued into the caller's push batch (last
+  // statements), so a failed push does not leave ghost codes behind.
+  const register = (code, key, sessionId) => {
+    code = normalizeWarehouseCode(code);
+    markUsed(code);
+    if (byCode.has(code)) return byCode.get(code) === key;
+    registryStmts.push(db.prepare(
+      'INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING',
+    ).bind(code, key, sessionId, now));
+    byCode.set(code, key);
+    if (!byKey.has(key)) byKey.set(key, code);
+    return true;
   };
   const nextFreeCode = (prefix) => {
     const used = usedSerials.get(prefix) || new Set();
@@ -990,8 +1176,10 @@ async function reconcileWarehouseCodes(db, changes) {
     let mutated = false;
     for (const item of data.items) {
       if (!item || typeof item !== 'object') continue;
-      const code = typeof item.code === 'string' ? item.code.trim() : '';
+      const rawCode = typeof item.code === 'string' ? item.code.trim() : '';
+      const code = normalizeWarehouseCode(rawCode);
       if (!code) continue; // uncoded rows never enter the registry
+      if (item.code !== code) { item.code = code; mutated = true; }
       const key = itemKeyForServer(item);
       const owner = byCode.get(code);
       if (owner === undefined) {
@@ -999,7 +1187,7 @@ async function reconcileWarehouseCodes(db, changes) {
         // is responsible for reusing a known code for known goods;
         // the server only resolves same-code conflicts, never
         // rewrites a code that is not taken).
-        await register(code, key, c.id);
+        if (!register(code, key, c.id)) warnings.push(`code registry conflict for ${code}`);
       } else if (owner === key) {
         // Same goods, same code: keep.
       } else {
@@ -1011,17 +1199,17 @@ async function reconcileWarehouseCodes(db, changes) {
         } else {
           const { prefix } = parseWarehouseCode(code);
           newCode = nextFreeCode(prefix || code);
-          let ok = await register(newCode, key, c.id);
+          let ok = register(newCode, key, c.id);
           let guard = 0;
           while (!ok && guard < 10) {
             newCode = nextFreeCode(prefix || code);
-            ok = await register(newCode, key, c.id);
+            ok = register(newCode, key, c.id);
             guard++;
           }
-          if (!ok) continue; // give up on this item: keep its code, do not fail the push
+          if (!ok) { warnings.push(`could not register renamed code for ${code}`); continue; }
         }
         item.code = newCode;
-        renamed.push({ old_code: code, new_code: newCode, item_key: key });
+        renamed.push({ old_code: rawCode, new_code: newCode, item_key: key });
         mutated = true;
       }
     }
@@ -1046,7 +1234,7 @@ async function reconcileWarehouseCodes(db, changes) {
 // the same 409 instead of a 500.
 async function handlePoStockIn(req, env, user) {
   if (!hasPerm(user.permissions, 'warehouse', 'inbound')) {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.inbound');
   }
   const body = await readJson(req);
   const poId = typeof body.po_id === 'string' ? body.po_id.trim() : '';
@@ -1058,11 +1246,20 @@ async function handlePoStockIn(req, env, user) {
   // stock from it. (No row at all is still allowed: Excel-imported POs
   // may not have been pushed yet.)
   const poRow = await env.DB.prepare(
-    'SELECT deleted FROM purchase_orders WHERE id = ?',
+    'SELECT data, deleted FROM purchase_orders WHERE id = ?',
   )
     .bind(poId)
     .first();
   if (poRow && poRow.deleted === 1) throw new HttpError(404, 'row_not_found');
+  if (!poRow && !poId.startsWith('xls-')) {
+    // No pre-claiming arbitrary/future PO ids. Excel-imported POs use
+    // a stable xls-<hash> id and may legitimately have no server row
+    // yet, so that path stays available.
+    throw new HttpError(404, 'row_not_found', 'purchase order not found');
+  }
+  if (poRow && !canSeePurchaseOrder(user, poRow.data)) {
+    throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
+  }
   const existing = await env.DB.prepare(
     'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in WHERE po_id = ?',
   )
@@ -1131,7 +1328,7 @@ async function handlePoStockIn(req, env, user) {
 // in. Any user who can view the warehouse may read it.
 async function handleListPoStockedIn(req, env, user) {
   if (!hasPerm(user.permissions, 'warehouse', 'view')) {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.view');
   }
   const res = await env.DB.prepare(
     'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in ORDER BY stocked_in_at ASC',
@@ -1146,15 +1343,34 @@ async function handleLogin(req, env) {
   if (typeof username !== 'string' || typeof password !== 'string') {
     throw new HttpError(400, 'invalid_request');
   }
-  const row = await env.DB.prepare('SELECT * FROM users WHERE username = ?')
-    .bind(username.trim())
+  const name = username.trim();
+  const rateKey = 'login:' + (await sha256Hex(clientIp(req) + '\n' + name.toLowerCase()));
+  await checkRateLimit(env.DB, rateKey, LOGIN_MAX_FAILURES);
+  const row = await env.DB.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
+    .bind(name)
     .first();
   // Same generic error for unknown user, disabled user, wrong password:
   // never reveal which one failed.
-  if (!row || row.disabled === 1) throw new HttpError(401, 'invalid_credentials');
-  if (!(await verifyPassword(password, row.salt, row.password_hash))) {
+  if (!row || row.disabled === 1 || !(await verifyPassword(password, row.salt, row.password_hash))) {
+    await recordRateFailure(env.DB, rateKey, LOGIN_MAX_FAILURES);
     throw new HttpError(401, 'invalid_credentials');
   }
+  await clearRateLimit(env.DB, rateKey);
+  // Transparently upgrade a legacy 100k-iteration hash on login.
+  if (passwordHashIterations(row.password_hash) < PBKDF2_ITERATIONS) {
+    try {
+      const upgraded = await hashPassword(password, row.salt);
+      await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(upgraded, row.id).run();
+      row.password_hash = upgraded;
+    } catch { /* login must not fail because of the upgrade */ }
+  }
+  // Opportunistic expiry cleanup (also done by the scheduled job).
+  try {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(Date.now()),
+      env.DB.prepare('DELETE FROM auth_codes WHERE expires_at <= ?').bind(Date.now()),
+    ]);
+  } catch { /* best effort */ }
   const { token } = await issueSession(env.DB, row.id);
   return json({ token, user: publicUser(row) }, 200, req);
 }
@@ -1165,21 +1381,18 @@ async function handleLogout(req, env, user) {
 }
 
 async function handleMe(req, env, user) {
-  // `user` is already parsed by authenticate() (permissions is an object,
-  // duty and disabled already normalised). Do NOT run it through
-  // publicUser again: re-parsing would JSON.parse the permissions object,
-  // throw, and silently fall back to staff defaults — hiding a staff
-  // user's custom permissions. Just strip the internal token hash.
   const { _tokenHash, ...safe } = user;
   return json({ user: safe }, 200, req);
 }
 
-// Any logged-in user may list the accounts — id, username, duty and
-// role only, never password_hash or salt — so a procurement user can
-// pick specific people for per-PO visibility (visible_to stores user
-// ids) and anyone can see who the accounts are. Disabled accounts are
-// excluded.
+// Account picker list. Only users who actually need to pick people
+// (procurement visibility, warehouse management, admins) may read it.
 async function handleListUsers(req, env, user) {
+  const allowed = user.role === 'admin' ||
+    hasPerm(user.permissions, 'procurement', 'create') ||
+    hasPerm(user.permissions, 'procurement', 'edit') ||
+    hasPerm(user.permissions, 'warehouse', 'manage');
+  if (!allowed) throw new HttpError(403, 'forbidden', 'account list requires procurement or management permission');
   const res = await env.DB.prepare(
     'SELECT id, username, duty, role FROM users WHERE disabled = 0 ORDER BY username ASC',
   ).all();
@@ -1203,217 +1416,237 @@ async function handleMintCode(req, env, user) {
   const code = bytesToBase64Url(randomBytes(32));
   const codeHash = await sha256Hex(code);
   const expiresAt = Date.now() + CODE_TTL_MS;
-  await env.DB.prepare('DELETE FROM auth_codes WHERE user_id = ?').bind(user.id).run();
-  await env.DB.prepare('INSERT INTO auth_codes (code_hash, user_id, expires_at) VALUES (?, ?, ?)')
-    .bind(codeHash, user.id, expiresAt)
-    .run();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM auth_codes WHERE user_id = ? OR expires_at <= ?').bind(user.id, Date.now()),
+    env.DB.prepare('INSERT INTO auth_codes (code_hash, user_id, expires_at) VALUES (?, ?, ?)').bind(codeHash, user.id, expiresAt),
+  ]);
   return json({ code, expires_at: expiresAt }, 200, req);
 }
 
 async function handleExchange(req, env) {
   const { code } = await readJson(req);
   if (typeof code !== 'string' || !code) throw new HttpError(400, 'invalid_request');
+  const rateKey = 'exchange:' + (await sha256Hex(clientIp(req)));
+  await checkRateLimit(env.DB, rateKey, EXCHANGE_MAX_FAILURES);
   const codeHash = await sha256Hex(code);
-  const row = await env.DB.prepare('SELECT * FROM auth_codes WHERE code_hash = ?')
-    .bind(codeHash)
-    .first();
-  // One-time use: delete whatever was found before answering.
-  if (row) {
-    await env.DB.prepare('DELETE FROM auth_codes WHERE code_hash = ?').bind(codeHash).run();
+  // Atomic one-time consumption: only the request whose DELETE
+  // actually removes the row may exchange it.
+  const row = await env.DB.prepare(
+    'DELETE FROM auth_codes WHERE code_hash = ? RETURNING user_id, expires_at',
+  ).bind(codeHash).first();
+  if (!row) {
+    await recordRateFailure(env.DB, rateKey, EXCHANGE_MAX_FAILURES);
+    throw new HttpError(401, 'invalid_code');
   }
-  if (!row) throw new HttpError(401, 'invalid_code');
   if (row.expires_at <= Date.now()) throw new HttpError(401, 'code_expired');
   const userRow = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(row.user_id).first();
   if (!userRow || userRow.disabled === 1) throw new HttpError(401, 'unauthorized');
+  await clearRateLimit(env.DB, rateKey);
   const { token } = await issueSession(env.DB, userRow.id);
   return json({ token, user: publicUser(userRow) }, 200, req);
+}
+
+function warehouseSessionType(data) {
+  const source = dataSource(data);
+  if (source === 'stockout') return 'stockout';
+  if (source === 'stockin') return 'stockin';
+  return 'count';
+}
+function requiredPushPerms(change, existing) {
+  const exists = !!existing;
+  if (change.table === 'warehouse_sessions') {
+    const permFor = (type) => type === 'stockout'
+      ? ['warehouse', 'outbound']
+      : type === 'stockin'
+        ? ['warehouse', 'inbound']
+        : ['warehouse', exists ? 'edit' : 'add'];
+    const newType = warehouseSessionType(change.data);
+    if (!exists) return [permFor(newType)];
+    const oldType = warehouseSessionType(existing.data);
+    // Changing a record's type needs BOTH permissions, so relabelling
+    // a stock-out as a count sheet (or vice versa) cannot bypass the
+    // outbound/inbound gate.
+    return oldType === newType ? [permFor(newType)] : [permFor(oldType), permFor(newType)];
+  }
+  if (change.table === 'warehouse_checks') {
+    const permFor = (data) => dataKind(data) === 'domestic'
+      ? ['warehouse', 'inbound'] : ['warehouse', 'check'];
+    if (!exists) return [permFor(change.data)];
+    const a = permFor(existing.data), b = permFor(change.data);
+    return a[1] === b[1] ? [b] : [a, b];
+  }
+  if (change.table === 'suit_orders') return [exists ? ['suit', 'edit'] : ['suit', 'create']];
+  return [exists ? ['procurement', 'edit'] : ['procurement', 'create']];
 }
 
 async function handlePush(req, env, user) {
   const body = await readJson(req);
   const changes = body.changes;
   if (!Array.isArray(changes)) throw new HttpError(400, 'invalid_request');
+  if (changes.length > MAX_PUSH_CHANGES) {
+    throw new HttpError(400, 'invalid_request', `too many changes (max ${MAX_PUSH_CHANGES})`);
+  }
   const now = Date.now();
   for (const c of changes) {
-    if (!c || typeof c !== 'object' || typeof c.table !== 'string' || typeof c.id !== 'string') {
-      throw new HttpError(400, 'invalid_request');
+    if (!c || typeof c !== 'object' || typeof c.table !== 'string' || typeof c.id !== 'string' ||
+        !c.id || c.id.length > MAX_ROW_ID_LENGTH) {
+      throw new HttpError(400, 'invalid_request', 'invalid change id');
     }
     if (!TABLE_PERMS[c.table]) throw new HttpError(400, 'unknown_table');
+    const serialized = typeof c.data === 'string' ? c.data : JSON.stringify(c.data ?? null);
+    if (enc.encode(serialized).length > MAX_CHANGE_DATA_BYTES) {
+      throw new HttpError(400, 'invalid_request', 'change data too large');
+    }
+    c._serialized = serialized;
   }
-  // New-vs-existing, decided per row: one SELECT per table for every
-  // change, so an update of an existing row needs the edit permission
-  // while a brand-new row needs the create/add/check permission. The
-  // deleted flag matters too: a tombstoned row (deleted through the
-  // approval flow, or wiped by an admin clear) must never be
-  // resurrected by a stale phone re-pushing its local copy. Such
-  // changes are skipped (and reported in skipped_deleted) instead of
-  // failing the whole push, so the phone's other new data still syncs
-  // and its next pull receives the tombstone and drops the local row.
+  // Existing rows, queried in chunks so a large push cannot blow the
+  // D1 bound-parameter limit with one giant IN (...).
   const idsByTable = {};
-  for (const c of changes) {
-    (idsByTable[c.table] ||= []).push(c.id);
-  }
+  for (const c of changes) (idsByTable[c.table] ||= []).push(c.id);
   const existingByTable = {};
   for (const [table, ids] of Object.entries(idsByTable)) {
-    const placeholders = ids.map(() => '?').join(',');
-    const res = await env.DB.prepare(
-      `SELECT id, deleted FROM ${table} WHERE id IN (${placeholders})`,
-    )
-      .bind(...ids)
-      .all();
-    existingByTable[table] = new Map(
-      (res.results || []).map((r) => [r.id, r.deleted === 1]),
-    );
+    const map = new Map();
+    const unique = [...new Set(ids)];
+    for (let i = 0; i < unique.length; i += 90) {
+      const chunk = unique.slice(i, i + 90);
+      const placeholders = chunk.map(() => '?').join(',');
+      const res = await env.DB.prepare(
+        `SELECT id, data, deleted, updated_at FROM ${table} WHERE id IN (${placeholders})`,
+      ).bind(...chunk).all();
+      for (const r of res.results || []) map.set(r.id, r);
+    }
+    existingByTable[table] = map;
   }
   const activeChanges = [];
   const skippedDeleted = [];
-  const deletedState = new Map();
+  const simulated = new Map(); // table:id -> row as this push leaves it
   for (const c of changes) {
     const key = c.table + ':' + c.id;
-    if (!deletedState.has(key)) {
-      deletedState.set(
-        key,
-        !!(existingByTable[c.table] && existingByTable[c.table].get(c.id)),
-      );
-    }
+    const existing = simulated.has(key) ? simulated.get(key) : existingByTable[c.table].get(c.id);
     const isDelete = c.deleted === 1 || c.deleted === true;
-    if (deletedState.get(key) && !isDelete) {
+    if (existing && existing.deleted === 1 && !isDelete) {
       skippedDeleted.push({ table: c.table, id: c.id });
       continue;
     }
+    // Optimistic lock: clients that send the updated_at they based
+    // their edit on get a clear 409 instead of silently overwriting
+    // someone else's newer version. Older clients that send no base
+    // keep the historical last-writer-wins behaviour.
+    const base = c.base_updated_at ?? c.expected_updated_at ?? c.if_updated_at;
+    if (base !== undefined && base !== null) {
+      const baseNum = Number(base);
+      if (!Number.isFinite(baseNum) || baseNum < 0) throw new HttpError(400, 'invalid_request', 'invalid base_updated_at');
+      c._baseUpdatedAt = baseNum;
+      const current = existing ? existing.updated_at : 0;
+      if (baseNum !== current) {
+        const err = new HttpError(409, 'conflict', `row changed on server: ${c.table}:${c.id}`);
+        err.extra = { table: c.table, id: c.id, server_updated_at: current };
+        throw err;
+      }
+    }
     activeChanges.push(c);
-    deletedState.set(key, isDelete);
+    simulated.set(key, {
+      id: c.id,
+      data: c._serialized,
+      deleted: isDelete ? 1 : 0,
+      updated_at: now,
+      _existedBeforePush: !!(existingByTable[c.table] && existingByTable[c.table].has(c.id)),
+    });
   }
-  // Permission check first, for ALL active changes: a single forbidden
-  // change fails the whole push so the client can fix it and retry
-  // cleanly. Deletes no longer go through sync at all (non-admins get
-  // 403); deletion goes through delete-requests instead.
+  // Permission + visibility check for ALL active changes before
+  // anything is written.
+  const seenForPerm = new Map();
   for (const c of activeChanges) {
+    const key = c.table + ':' + c.id;
+    const existing = seenForPerm.has(key) ? seenForPerm.get(key) : existingByTable[c.table].get(c.id);
     const isDelete = c.deleted === 1 || c.deleted === true;
     if (isDelete) {
       if (user.role !== 'admin') {
         throw new HttpError(403, 'forbidden', 'deletes must go through delete-requests');
       }
-      continue;
-    }
-    const exists = !!existingByTable[c.table] && existingByTable[c.table].has(c.id);
-    let perm;
-    if (c.table === 'warehouse_sessions') {
-      // Stock-out records (source 'stockout') need warehouse.outbound,
-      // new or existing: taking goods out is its own permission, not
-      // covered by add/edit. Every other session keeps the existing
-      // new → add / existing → edit rule.
-      perm =
-        dataSource(c.data) === 'stockout'
-          ? ['warehouse', 'outbound']
-          : exists
-            ? ['warehouse', 'edit']
-            : ['warehouse', 'add'];
-    } else if (c.table === 'warehouse_checks') {
-      // Permission depends only on the row kind: inbound stock-in
-      // records (kind 'domestic') need warehouse.inbound; all other
-      // checks need warehouse.check, new or existing.
-      perm =
-        dataKind(c.data) === 'domestic' ? ['warehouse', 'inbound'] : ['warehouse', 'check'];
-    } else if (c.table === 'suit_orders') {
-      perm = exists ? ['suit', 'edit'] : ['suit', 'create'];
+      requireAdminPerm(user, 'clear');
     } else {
-      // purchase_orders
-      perm = exists ? ['procurement', 'edit'] : ['procurement', 'create'];
+      for (const perm of requiredPushPerms(c, existing)) {
+        if (!hasPerm(user.permissions, perm[0], perm[1])) {
+          throw new HttpError(403, 'forbidden', `missing permission ${perm[0]}.${perm[1]}`);
+        }
+      }
+      if (c.table === 'purchase_orders') {
+        if (!validVisibleTo(c.data)) {
+          throw new HttpError(400, 'invalid_request', 'purchase order visible_to must be an array of user ids');
+        }
+        // Visibility gates writes too, not just pull: a PO you cannot
+        // see cannot be overwritten or have its audience changed.
+        if (existing && !canSeePurchaseOrder(user, existing.data)) {
+          throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
+        }
+      }
     }
-    if (!hasPerm(user.permissions, perm[0], perm[1])) {
-      throw new HttpError(403, 'forbidden', `missing permission ${perm[0]}.${perm[1]}`);
-    }
+    seenForPerm.set(key, { id: c.id, data: c._serialized, deleted: isDelete ? 1 : 0, updated_at: now });
   }
-  // v5: warehouse code registry. Rewrites conflicting codes in the
-  // pushed sessions (and records the renames for the client) before
-  // anything is stored, so the stored JSON already has the final
-  // codes. Best-effort: a registry failure must never fail the push —
-  // in that case the push proceeds exactly as v4 did.
+  // Code registry: renames are decided now, inserts ride in the same
+  // batch(es) as the business rows. Failures surface as warnings.
   let renamedCodes = [];
+  const registryStmts = [];
+  const warnings = [];
   try {
-    renamedCodes = await reconcileWarehouseCodes(env.DB, activeChanges);
-  } catch {
+    renamedCodes = await reconcileWarehouseCodes(env.DB, activeChanges, registryStmts, warnings);
+    for (const c of activeChanges) {
+      c._serialized = typeof c.data === 'string' ? c.data : JSON.stringify(c.data ?? null);
+    }
+  } catch (err) {
+    registryStmts.length = 0;
     renamedCodes = [];
+    warnings.push('code registry unavailable; codes were not reconciled');
   }
-  const stmts = activeChanges.map((c) =>
-    env.DB.prepare(
+  const stmts = activeChanges.map((c) => {
+    const deleted = c.deleted === 1 || c.deleted === true ? 1 : 0;
+    if (c._baseUpdatedAt !== undefined && c._baseUpdatedAt > 0) {
+      return env.DB.prepare(
+        `INSERT INTO ${c.table} (id, data, updated_at, deleted, updated_by) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at,
+           deleted = excluded.deleted, updated_by = excluded.updated_by
+         WHERE ${c.table}.updated_at = ?`,
+      ).bind(c.id, c._serialized, now, deleted, user.id, c._baseUpdatedAt);
+    }
+    return env.DB.prepare(
       `INSERT INTO ${c.table} (id, data, updated_at, deleted, updated_by) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         data = excluded.data,
-         updated_at = excluded.updated_at,
-         deleted = excluded.deleted,
-         updated_by = excluded.updated_by`,
-    ).bind(
-      c.id,
-      typeof c.data === 'string' ? c.data : JSON.stringify(c.data ?? null),
-      now,
-      c.deleted === 1 || c.deleted === true ? 1 : 0,
-      user.id,
-    ),
-  );
-  // D1 allows at most 50 statements per batch call.
-  for (let i = 0; i < stmts.length; i += MAX_BATCH_STATEMENTS) {
-    await env.DB.batch(stmts.slice(i, i + MAX_BATCH_STATEMENTS));
+       ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at,
+         deleted = excluded.deleted, updated_by = excluded.updated_by`,
+    ).bind(c.id, c._serialized, now, deleted, user.id);
+  });
+  const results = await runBatches(env.DB, [...stmts, ...registryStmts]);
+  for (let i = 0; i < activeChanges.length; i++) {
+    const c = activeChanges[i];
+    if (c._baseUpdatedAt > 0 && results[i] && results[i].meta && results[i].meta.changes === 0) {
+      const err = new HttpError(409, 'conflict', `row changed on server: ${c.table}:${c.id}`);
+      err.extra = { table: c.table, id: c.id };
+      throw err;
+    }
   }
-  // Audit log, one entry per change. Best-effort: a logging failure
-  // must not fail an already-applied push.
   try {
     const auditStmts = activeChanges.map((c) =>
       env.DB.prepare(
         'INSERT INTO audit_log (id, user_id, username, action, table_name, row_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      ).bind(
-        crypto.randomUUID(),
-        user.id,
-        user.username,
-        'push',
-        c.table,
-        c.id,
-        c.table + ':' + c.id,
-        Date.now(),
-      ),
+      ).bind(crypto.randomUUID(), user.id, user.username, 'push', c.table, c.id, c.table + ':' + c.id, Date.now()),
     );
-    for (let i = 0; i < auditStmts.length; i += MAX_BATCH_STATEMENTS) {
-      await env.DB.batch(auditStmts.slice(i, i + MAX_BATCH_STATEMENTS));
-    }
-  } catch {
-    // ignore: the push itself already succeeded
-  }
-  // New purchase orders (v3): notify the people who can see them.
-  // Only rows that did not exist before this push count as new; edits
-  // to an existing PO and deletes never notify. Notifications are
-  // best-effort and never fail the push.
+    await runBatches(env.DB, auditStmts);
+  } catch { /* push already succeeded */ }
   const seenPOIds = new Set();
   for (const c of activeChanges) {
-    if (c.table !== 'purchase_orders') continue;
-    if (c.deleted === 1 || c.deleted === true) continue;
+    if (c.table !== 'purchase_orders' || c.deleted === 1 || c.deleted === true) continue;
     if (seenPOIds.has(c.id)) continue;
     seenPOIds.add(c.id);
     const existed = !!existingByTable.purchase_orders && existingByTable.purchase_orders.has(c.id);
     if (!existed) await notifyNewPurchaseOrder(env.DB, user, c);
   }
-  // Low-stock evaluation (v4): a push that changes warehouse or
-  // purchase-order data can move quantities or per-item thresholds, so
-  // re-check every code. Best-effort; never fails the push. The user
-  // whose push this is never gets notified about their own push.
-  if (
-    activeChanges.some(
-      (c) =>
-        c.table === 'warehouse_sessions' ||
-        c.table === 'warehouse_checks' ||
-        c.table === 'purchase_orders',
-    )
-  ) {
+  if (activeChanges.some((c) =>
+    c.table === 'warehouse_sessions' || c.table === 'warehouse_checks' || c.table === 'purchase_orders')) {
     await evaluateLowStock(env.DB, { excludeUserId: user.id });
   }
+  for (const c of changes) { delete c._serialized; delete c._baseUpdatedAt; }
   return json(
-    {
-      ok: true,
-      server_time: now,
-      applied: activeChanges.length,
-      skipped_deleted: skippedDeleted,
-      renamed_codes: renamedCodes,
-    },
+    { ok: true, server_time: now, applied: activeChanges.length, skipped_deleted: skippedDeleted, renamed_codes: renamedCodes, warnings },
     200,
     req,
   );
@@ -1446,90 +1679,129 @@ async function readClearEpochs(db) {
 async function handlePull(req, env, user) {
   const url = new URL(req.url);
   const since = Number.parseInt(url.searchParams.get('since') || '0', 10) || 0;
+  let limit = Number.parseInt(url.searchParams.get('limit') || String(MAX_PULL_ROWS), 10);
+  if (!Number.isFinite(limit)) limit = MAX_PULL_ROWS;
+  limit = Math.min(MAX_PULL_ROWS, Math.max(1, limit));
   const rows = [];
+  let hasMore = false;
   for (const table of Object.keys(TABLE_PERMS)) {
     const [section, key] = TABLE_PERMS[table].view;
-    if (!hasPerm(user.permissions, section, key)) continue; // no view: table is hidden
-    // >=, not >: a tombstone stamped in the same millisecond as the
-    // client's watermark must not be skipped forever. Re-delivering
-    // the boundary rows is harmless because clients merge by id.
+    if (!hasPerm(user.permissions, section, key)) continue;
+    // Fetch one extra row per table to detect truncation. >=, not >:
+    // a tombstone stamped in the same millisecond as the client's
+    // watermark must not be skipped forever.
     const res = await env.DB.prepare(
-      `SELECT id, data, updated_at, deleted, updated_by FROM ${table} WHERE updated_at >= ? ORDER BY updated_at ASC`,
-    )
-      .bind(since)
-      .all();
-    for (const r of res.results || []) {
+      `SELECT id, data, updated_at, deleted, updated_by FROM ${table} WHERE updated_at >= ? ORDER BY updated_at ASC, id ASC LIMIT ?`,
+    ).bind(since, limit + 1).all();
+    const fetched = res.results || [];
+    if (fetched.length > limit) hasMore = true;
+    for (const r of fetched.slice(0, limit)) {
       let data = r.data;
-      try {
-        data = JSON.parse(r.data);
-      } catch {
-        // keep the raw string if stored data is not valid JSON
-      }
-      // Per-PO visibility: a purchase order is shared only with users
-      // listed in its data.visible_to (array of user ids, or ["*"] for
-      // everyone; default ["*"] when absent or invalid). Admins see all.
-      // The row's data is returned unchanged (visible_to stays inside).
-      if (table === 'purchase_orders' && user.role !== 'admin') {
-        let visibleTo = null;
-        if (data && typeof data === 'object' && Array.isArray(data.visible_to)) {
-          visibleTo = data.visible_to;
-        }
-        if (!visibleTo) visibleTo = ['*'];
-        if (!visibleTo.includes('*') && !visibleTo.includes(user.id)) continue;
-      }
-      rows.push({
-        table,
-        id: r.id,
-        data,
-        updated_at: r.updated_at,
-        deleted: r.deleted,
-        updated_by: r.updated_by,
-      });
+      try { data = JSON.parse(r.data); } catch { /* keep raw string */ }
+      if (table === 'purchase_orders' && !canSeePurchaseOrder(user, data, r.deleted === 1)) continue;
+      rows.push({ table, id: r.id, data, updated_at: r.updated_at, deleted: r.deleted, updated_by: r.updated_by });
     }
   }
-  rows.sort((a, b) => a.updated_at - b.updated_at);
+  rows.sort((a, b) => a.updated_at - b.updated_at || String(a.id).localeCompare(String(b.id)));
+  let page = rows;
+  if (rows.length > limit) { page = rows.slice(0, limit); hasMore = true; }
+  // When truncated, server_time is the last delivered row's stamp so
+  // the next pull (since=server_time, >=) resumes without losing the
+  // remainder; boundary rows may repeat and clients merge by id.
+  const serverTime = hasMore && page.length ? page[page.length - 1].updated_at : Date.now();
   return json(
-    { rows, server_time: Date.now(), clear_epochs: await readClearEpochs(env.DB) },
+    { rows: page, server_time: serverTime, has_more: hasMore, clear_epochs: await readClearEpochs(env.DB) },
     200,
     req,
   );
 }
 
+function sniffImageType(bytes) {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 12 && String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF' &&
+      String.fromCharCode(...bytes.slice(8, 12)) === 'WEBP') return 'image/webp';
+  if (bytes.length >= 6 && ['GIF87a', 'GIF89a'].includes(String.fromCharCode(...bytes.slice(0, 6)))) return 'image/gif';
+  return null;
+}
+const IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+
 async function handlePhotoUpload(req, env, user) {
   const site = req.headers.get('X-Photo-Site');
-  if (!site || !SITE_PHOTO_PERMS[site]) throw new HttpError(400, 'invalid_request');
-  const allowed = SITE_PHOTO_PERMS[site].some(([section, key]) =>
-    hasPerm(user.permissions, section, key),
-  );
-  if (!allowed) throw new HttpError(403, 'forbidden');
+  if (!site || !SITE_PHOTO_PERMS[site]) throw new HttpError(400, 'invalid_request', 'unknown photo site');
+  const allowed = SITE_PHOTO_PERMS[site].some(([section, key]) => hasPerm(user.permissions, section, key));
+  if (!allowed) throw new HttpError(403, 'forbidden', `missing photo upload permission for ${site}`);
   const photoId = req.headers.get('X-Photo-Id');
   if (!photoId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(photoId)) {
-    throw new HttpError(400, 'invalid_request');
+    throw new HttpError(400, 'invalid_request', 'invalid photo id');
   }
-  const ct = req.headers.get('Content-Type') || '';
-  if (!ct.startsWith('image/')) throw new HttpError(400, 'invalid_request');
+  const declared = Number.parseInt(req.headers.get('Content-Length') || '', 10);
+  if (Number.isFinite(declared) && declared > MAX_PHOTO_BYTES) {
+    throw new HttpError(400, 'invalid_request', 'photo too large');
+  }
   const body = await req.arrayBuffer();
-  if (body.byteLength === 0) throw new HttpError(400, 'invalid_request');
-  const objectKey = `photos/${photoId}/${Date.now()}.jpg`;
-  await env.PHOTOS.put(objectKey, body);
-  return json({ key: objectKey }, 200, req);
+  if (body.byteLength === 0 || body.byteLength > MAX_PHOTO_BYTES) {
+    throw new HttpError(400, 'invalid_request', 'photo size out of range');
+  }
+  // Trust the bytes, not the client's Content-Type claim.
+  const contentType = sniffImageType(new Uint8Array(body));
+  if (!contentType) throw new HttpError(400, 'invalid_request', 'not a supported image');
+  await ensureAuxTables(env.DB);
+  const objectKey = `photos/${site}/${photoId}/${Date.now()}-${crypto.randomUUID()}.${IMAGE_EXT[contentType]}`;
+  await env.PHOTOS.put(objectKey, body, { httpMetadata: { contentType } });
+  try {
+    await env.DB.prepare(
+      'INSERT INTO photo_objects (key, site, owner_id, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).bind(objectKey, site, user.id, contentType, body.byteLength, Date.now()).run();
+  } catch (err) {
+    try { await env.PHOTOS.delete(objectKey); } catch { /* best effort */ }
+    throw err;
+  }
+  return json({ key: objectKey, content_type: contentType }, 200, req);
 }
 
 async function handlePhotoDownload(req, env, user) {
   const url = new URL(req.url);
   const site = url.searchParams.get('site');
-  if (!site || !SITE_VIEW_PERM[site]) throw new HttpError(400, 'invalid_request');
+  if (!site || !SITE_VIEW_PERM[site]) throw new HttpError(400, 'invalid_request', 'unknown photo site');
   const [section, key] = SITE_VIEW_PERM[site];
-  if (!hasPerm(user.permissions, section, key)) throw new HttpError(403, 'forbidden');
-  const objectKey = decodeURIComponent(url.pathname.slice('/api/photos/'.length));
-  if (!objectKey.startsWith('photos/') || objectKey.includes('..')) {
-    throw new HttpError(400, 'invalid_request');
+  if (!hasPerm(user.permissions, section, key)) {
+    throw new HttpError(403, 'forbidden', `missing permission ${section}.${key}`);
+  }
+  let objectKey;
+  try {
+    objectKey = decodeURIComponent(url.pathname.slice('/api/photos/'.length));
+  } catch {
+    throw new HttpError(400, 'invalid_request', 'invalid photo key');
+  }
+  if (!objectKey.startsWith('photos/') || objectKey.includes('..') || objectKey.length > 512) {
+    throw new HttpError(400, 'invalid_request', 'invalid photo key');
+  }
+  await ensureAuxTables(env.DB);
+  const meta = await env.DB.prepare('SELECT site, content_type FROM photo_objects WHERE key = ?').bind(objectKey).first();
+  if (meta) {
+    // Registered photos are bound to their site: knowing a warehouse
+    // key does not let a suit-only viewer read it via site=suit.
+    if (meta.site !== site && user.role !== 'admin') {
+      throw new HttpError(403, 'forbidden', 'photo belongs to another site');
+    }
+  } else {
+    // Legacy keys (photos/<id>/<ts>.jpg) have no registry row. New
+    // keys embed the site segment and are checked against it even
+    // without a row; legacy keys keep working for any site viewer.
+    const seg = objectKey.split('/')[1];
+    if (SITE_VIEW_PERM[seg] && seg !== site && user.role !== 'admin') {
+      throw new HttpError(403, 'forbidden', 'photo belongs to another site');
+    }
   }
   const obj = await env.PHOTOS.get(objectKey);
   if (!obj) throw new HttpError(404, 'not_found');
+  const ext = objectKey.split('.').pop().toLowerCase();
+  const byExt = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+  const contentType = (meta && meta.content_type) || byExt[ext] || 'image/jpeg';
   return new Response(obj.body, {
     status: 200,
-    headers: { 'Content-Type': 'image/jpeg', ...corsHeaders(req) },
+    headers: { 'Content-Type': contentType, ...corsHeaders(req) },
   });
 }
 
@@ -1537,24 +1809,33 @@ async function handlePhotoDownload(req, env, user) {
 
 async function handleAdminCreateUser(req, env, user) {
   requireAdmin(user);
+  requireAdminPerm(user, 'users');
   const body = await readJson(req);
+  if (body.permissions !== undefined) requireAdminPerm(user, 'permissions');
   const username = typeof body.username === 'string' ? body.username.trim() : '';
   const password = body.password;
   const role = body.role === 'admin' ? 'admin' : 'staff';
-  if (!username || username.length > 64) throw new HttpError(400, 'invalid_request');
-  if (typeof password !== 'string' || password.length < 6) {
-    throw new HttpError(400, 'password_too_short');
+  if (!username || username.length > 64) throw new HttpError(400, 'invalid_request', 'invalid username');
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+    throw new HttpError(400, 'password_too_short', `password must be at least ${MIN_PASSWORD_LENGTH} characters`);
   }
-  const existing = await env.DB.prepare('SELECT id FROM users WHERE username = ?')
+  const existing = await env.DB.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE')
     .bind(username)
     .first();
-  if (existing) throw new HttpError(400, 'username_taken');
+  if (existing) throw new HttpError(400, 'username_taken', 'username already exists (case-insensitive)');
   const duty = typeof body.duty === 'string' ? body.duty : '';
-  if (duty.length > 64) throw new HttpError(400, 'invalid_request');
+  if (duty.length > 64) throw new HttpError(400, 'invalid_request', 'invalid duty');
   const salt = bytesToBase64(randomBytes(16));
   const passwordHash = await hashPassword(password, salt);
   const id = crypto.randomUUID();
-  const permissions = normalizePermissions(role, body.permissions);
+  // New accounts get least privilege: supplied permissions are stored
+  // as a COMPLETE object with every omitted key explicitly false, so
+  // a missing outbound (or anything else) never defaults to allowed.
+  // A new admin with no permissions object keeps the historical
+  // all-true admin defaults; a supplied object is honoured as-is.
+  const permissions = body.permissions === undefined
+    ? (role === 'admin' ? defaultPermissions('admin') : blankPermissions())
+    : completePermissions(role, body.permissions);
   await env.DB.prepare(
     'INSERT INTO users (id, username, password_hash, salt, role, duty, permissions, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)',
   )
@@ -1562,18 +1843,15 @@ async function handleAdminCreateUser(req, env, user) {
     .run();
   const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'user_create',
-    tableName: 'users',
-    rowId: id,
-    detail: username,
+    userId: user.id, username: user.username, action: 'user_create',
+    tableName: 'users', rowId: id, detail: username,
   });
   return json({ user: publicUser(row) }, 201, req);
 }
 
 async function handleAdminListUsers(req, env, user) {
   requireAdmin(user);
+  requireAdminPerm(user, 'users');
   const res = await env.DB.prepare(
     'SELECT id, username, role, duty, permissions, disabled, created_at FROM users ORDER BY created_at ASC',
   ).all();
@@ -1582,7 +1860,9 @@ async function handleAdminListUsers(req, env, user) {
 
 async function handleAdminPatchUser(req, env, user, targetId) {
   requireAdmin(user);
+  requireAdminPerm(user, 'users');
   const body = await readJson(req);
+  if (body.permissions !== undefined || body.role !== undefined) requireAdminPerm(user, 'permissions');
   const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
   if (!target) throw new HttpError(404, 'not_found');
 
@@ -1591,74 +1871,75 @@ async function handleAdminPatchUser(req, env, user, targetId) {
   let newRole = target.role;
   let disabling = false;
   let demoting = false;
+  let revokeSessions = false;
 
   if (body.password !== undefined) {
-    if (typeof body.password !== 'string' || body.password.length < 6) {
-      throw new HttpError(400, 'password_too_short');
+    if (typeof body.password !== 'string' || body.password.length < MIN_PASSWORD_LENGTH) {
+      throw new HttpError(400, 'password_too_short', `password must be at least ${MIN_PASSWORD_LENGTH} characters`);
     }
     const salt = bytesToBase64(randomBytes(16));
     sets.push('salt = ?', 'password_hash = ?');
     params.push(salt, await hashPassword(body.password, salt));
+    revokeSessions = true; // old tokens die with the old password
   }
   if (body.role !== undefined) {
     if (body.role !== 'admin' && body.role !== 'staff') {
-      throw new HttpError(400, 'invalid_request');
+      throw new HttpError(400, 'invalid_request', 'invalid role');
     }
     newRole = body.role;
     if (target.role === 'admin' && body.role === 'staff') demoting = true;
+    if (body.role !== target.role) revokeSessions = true;
     sets.push('role = ?');
     params.push(body.role);
   }
   if (body.disabled !== undefined) {
     const disabled = body.disabled === true || body.disabled === 1 ? 1 : 0;
     if (target.role === 'admin' && target.disabled === 0 && disabled === 1) disabling = true;
+    if (disabled === 1) revokeSessions = true;
     sets.push('disabled = ?');
     params.push(disabled);
   }
   if (body.duty !== undefined) {
     if (typeof body.duty !== 'string' || body.duty.length > 64) {
-      throw new HttpError(400, 'invalid_request');
+      throw new HttpError(400, 'invalid_request', 'invalid duty');
     }
     sets.push('duty = ?');
     params.push(body.duty);
   }
-  // Permissions: normalized against the NEW role. If the role changes and
-  // no permissions are supplied, reset to the new role's defaults.
-  if (body.permissions !== undefined || (body.role !== undefined && body.role !== target.role)) {
-    const perms = normalizePermissions(newRole, body.permissions);
+  if (body.permissions !== undefined) {
+    // Merge over the account's CURRENT permissions: keys the caller
+    // did not send keep their current value (an old account's
+    // default-allowed outbound is not silently switched off by an
+    // unrelated edit), explicit booleans win.
+    const perms = normalizePermissions(newRole, body.permissions, parsePermissions(target.permissions, target.role));
+    sets.push('permissions = ?');
+    params.push(JSON.stringify(perms));
+  } else if (body.role !== undefined && body.role !== target.role) {
+    const perms = newRole === 'admin' ? defaultPermissions('admin') : blankPermissions();
     sets.push('permissions = ?');
     params.push(JSON.stringify(perms));
   }
 
   if (sets.length === 0) throw new HttpError(400, 'nothing_to_update');
-
-  // Safety rules: an admin may not disable or demote themselves, and the
-  // last enabled admin may not be disabled or demoted. At least one
-  // admin must always remain, or nobody could manage accounts anymore.
   if ((demoting || disabling) && target.id === user.id) {
     throw new HttpError(400, 'cannot_change_self');
   }
   if (demoting || disabling) {
-    if ((await countEnabledAdmins(env.DB)) <= 1) {
-      throw new HttpError(400, 'last_admin');
-    }
+    if ((await countEnabledAdmins(env.DB)) <= 1) throw new HttpError(400, 'last_admin');
   }
 
-  await env.DB.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`)
-    .bind(...params, targetId)
-    .run();
-  if (disabling) {
-    // Log the user out everywhere, immediately.
-    await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run();
+  const stmts = [
+    env.DB.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).bind(...params, targetId),
+  ];
+  if (revokeSessions) {
+    stmts.push(env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId));
+    stmts.push(env.DB.prepare('DELETE FROM auth_codes WHERE user_id = ?').bind(targetId));
   }
+  await env.DB.batch(stmts);
   const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'user_patch',
-    tableName: 'users',
-    rowId: targetId,
-    detail: target.username,
+    userId: user.id, username: user.username, action: 'user_patch',
+    tableName: 'users', rowId: targetId, detail: target.username,
   });
   return json({ user: publicUser(updated) }, 200, req);
 }
@@ -1724,12 +2005,9 @@ async function findLatestSessionWithCode(db, code) {
     }
     if (data && Array.isArray(data.items)) rows.push({ id: r.id, data, updated_at: r.updated_at });
   }
-  rows.sort((a, b) => {
-    const da = String((a.data && a.data.date) || '');
-    const dbd = String((b.data && b.data.date) || '');
-    if (dbd !== da) return dbd < da ? -1 : 1;
-    return b.updated_at - a.updated_at;
-  });
+  rows.sort((a, b) =>
+    sessionEventTime(b.data, b.updated_at) - sessionEventTime(a.data, a.updated_at) ||
+    b.updated_at - a.updated_at);
   const want = code.trim().toLowerCase();
   for (const row of rows) {
     const item = row.data.items.find(
@@ -1768,28 +2046,61 @@ function publicEditRequest(row) {
 // Any logged-in user may ask for a row to be deleted; only an admin
 // with admin.approveDelete may approve or reject it. Users can no
 // longer delete rows via sync push.
+const TABLE_WRITE_PERMS = {
+  warehouse_sessions: [['warehouse', 'edit'], ['warehouse', 'manage']],
+  warehouse_checks: [['warehouse', 'check'], ['warehouse', 'manage']],
+  suit_orders: [['suit', 'edit']],
+  purchase_orders: [['procurement', 'edit']],
+};
 async function handleDeleteRequestCreate(req, env, user) {
   const body = await readJson(req);
   const table = body.table;
   if (typeof table !== 'string' || !TABLE_PERMS[table]) {
-    throw new HttpError(400, 'invalid_request');
+    throw new HttpError(400, 'invalid_request', 'unknown table');
   }
   const rowId = body.row_id;
-  if (typeof rowId !== 'string' || !rowId) throw new HttpError(400, 'invalid_request');
+  if (typeof rowId !== 'string' || !rowId || rowId.length > MAX_ROW_ID_LENGTH) {
+    throw new HttpError(400, 'invalid_request', 'invalid row_id');
+  }
   const reason = body.reason === undefined ? '' : body.reason;
   if (typeof reason !== 'string' || reason.length > 500) {
-    throw new HttpError(400, 'invalid_request');
+    throw new HttpError(400, 'invalid_request', 'invalid reason');
   }
-  const row = await env.DB.prepare(`SELECT id, deleted FROM ${table} WHERE id = ?`)
+  // A delete request needs real business access to that table:
+  // view plus a write/manage permission (admins bypass).
+  if (user.role !== 'admin') {
+    const [vSection, vKey] = TABLE_PERMS[table].view;
+    const canWrite = TABLE_WRITE_PERMS[table].some(([a, b]) => hasPerm(user.permissions, a, b));
+    if (!hasPerm(user.permissions, vSection, vKey) || !canWrite) {
+      throw new HttpError(403, 'forbidden', `missing permission to request deletion in ${table}`);
+    }
+  }
+  const row = await env.DB.prepare(`SELECT id, data, deleted FROM ${table} WHERE id = ?`)
     .bind(rowId)
     .first();
   if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
-  const pending = await env.DB.prepare(
-    "SELECT id FROM delete_requests WHERE table_name = ? AND row_id = ? AND status = 'pending'",
-  )
-    .bind(table, rowId)
-    .first();
-  if (pending) throw new HttpError(400, 'request_pending');
+  if (table === 'purchase_orders' && !canSeePurchaseOrder(user, row.data)) {
+    throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
+  }
+  // Rate limits: at most 10 pending requests per user and 20 created
+  // in the last hour, so one account cannot flood the admin queue.
+  const hourAgo = Date.now() - 60 * 60 * 1000;
+  const counts = await env.DB.prepare(
+    `SELECT
+       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent
+     FROM delete_requests WHERE requested_by = ?`,
+  ).bind(hourAgo, user.id).first();
+  if ((counts?.pending || 0) >= 10 || (counts?.recent || 0) >= 20) {
+    throw new HttpError(429, 'too_many_attempts', 'too many delete requests; wait for review');
+  }
+  // Only the SAME user's duplicate is blocked. Another user's pending
+  // request for the same row does not lock this user out (and cannot
+  // be used to squat the row); admins see both.
+  const mine = await env.DB.prepare(
+    "SELECT id FROM delete_requests WHERE table_name = ? AND row_id = ? AND status = 'pending' AND requested_by = ?",
+  ).bind(table, rowId, user.id).first();
+  if (mine) throw new HttpError(400, 'request_pending', 'you already have a pending request for this row');
   const id = crypto.randomUUID();
   const now = Date.now();
   await env.DB.prepare(
@@ -1801,31 +2112,25 @@ async function handleDeleteRequestCreate(req, env, user) {
     .bind(id)
     .first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'delete_request_create',
-    tableName: table,
-    rowId,
-    detail: id,
+    userId: user.id, username: user.username, action: 'delete_request_create',
+    tableName: table, rowId, detail: id,
   });
-  // Notify all admins (v3): a delete request is waiting for review.
   const tableName = TABLE_DISPLAY_NAMES[table] || table;
   const notifyBody = reason
     ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
     : `${user.username} 申请删除${tableName}的一行数据`;
   await notifyAdmins(env.DB, {
-    type: 'delete_request',
-    title: '有新的删除申请',
-    body: notifyBody,
-    link: 'admin-delete-requests',
+    type: 'delete_request', title: '有新的删除申请', body: notifyBody,
+    link: 'admin-delete-requests', tableName: table,
   });
   return json({ request }, 201, req);
 }
 
 async function handleAdminListDeleteRequests(req, env, user) {
   requireAdmin(user);
+  requireAdminPerm(user, 'approveDelete');
   const res = await env.DB.prepare(
-    "SELECT * FROM delete_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC",
+    "SELECT * FROM delete_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 500",
   ).all();
   return json({ requests: res.results || [] }, 200, req);
 }
@@ -1838,42 +2143,58 @@ async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
     .first();
   if (!request) throw new HttpError(404, 'not_found');
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
-  const now = Date.now();
-  const row = await env.DB.prepare(`SELECT id, deleted FROM ${request.table_name} WHERE id = ?`)
+  const row = await env.DB.prepare(`SELECT id, data, deleted FROM ${request.table_name} WHERE id = ?`)
     .bind(request.row_id)
     .first();
   if (!row) throw new HttpError(404, 'row_not_found');
-  // Already-deleted rows still proceed: the request is simply approved.
-  await env.DB.prepare(
-    `UPDATE ${request.table_name} SET deleted = 1, updated_at = ?, updated_by = ? WHERE id = ?`,
-  )
-    .bind(now, user.id, request.row_id)
-    .run();
-  await env.DB.prepare(
-    "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
-  )
-    .bind(user.id, now, requestId)
-    .run();
+  const now = Date.now();
+  const pendingGuard = "EXISTS (SELECT 1 FROM delete_requests WHERE id = ? AND status = 'pending')";
+  const stmts = [
+    // Scrub the payload like an admin clear does; the tombstone that
+    // pull delivers carries no business data. The EXISTS guard makes
+    // a concurrent reject win cleanly: no claim, no deletion.
+    env.DB.prepare(
+      `UPDATE ${request.table_name} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ? WHERE id = ? AND ${pendingGuard}`,
+    ).bind(now, user.id, request.row_id, requestId),
+    env.DB.prepare(
+      "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+    ).bind(user.id, now, requestId),
+  ];
+  // Derived state tied to the deleted row goes with it.
+  const data = parseDataObject(row.data);
+  if (request.table_name === 'warehouse_sessions') {
+    stmts.push(env.DB.prepare('DELETE FROM codes WHERE session_id = ?').bind(request.row_id));
+    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
+    const codes = [...new Set((data?.items || []).map((it) => normalizeWarehouseCode(it?.code)).filter(Boolean))];
+    for (let i = 0; i < codes.length; i += 90) {
+      const chunk = codes.slice(i, i + 90);
+      stmts.push(env.DB.prepare(
+        `DELETE FROM low_stock_alerts WHERE UPPER(code) IN (${chunk.map(() => '?').join(',')})`,
+      ).bind(...chunk));
+    }
+  } else if (request.table_name === 'warehouse_checks') {
+    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE session_id = ?').bind(request.row_id));
+  } else if (request.table_name === 'purchase_orders') {
+    stmts.push(env.DB.prepare('DELETE FROM po_stocked_in WHERE po_id = ?').bind(request.row_id));
+  }
+  const results = await runBatches(env.DB, stmts);
+  if (!results[1]?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
     .bind(requestId)
     .first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'delete_request_approve',
-    tableName: request.table_name,
-    rowId: request.row_id,
-    detail: requestId,
+    userId: user.id, username: user.username, action: 'delete_request_approve',
+    tableName: request.table_name, rowId: request.row_id, detail: requestId,
   });
-  // Notify the requester (v3).
   const approveTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
   await notifyUser(env.DB, {
-    userId: request.requested_by,
-    type: 'delete_decision',
-    title: '删除申请已通过',
+    userId: request.requested_by, type: 'delete_decision', title: '删除申请已通过',
     body: `你申请删除${approveTableName}的一行数据已通过。`,
-    link: tableLink(request.table_name),
+    link: tableLink(request.table_name), tableName: request.table_name,
   });
+  if (request.table_name.startsWith('warehouse') || request.table_name === 'purchase_orders') {
+    await evaluateLowStock(env.DB, {});
+  }
   return json({ request: updated }, 200, req);
 }
 
@@ -1886,30 +2207,22 @@ async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
   if (!request) throw new HttpError(404, 'not_found');
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
   const now = Date.now();
-  await env.DB.prepare(
-    "UPDATE delete_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ?",
-  )
-    .bind(user.id, now, requestId)
-    .run();
+  const result = await env.DB.prepare(
+    "UPDATE delete_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+  ).bind(user.id, now, requestId).run();
+  if (!result?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   const updated = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
     .bind(requestId)
     .first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'delete_request_reject',
-    tableName: request.table_name,
-    rowId: request.row_id,
-    detail: requestId,
+    userId: user.id, username: user.username, action: 'delete_request_reject',
+    tableName: request.table_name, rowId: request.row_id, detail: requestId,
   });
-  // Notify the requester (v3).
   const rejectTableName = TABLE_DISPLAY_NAMES[request.table_name] || request.table_name;
   await notifyUser(env.DB, {
-    userId: request.requested_by,
-    type: 'delete_decision',
-    title: '删除申请被驳回',
+    userId: request.requested_by, type: 'delete_decision', title: '删除申请被驳回',
     body: `你申请删除${rejectTableName}的一行数据已被驳回。`,
-    link: tableLink(request.table_name),
+    link: tableLink(request.table_name), tableName: request.table_name,
   });
   return json({ request: updated }, 200, req);
 }
@@ -1924,7 +2237,7 @@ async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
 // duplicate-pending answer is 409, not 400.
 async function handleEditRequestCreate(req, env, user) {
   if (!hasPerm(user.permissions, 'warehouse', 'edit')) {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.edit');
   }
   const body = await readJson(req);
   // Field aliases from the warehouse client: it sends item_id for the
@@ -1933,7 +2246,8 @@ async function handleEditRequestCreate(req, env, user) {
   // names, fall back to the aliases.
   let code = typeof body.code === 'string' ? body.code.trim() : '';
   if (!code && typeof body.item_id === 'string') code = body.item_id.trim();
-  if (!code || code.length > 64) throw new HttpError(400, 'invalid_request');
+  code = normalizeWarehouseCode(code);
+  if (!code || code.length > 64) throw new HttpError(400, 'invalid_request', 'invalid code');
   const changes = normalizeEditChanges(body.changes);
   if (!changes) throw new HttpError(400, 'invalid_request');
   const reason = body.reason === undefined ? '' : body.reason;
@@ -1978,8 +2292,17 @@ async function handleEditRequestCreate(req, env, user) {
     }
     if (!hintHasCode) throw new HttpError(404, 'row_not_found');
   }
+  const hourAgo = Date.now() - 60 * 60 * 1000;
+  const counts = await env.DB.prepare(
+    `SELECT SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+            SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent
+     FROM edit_requests WHERE requested_by = ?`,
+  ).bind(hourAgo, user.id).first();
+  if ((counts?.pending || 0) >= 10 || (counts?.recent || 0) >= 20) {
+    throw new HttpError(429, 'too_many_attempts', 'too many edit requests; wait for review');
+  }
   const pending = await env.DB.prepare(
-    "SELECT id FROM edit_requests WHERE code = ? AND status = 'pending'",
+    "SELECT id FROM edit_requests WHERE UPPER(code) = ? AND status = 'pending'",
   )
     .bind(code)
     .first();
@@ -2033,7 +2356,7 @@ async function handleEditRequestCreate(req, env, user) {
     type: 'edit_request',
     title: '有新的修改申请',
     body: notifyBody,
-    link: 'admin-edit-requests',
+    link: 'admin-edit-requests', tableName: 'warehouse_sessions',
   });
   return json({ request: publicEditRequest(request) }, 201, req);
 }
@@ -2044,10 +2367,11 @@ async function handleEditRequestCreate(req, env, user) {
 // from the create response.
 async function handleListEditRequests(req, env, user) {
   if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'manage')) {
-    throw new HttpError(403, 'forbidden');
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.manage');
   }
+  if (user.role === 'admin') requireAdminPerm(user, 'approveDelete');
   const res = await env.DB.prepare(
-    "SELECT * FROM edit_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC",
+    "SELECT * FROM edit_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 500",
   ).all();
   return json({ requests: (res.results || []).map(publicEditRequest) }, 200, req);
 }
@@ -2060,58 +2384,54 @@ async function handleAdminApproveEditRequest(req, env, user, requestId) {
     .first();
   if (!request) throw new HttpError(404, 'not_found');
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
-  const changes = publicEditRequest(request).new_values;
+  const pub = publicEditRequest(request);
+  const changes = pub.new_values;
   const found = await findLatestSessionWithCode(env.DB, request.code);
   if (!found) throw new HttpError(404, 'row_not_found');
-  // Apply the approved values to the stored item. Only the whitelisted
-  // fields can ever be in new_values (enforced at creation), so the
-  // code and every other field are untouched.
+  // Optimistic check: if the live values no longer match the snapshot
+  // the requester saw, someone changed the row in between. Refuse
+  // rather than silently overwriting that newer change.
+  for (const key of Object.keys(changes)) {
+    const expected = pub.old_values ? pub.old_values[key] : undefined;
+    if (expected === undefined) continue;
+    const current = found.item[key] === undefined ? null : found.item[key];
+    if (JSON.stringify(current) !== JSON.stringify(expected)) {
+      const err = new HttpError(409, 'conflict', `value changed since request: ${key}`);
+      err.extra = { field: key, expected, current };
+      throw err;
+    }
+  }
   for (const [key, value] of Object.entries(changes)) found.item[key] = value;
   const now = Date.now();
-  await env.DB.prepare(
-    'UPDATE warehouse_sessions SET data = ?, updated_at = ?, updated_by = ? WHERE id = ?',
-  )
-    .bind(JSON.stringify(found.data), now, user.id, found.sessionId)
-    .run();
-  // The code keeps its number, but an identity field (colour / size /
-  // composition / ...) may have changed: refresh the v5 code registry
-  // key so a later push does not mistake the edited goods for
-  // different goods sharing the code and rename it. Best-effort: a
-  // registry failure must never fail an already-applied approval.
-  try {
-    const newKey = itemKeyForServer(found.item);
-    await env.DB.prepare('UPDATE codes SET item_key = ?, updated_at = ? WHERE code = ?')
-      .bind(newKey, now, request.code)
-      .run();
-  } catch {
-    // ignore: the registry heals itself on the next push
-  }
-  await env.DB.prepare(
-    "UPDATE edit_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ?",
-  )
-    .bind(user.id, now, requestId)
-    .run();
+  const code = normalizeWarehouseCode(request.code);
+  found.item.code = code;
+  const guard = "EXISTS (SELECT 1 FROM edit_requests WHERE id = ? AND status = 'pending')";
+  const stmts = [
+    env.DB.prepare(
+      `UPDATE warehouse_sessions SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND ${guard}`,
+    ).bind(JSON.stringify(found.data), now, user.id, found.sessionId, requestId),
+    env.DB.prepare(
+      "UPDATE edit_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+    ).bind(user.id, now, requestId),
+    env.DB.prepare(
+      `INSERT INTO codes (code, item_key, session_id, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(code) DO UPDATE SET item_key = excluded.item_key, updated_at = excluded.updated_at`,
+    ).bind(code, itemKeyForServer(found.item), found.sessionId, now),
+  ];
+  const results = await runBatches(env.DB, stmts);
+  if (!results[1]?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   const updated = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
     .bind(requestId)
     .first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'edit_request_approve',
-    tableName: 'warehouse_sessions',
-    rowId: found.sessionId,
-    detail: requestId,
+    userId: user.id, username: user.username, action: 'edit_request_approve',
+    tableName: 'warehouse_sessions', rowId: found.sessionId, detail: requestId,
   });
-  // Notify the requester (v3 pattern).
   await notifyUser(env.DB, {
-    userId: request.requested_by,
-    type: 'edit_decision',
-    title: '修改申请已通过',
-    body: `你申请修改货号 ${request.code} 的数据已通过。`,
-    link: 'warehouse',
+    userId: request.requested_by, type: 'edit_decision', title: '修改申请已通过',
+    body: `你申请修改货号 ${code} 的数据已通过。`,
+    link: 'warehouse', tableName: 'warehouse_sessions',
   });
-  // A quantity change can move the item across its low-stock
-  // threshold; re-evaluate like a push does. Best-effort, never throws.
   await evaluateLowStock(env.DB, {});
   return json({ request: publicEditRequest(updated) }, 200, req);
 }
@@ -2125,29 +2445,21 @@ async function handleAdminRejectEditRequest(req, env, user, requestId) {
   if (!request) throw new HttpError(404, 'not_found');
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
   const now = Date.now();
-  await env.DB.prepare(
-    "UPDATE edit_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ?",
-  )
-    .bind(user.id, now, requestId)
-    .run();
+  const result = await env.DB.prepare(
+    "UPDATE edit_requests SET status = 'rejected', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+  ).bind(user.id, now, requestId).run();
+  if (!result?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
   const updated = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
     .bind(requestId)
     .first();
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'edit_request_reject',
-    tableName: 'warehouse_sessions',
-    rowId: request.session_id,
-    detail: requestId,
+    userId: user.id, username: user.username, action: 'edit_request_reject',
+    tableName: 'warehouse_sessions', rowId: request.session_id, detail: requestId,
   });
-  // Notify the requester (v3 pattern).
   await notifyUser(env.DB, {
-    userId: request.requested_by,
-    type: 'edit_decision',
-    title: '修改申请被驳回',
-    body: `你申请修改货号 ${request.code} 的数据已被驳回。`,
-    link: 'warehouse',
+    userId: request.requested_by, type: 'edit_decision', title: '修改申请被驳回',
+    body: `你申请修改货号 ${normalizeWarehouseCode(request.code)} 的数据已被驳回。`,
+    link: 'warehouse', tableName: 'warehouse_sessions',
   });
   return json({ request: publicEditRequest(updated) }, 200, req);
 }
@@ -2156,6 +2468,7 @@ async function handleAdminRejectEditRequest(req, env, user, requestId) {
 
 async function handleAdminAuditLog(req, env, user) {
   requireAdmin(user);
+  requireAdminPerm(user, 'users');
   const url = new URL(req.url);
   let limit = Number.parseInt(url.searchParams.get('limit') || '100', 10);
   if (!Number.isFinite(limit)) limit = 100;
@@ -2200,143 +2513,143 @@ async function handleAdminClear(req, env, user) {
   const body = await readJson(req);
   const scope = body.scope;
   if (scope !== 'all' && scope !== 'warehouse' && scope !== 'suit' && scope !== 'procurement') {
-    throw new HttpError(400, 'invalid_request');
+    throw new HttpError(400, 'invalid_request', 'invalid clear scope');
   }
-  if (body.confirm !== true) throw new HttpError(400, 'confirm_required');
+  if (body.confirm !== true) throw new HttpError(400, 'confirm_required', 'clear requires confirm:true');
   const tables = scope === 'all' ? ALL_BUSINESS_TABLES : CLEAR_SCOPE_TABLES[scope];
   const now = Date.now();
-  const cleared = {};
   const photoKeys = new Set();
+  const newlyTombstoned = {};
   for (const table of tables) {
-    // Collect R2 photo keys from the rows before tombstoning them.
-    const rowsRes = await env.DB.prepare(`SELECT id, data FROM ${table}`).all();
+    const rowsRes = await env.DB.prepare(`SELECT id, data, deleted FROM ${table}`).all();
+    let fresh = 0;
     for (const r of rowsRes.results || []) {
       collectPhotoKeys(r.data, photoKeys);
+      if (r.deleted !== 1) fresh += 1;
     }
-    // Tombstone every row in scope — count sheets, stock-in and
-    // stock-out history rows, check records, orders, all of them —
-    // and scrub the stored JSON payload. The tombstone keeps only
-    // id / table / deleted / updated_at, which is everything a phone
-    // needs to drop its local copy on the next pull; the business
-    // data itself no longer sits in the database after a clear.
-    // (Scrubbing a purchase order also drops its visible_to list, so
-    // the tombstone is delivered to every procurement viewer,
-    // including anyone the PO was restricted to.)
-    const result = await env.DB.prepare(
-      `UPDATE ${table} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?`,
-    )
-      .bind(now, user.id)
-      .run();
-    cleared[table] = result && result.meta ? result.meta.changes : 0;
+    newlyTombstoned[table] = fresh;
   }
-  const record = (name, count) => {
-    if (count !== null) cleared[name] = count;
-  };
-  // Derived state goes with the data it was derived from:
-  // - low-stock alert episodes and the warehouse code registry are
-  //   warehouse state (a fresh warehouse may re-issue codes, and the
-  //   next push must not silently skip a low-stock notification);
-  // - PO stock-in flags go with a warehouse or procurement clear
-  //   (the stock is gone, or the POs are gone — either way the flags
-  //   no longer describe anything real).
-  // Clearing only the suit scope touches none of these. The low-stock
-  // settings themselves (threshold / recipients) are admin
-  // configuration, not business data, and are kept.
-  if (scope === 'all' || scope === 'warehouse') {
-    record('low_stock_alerts', await deleteRows(env.DB, 'DELETE FROM low_stock_alerts'));
-    record('codes', await deleteRows(env.DB, 'DELETE FROM codes'));
+  // Optional tables (later migrations) join the batch only when they
+  // exist, so one missing table cannot fail the whole clear.
+  const optional = async (name) => tableExists(env.DB, name);
+  const has = {};
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects']) {
+    has[t] = await optional(t);
   }
-  if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
-    record('po_stocked_in', await deleteRows(env.DB, 'DELETE FROM po_stocked_in'));
-  }
-  // Approval queues for the cleared data: pending or decided, they
-  // describe rows that no longer exist, so they go too. Edit
-  // requests only ever concern warehouse data.
-  if (scope === 'all') {
-    record('delete_requests', await deleteRows(env.DB, 'DELETE FROM delete_requests'));
-  } else {
-    const placeholders = tables.map(() => '?').join(',');
-    record(
-      'delete_requests',
-      await deleteRows(
-        env.DB,
-        `DELETE FROM delete_requests WHERE table_name IN (${placeholders})`,
-        tables,
-      ),
-    );
-  }
-  if (scope === 'all' || scope === 'warehouse') {
-    record('edit_requests', await deleteRows(env.DB, 'DELETE FROM edit_requests'));
-  }
-  // Bell notifications about the cleared data. Delete-request
-  // notifications carry no table column, so they are matched on the
-  // generated body text ("<user> 申请删除<表名>的一行数据...").
-  // po_new notifications belong to procurement even though their
-  // link opens the warehouse domestic-check page, so a warehouse
-  // clear leaves them alone.
-  const notificationSql = {
-    all:
-      "DELETE FROM notifications WHERE type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock')",
-    warehouse:
-      "DELETE FROM notifications WHERE type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
-    suit:
-      "DELETE FROM notifications WHERE link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
-    procurement:
-      "DELETE FROM notifications WHERE type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
-  };
-  record('notifications', await deleteRows(env.DB, notificationSql[scope]));
-  // Operation records (audit log) for the cleared scope go too —
-  // pushes, delete/edit requests and decisions, PO stock-ins and
-  // low-stock settings changes for warehouse data, plus earlier
-  // clear entries for this scope (or for 'all'). Account records
-  // (user_create / user_patch) are not business data and stay. The
-  // one entry written below for THIS clear is kept on purpose: a
-  // destructive admin action must leave a record of who did it and
-  // how much was removed.
-  const auditSql = {
-    all:
-      "DELETE FROM audit_log WHERE table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'clear')",
-    warehouse:
-      "DELETE FROM audit_log WHERE table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
-    suit:
-      "DELETE FROM audit_log WHERE table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
-    procurement:
-      "DELETE FROM audit_log WHERE table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
-  };
-  record('audit_log', await deleteRows(env.DB, auditSql[scope]));
-  // Stamp the clear epoch(s) pull hands to phones (see
-  // readClearEpochs), so local-only records from before the clear
-  // can be dropped on devices too.
   const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement'] : [scope];
-  for (const epochScope of epochScopes) {
-    await deleteRows(
-      env.DB,
-      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      ['clear_epoch_' + epochScope, String(now), now],
-    );
+  const stmts = [];
+  const labels = [];
+  const add = (label, stmt) => { labels.push(label); stmts.push(stmt); };
+  for (const table of tables) {
+    add(table, env.DB.prepare(
+      `UPDATE ${table} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?`,
+    ).bind(now, user.id));
   }
-  // Best-effort R2 cleanup: failures never fail the clear.
-  for (const key of photoKeys) {
-    try {
-      await env.PHOTOS.delete(key);
-    } catch {
-      // ignore
+  if ((scope === 'all' || scope === 'warehouse') && has.low_stock_alerts) {
+    add('low_stock_alerts', env.DB.prepare('DELETE FROM low_stock_alerts'));
+  }
+  if ((scope === 'all' || scope === 'warehouse') && has.codes) {
+    add('codes', env.DB.prepare('DELETE FROM codes'));
+  }
+  if (scope !== 'suit' && has.po_stocked_in) {
+    add('po_stocked_in', env.DB.prepare('DELETE FROM po_stocked_in'));
+  }
+  if (has.delete_requests) {
+    if (scope === 'all') add('delete_requests', env.DB.prepare('DELETE FROM delete_requests'));
+    else {
+      const placeholders = tables.map(() => '?').join(',');
+      add('delete_requests', env.DB.prepare(
+        `DELETE FROM delete_requests WHERE table_name IN (${placeholders})`,
+      ).bind(...tables));
     }
+  }
+  if ((scope === 'all' || scope === 'warehouse') && has.edit_requests) {
+    add('edit_requests', env.DB.prepare('DELETE FROM edit_requests'));
+  }
+  if (has.notifications) {
+    await ensureAuxTables(env.DB);
+    const placeholders = tables.map(() => '?').join(',');
+    const legacySql = {
+      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock')",
+      warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
+      suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
+      procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
+    };
+    add('notifications', env.DB.prepare(
+      `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
+    ).bind(...tables));
+  }
+  if (has.audit_log) {
+    const auditSql = {
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'clear')",
+      warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
+      suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
+      procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
+    };
+    add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
+  }
+  if (has.photo_objects && photoKeys.size) {
+    const keys = [...photoKeys];
+    for (let i = 0; i < keys.length; i += 90) {
+      const chunk = keys.slice(i, i + 90);
+      add('photo_objects', env.DB.prepare(
+        `DELETE FROM photo_objects WHERE key IN (${chunk.map(() => '?').join(',')})`,
+      ).bind(...chunk));
+    }
+  }
+  // Epoch stamps ride in the same batch: if they cannot be written
+  // the clear fails loudly instead of reporting success while phones
+  // keep their pre-clear local records.
+  for (const epochScope of epochScopes) {
+    add('clear_epoch_' + epochScope, env.DB.prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    ).bind('clear_epoch_' + epochScope, String(now), now));
+  }
+  let results;
+  try {
+    results = await runBatches(env.DB, stmts);
+  } catch (err) {
+    // Batches apply in order; earlier batches may already be
+    // committed. Clearing is idempotent, so report the scope and
+    // let the admin safely retry.
+    const e = new HttpError(500, 'clear_failed', `clear of scope ${scope} failed part-way; safe to retry`);
+    e.extra = { scope, retryable: true };
+    throw e;
+  }
+  const cleared = {};
+  labels.forEach((label, i) => {
+    if (label.startsWith('clear_epoch_')) return;
+    const changes = results[i]?.meta?.changes || 0;
+    if (tables.includes(label)) cleared[label] = newlyTombstoned[label];
+    else cleared[label] = (cleared[label] || 0) + changes;
+  });
+  const warnings = [];
+  let photosDeleted = 0;
+  for (const key of photoKeys) {
+    try { await env.PHOTOS.delete(key); photosDeleted += 1; }
+    catch { warnings.push(`photo delete failed: ${key}`); }
   }
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'clear',
-    tableName: null,
-    rowId: null,
+    userId: user.id, username: user.username, action: 'clear',
+    tableName: null, rowId: null,
     detail: scope + ':' + JSON.stringify(cleared),
   });
-  return json({ ok: true, scope, cleared_at: now, cleared }, 200, req);
+  if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
+    await evaluateLowStock(env.DB, {});
+  }
+  return json({ ok: true, scope, cleared_at: now, cleared, photos_deleted: photosDeleted, warnings }, 200, req);
 }
 
 async function handleAdminBackup(req, env, user) {
   requireAdmin(user);
-  return json(await buildExport(env.DB), 200, req);
+  requireAdminPerm(user, 'users');
+  requireAdminPerm(user, 'permissions');
+  const exportObj = await buildExport(env.DB);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'backup_download',
+    tableName: null, rowId: null, detail: JSON.stringify(exportObj.manifest.counts),
+  });
+  return json(exportObj, 200, req);
 }
 
 // ---------- low-stock settings (v4) ----------
@@ -2345,92 +2658,93 @@ async function handleAdminBackup(req, env, user) {
 // site calls this on the goods-lookup page to learn the threshold
 // (it falls back to 10 when the call fails, e.g. before migrate-v4).
 async function handleGetSettings(req, env, user) {
+  if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.view');
+  }
   const settings = await getLowStockSettings(env.DB);
+  // Recipient ids are account metadata: only admins / warehouse
+  // managers see them; plain warehouse viewers get the threshold.
+  const canSeeRecipients = user.role === 'admin' || hasPerm(user.permissions, 'warehouse', 'manage');
   return json(
     {
       low_stock_threshold: settings.threshold,
-      low_stock_recipients: settings.recipients,
-      low_stock_recipients_default: settings.recipientsIsDefault,
+      low_stock_recipients: canSeeRecipients ? settings.recipients : null,
+      low_stock_recipients_default: canSeeRecipients ? settings.recipientsIsDefault : null,
+      default_threshold: settings.threshold,
+      recipient_ids: canSeeRecipients ? settings.recipients : null,
+      recipients_is_default: canSeeRecipients ? settings.recipientsIsDefault : null,
     },
     200,
     req,
   );
 }
 
-// Only an admin may change the settings. Partial updates are allowed:
-// only the keys present in the body change. A changed threshold or
-// recipient list takes effect at once — items already below the new
-// threshold notify now (no uploader to exclude here: the admin is
-// configuring notifications, not pushing stock data).
 async function handlePostSettings(req, env, user) {
   requireAdmin(user);
+  requireAdminPerm(user, 'permissions');
   const body = await readJson(req);
-  const hasThreshold = body.low_stock_threshold !== undefined;
-  const hasRecipients = body.low_stock_recipients !== undefined;
-  if (!hasThreshold && !hasRecipients) throw new HttpError(400, 'invalid_request');
-  const now = Date.now();
-  const changed = [];
+  const hasThreshold = body.low_stock_threshold !== undefined || body.default_threshold !== undefined;
+  const hasRecipients = body.low_stock_recipients !== undefined || body.recipient_ids !== undefined;
+  if (!hasThreshold && !hasRecipients) throw new HttpError(400, 'invalid_request', 'nothing to update');
+  // Validate EVERYTHING before writing anything: an invalid recipient
+  // list must not leave a half-applied threshold behind.
+  let threshold;
   if (hasThreshold) {
-    const t = parseThresholdValue(body.low_stock_threshold);
-    if (t === null) throw new HttpError(400, 'invalid_request');
-    await env.DB.prepare(
-      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-    )
-      .bind('low_stock_threshold', String(t), now)
-      .run();
-    changed.push('low_stock_threshold=' + t);
+    threshold = parseThresholdValue(body.low_stock_threshold !== undefined ? body.low_stock_threshold : body.default_threshold);
+    if (threshold === null) {
+      throw new HttpError(400, 'invalid_request', 'invalid low_stock_threshold');
+    }
+  }
+  let recipientIds;
+  if (hasRecipients) {
+    recipientIds = body.low_stock_recipients !== undefined ? body.low_stock_recipients : body.recipient_ids;
+    if (!Array.isArray(recipientIds) || recipientIds.length > 100 ||
+        recipientIds.some((id) => typeof id !== 'string' || !id || id.length > 128)) {
+      throw new HttpError(400, 'invalid_request', 'invalid recipient_ids');
+    }
+    recipientIds = [...new Set(recipientIds)];
+    if (recipientIds.length) {
+      let found = 0;
+      for (let i = 0; i < recipientIds.length; i += 90) {
+        const chunk = recipientIds.slice(i, i + 90);
+        const res = await env.DB.prepare(
+          `SELECT COUNT(*) AS n FROM users WHERE id IN (${chunk.map(() => '?').join(',')})`,
+        ).bind(...chunk).first();
+        found += res?.n || 0;
+      }
+      if (found !== recipientIds.length) throw new HttpError(400, 'unknown_recipient', 'one or more recipient ids do not exist');
+    }
+  }
+  const now = Date.now();
+  const stmts = [];
+  if (hasThreshold) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).bind('low_stock_threshold', String(threshold), now));
   }
   if (hasRecipients) {
-    if (!Array.isArray(body.low_stock_recipients)) throw new HttpError(400, 'invalid_request');
-    const ids = [];
-    for (const id of body.low_stock_recipients) {
-      if (typeof id !== 'string' || !id) throw new HttpError(400, 'invalid_request');
-      if (!ids.includes(id)) ids.push(id);
-    }
-    if (ids.length > 100) throw new HttpError(400, 'invalid_request');
-    if (ids.length > 0) {
-      const placeholders = ids.map(() => '?').join(',');
-      const res = await env.DB.prepare(`SELECT id FROM users WHERE id IN (${placeholders})`)
-        .bind(...ids)
-        .all();
-      const found = new Set((res.results || []).map((r) => r.id));
-      for (const id of ids) {
-        if (!found.has(id)) throw new HttpError(400, 'invalid_request');
-      }
-    }
-    await env.DB.prepare(
-      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-    )
-      .bind('low_stock_recipients', JSON.stringify(ids), now)
-      .run();
-    changed.push('low_stock_recipients=[' + ids.length + ']');
+    stmts.push(env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).bind('low_stock_recipients', JSON.stringify(recipientIds), now));
   }
+  await runBatches(env.DB, stmts);
   await logAudit(env.DB, {
-    userId: user.id,
-    username: user.username,
-    action: 'settings_update',
-    tableName: 'settings',
-    rowId: null,
-    detail: changed.join(', '),
+    userId: user.id, username: user.username, action: 'settings_update',
+    tableName: 'settings', rowId: null,
+    detail: [hasThreshold ? 'low_stock_threshold=' + threshold : null,
+             hasRecipients ? 'low_stock_recipients=[' + recipientIds.length + ']' : null].filter(Boolean).join(', '),
   });
   await evaluateLowStock(env.DB, {});
   const settings = await getLowStockSettings(env.DB);
   return json(
-    {
-      low_stock_threshold: settings.threshold,
-      low_stock_recipients: settings.recipients,
-      low_stock_recipients_default: settings.recipientsIsDefault,
-    },
+    { low_stock_threshold: settings.threshold, low_stock_recipients: settings.recipients, low_stock_recipients_default: settings.recipientsIsDefault, default_threshold: settings.threshold, recipient_ids: settings.recipients, recipients_is_default: settings.recipientsIsDefault },
     200,
     req,
   );
 }
 
-// ---------- notifications (v3) ----------
-
-// List the caller's own notifications, newest first, plus how many
-// are still unread. A user can never see another user's notifications:
-// every query is scoped by user_id.
 async function handleListNotifications(req, env, user) {
   const url = new URL(req.url);
   let limit = Number.parseInt(url.searchParams.get('limit') || '50', 10);
@@ -2473,14 +2787,17 @@ async function handleMarkNotificationsRead(req, env, user) {
       .bind(now, user.id)
       .run();
   } else if (Array.isArray(body.ids) && body.ids.length > 0) {
-    const ids = body.ids.filter((id) => typeof id === 'string' && id);
-    if (ids.length === 0) throw new HttpError(400, 'invalid_request');
-    const placeholders = ids.map(() => '?').join(',');
-    result = await env.DB.prepare(
-      `UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${placeholders})`,
-    )
-      .bind(now, user.id, ...ids)
-      .run();
+    const ids = [...new Set(body.ids.filter((id) => typeof id === 'string' && id && id.length <= 128))];
+    if (ids.length === 0 || ids.length > 500) throw new HttpError(400, 'invalid_request', 'invalid ids');
+    let read = 0;
+    for (let i = 0; i < ids.length; i += 90) {
+      const chunk = ids.slice(i, i + 90);
+      const r = await env.DB.prepare(
+        `UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${chunk.map(() => '?').join(',')})`,
+      ).bind(now, user.id, ...chunk).run();
+      read += r?.meta?.changes || 0;
+    }
+    return json({ read }, 200, req);
   } else {
     throw new HttpError(400, 'invalid_request');
   }
@@ -2630,16 +2947,56 @@ export default {
     }
   },
 
-  // Scheduled weekly backup: same export as GET /api/admin/backup,
-  // written to R2 at backups/<YYYY-MM-DD>/tables.json. Must never
-  // throw: a cron failure must not crash the Worker.
+  // Scheduled weekly backup + housekeeping. Retention policy:
+  // backups kept 90 days in R2; read notifications 180 days, unread
+  // 365 days; audit log 2 years; expired sessions/codes/login
+  // attempts deleted. Failures leave an audit trace instead of
+  // vanishing silently.
   async scheduled(event, env, ctx) {
+    const now = Date.now();
     try {
       const exportObj = await buildExport(env.DB);
       const date = new Date(event.scheduledTime).toISOString().slice(0, 10);
       await env.PHOTOS.put(`backups/${date}/tables.json`, JSON.stringify(exportObj));
-    } catch {
-      // swallow: backup failures must not crash the Worker
+      // Retention: delete backups older than 90 days.
+      if (env.PHOTOS.list) {
+        const cutoff = now - BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+        let cursor;
+        do {
+          const page = await env.PHOTOS.list({ prefix: 'backups/', cursor });
+          for (const obj of page.objects || []) {
+            const m = obj.key.match(/^backups\/(\d{4}-\d{2}-\d{2})\//);
+            if (m && Date.parse(m[1] + 'T00:00:00Z') < cutoff) await env.PHOTOS.delete(obj.key);
+          }
+          cursor = page.truncated ? page.cursor : undefined;
+        } while (cursor);
+      }
+      await logAudit(env.DB, {
+        userId: 'system', username: 'system', action: 'backup_scheduled',
+        tableName: null, rowId: null, detail: JSON.stringify(exportObj.manifest.counts),
+      });
+    } catch (err) {
+      console.error('scheduled backup failed', err);
+      try {
+        await logAudit(env.DB, {
+          userId: 'system', username: 'system', action: 'backup_failed',
+          tableName: null, rowId: null, detail: String(err && err.message || err).slice(0, 500),
+        });
+      } catch { /* audit itself unavailable */ }
+    }
+    try {
+      await ensureAuxTables(env.DB);
+      const day = 24 * 60 * 60 * 1000;
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
+        env.DB.prepare('DELETE FROM auth_codes WHERE expires_at <= ?').bind(now),
+        env.DB.prepare('DELETE FROM login_attempts WHERE updated_at <= ?').bind(now - day),
+        env.DB.prepare('DELETE FROM notifications WHERE read_at IS NOT NULL AND read_at <= ?').bind(now - 180 * day),
+        env.DB.prepare('DELETE FROM notifications WHERE read_at IS NULL AND created_at <= ?').bind(now - 365 * day),
+        env.DB.prepare('DELETE FROM audit_log WHERE created_at <= ?').bind(now - 730 * day),
+      ]);
+    } catch (err) {
+      console.error('scheduled cleanup failed', err);
     }
   },
 };

@@ -221,6 +221,10 @@ check('POST non-string po_id is 400', r.status === 400, JSON.stringify(r.data));
 
 console.log('== (b) stock-in once ok; second is 409 with original date/checker ==');
 const po1 = randomUUID();
+// v9: the PO must exist and be visible before it can be stocked in.
+await call('/api/sync/push', { method: 'POST', token: tCaigou, body: { changes: [
+  { table: 'purchase_orders', id: po1, data: { visible_to: ['*'], items: [] } },
+] } });
 r = await call('/api/po-stock-in', { method: 'POST', token: tRuku, body: { po_id: po1 } });
 check(
   'first stock-in 200 with ok + date + checker',
@@ -249,6 +253,9 @@ check(
   JSON.stringify(r.data),
 );
 const po2 = randomUUID();
+await call('/api/sync/push', { method: 'POST', token: tCaigou, body: { changes: [
+  { table: 'purchase_orders', id: po2, data: { visible_to: ['*'], items: [] } },
+] } });
 const chk1 = randomUUID();
 r = await call('/api/po-stock-in', { method: 'POST', token: tRuku, body: { po_id: po2, session_id: chk1 } });
 check('stock-in with session_id 200', r.status === 200 && r.data.ok === true, JSON.stringify(r.data));
