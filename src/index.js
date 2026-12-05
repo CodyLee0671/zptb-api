@@ -452,6 +452,17 @@ async function ensureAuxTables(db) {
       created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_order_status_requests_status_created ON order_status_requests(status, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_order_status_requests_order ON order_status_requests(order_id, status)'),
+    // v11: approval queue for bulk-order data edits (full old/new
+    // snapshots so approvers can diff 改前 -> 改后）.
+    db.prepare(`CREATE TABLE IF NOT EXISTS bulk_edit_requests (
+      id TEXT PRIMARY KEY, order_id TEXT NOT NULL,
+      old_data TEXT NOT NULL, new_data TEXT NOT NULL,
+      changes_summary TEXT,
+      requested_by TEXT NOT NULL, requested_by_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_edit_requests_status_created ON bulk_edit_requests(status, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_edit_requests_order ON bulk_edit_requests(order_id, status)'),
     db.prepare(`CREATE TABLE IF NOT EXISTS file_objects (
       key TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT,
       name TEXT NOT NULL, content_type TEXT NOT NULL,
@@ -1063,6 +1074,7 @@ const BACKUP_TABLES = [
   ['bulk_orders', 'SELECT id, data, updated_at, deleted, updated_by FROM bulk_orders', false],
   ['customers', 'SELECT id, data, updated_at, deleted, updated_by FROM customers', false],
   ['order_status_requests', 'SELECT * FROM order_status_requests', false],
+  ['bulk_edit_requests', 'SELECT * FROM bulk_edit_requests', false],
   ['file_objects', 'SELECT key, site, owner_id, name, content_type, size, created_at FROM file_objects', false],
   ['notifications', 'SELECT * FROM notifications', false],
 ];
@@ -2767,6 +2779,182 @@ async function handleDecideOrderStatusRequest(req, env, user, requestId, approve
   return json({ request: { ...updated, order_no: orderNo } }, 200, req);
 }
 
+
+// ---------- bulk orders: data-edit approval (v11) ----------
+
+// Editing an existing order's data (customer, lines, quantities,
+// prices, deposit, delivery date, ...) goes through approval: a
+// clerk with bulk.edit files the full proposed new data, and a
+// bulk.approve holder （老板 / 文员A / admin) approves or rejects it.
+// Until approved the stored order is untouched. Identity fields
+// (order number, status, taken-by, created-at) can never be changed
+// through an edit: on approve they are forced back to the order's
+// current values, so an edit cannot renumber an order or smuggle a
+// status change past the status-approval flow.
+const BULK_EDIT_PROTECTED_FIELDS = [
+  'order_no', 'orderNo', 'status', 'taken_by', 'takenBy',
+  'created_at', 'createdAt',
+];
+const MAX_CHANGES_SUMMARY_LENGTH = 2000;
+
+function publicBulkEditRequest(row, orderNo) {
+  return {
+    ...row,
+    old_data: parseDataObject(row.old_data) ?? {},
+    new_data: parseDataObject(row.new_data) ?? {},
+    order_no: orderNo,
+  };
+}
+
+// POST /api/bulk/:id/edit-request {new_data, changes_summary?}
+async function handleCreateBulkEditRequest(req, env, user, orderId) {
+  if (!hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
+  }
+  const body = await readJson(req);
+  const newData = body.new_data;
+  if (!newData || typeof newData !== 'object' || Array.isArray(newData)) {
+    throw new HttpError(400, 'invalid_request', 'new_data must be an object');
+  }
+  let changesSummary = null;
+  if (body.changes_summary !== undefined && body.changes_summary !== null) {
+    if (typeof body.changes_summary !== 'string' ||
+        body.changes_summary.length > MAX_CHANGES_SUMMARY_LENGTH) {
+      throw new HttpError(400, 'invalid_request', 'changes_summary must be a short string');
+    }
+    changesSummary = body.changes_summary.trim() || null;
+  }
+  const serialized = JSON.stringify(newData);
+  if (enc.encode(serialized).length > MAX_CHANGE_DATA_BYTES) {
+    throw new HttpError(400, 'invalid_request', 'new_data too large');
+  }
+  await ensureAuxTables(env.DB);
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(orderId).first();
+  if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
+  const current = parseDataObject(row.data);
+  if (!current) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+  const orderNo = orderDisplayNo(current, orderId);
+  const pending = await env.DB.prepare(
+    "SELECT id FROM bulk_edit_requests WHERE order_id = ? AND status = 'pending'",
+  ).bind(orderId).first();
+  if (pending) throw new HttpError(409, 'request_pending', 'this order already has a pending edit request');
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    'INSERT INTO bulk_edit_requests (id, order_id, old_data, new_data, changes_summary, requested_by, requested_by_name, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+  ).bind(id, orderId, JSON.stringify(current), serialized, changesSummary,
+    user.id, user.username, 'pending', now).run();
+  const request = await env.DB.prepare('SELECT * FROM bulk_edit_requests WHERE id = ?')
+    .bind(id).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'order_edit_request',
+    tableName: 'bulk_orders', rowId: orderId,
+    detail: `${orderNo}${changesSummary ? ': ' + changesSummary : ''} (${id})`,
+  });
+  await notifyOrderApprovers(env.DB, {
+    type: 'order_edit_request',
+    title: '有新的订单修改审批',
+    body: `${user.username} 申请修改大货订单 ${orderNo} 的数据${changesSummary ? '（' + changesSummary + '）' : ''}，请审批。`,
+  });
+  return json({ request: publicBulkEditRequest(request, orderNo) }, 201, req);
+}
+
+// GET /api/bulk/edit-requests
+// Approvers see every pending request; everyone else sees their own
+// requests (all states, so they can track the outcome).
+async function handleListBulkEditRequests(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  await ensureAuxTables(env.DB);
+  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const res = isApprover
+    ? await env.DB.prepare(
+        "SELECT * FROM bulk_edit_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
+      ).all()
+    : await env.DB.prepare(
+        'SELECT * FROM bulk_edit_requests WHERE requested_by = ? ORDER BY created_at DESC LIMIT 500',
+      ).bind(user.id).all();
+  const rows = res.results || [];
+  const orderNos = new Map();
+  const requests = [];
+  for (const r of rows) {
+    if (!orderNos.has(r.order_id)) {
+      const row = await env.DB.prepare('SELECT data FROM bulk_orders WHERE id = ?')
+        .bind(r.order_id).first();
+      orderNos.set(r.order_id, row
+        ? orderDisplayNo(row.data, r.order_id)
+        : orderDisplayNo(r.old_data, r.order_id));
+    }
+    requests.push(publicBulkEditRequest(r, orderNos.get(r.order_id)));
+  }
+  return json({ requests }, 200, req);
+}
+
+// POST /api/bulk/edit-requests/:id/approve|reject
+async function handleDecideBulkEditRequest(req, env, user, requestId, approve) {
+  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
+  }
+  await ensureAuxTables(env.DB);
+  const request = await env.DB.prepare('SELECT * FROM bulk_edit_requests WHERE id = ?')
+    .bind(requestId).first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(request.order_id).first();
+  if (approve && (!row || row.deleted === 1)) throw new HttpError(404, 'row_not_found');
+  const orderNo = row
+    ? orderDisplayNo(row.data, request.order_id)
+    : orderDisplayNo(request.old_data, request.order_id);
+  const stmts = [];
+  if (approve) {
+    const current = parseDataObject(row.data);
+    if (!current) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+    const proposed = parseDataObject(request.new_data);
+    if (!proposed) throw new HttpError(400, 'invalid_request', 'new_data is not an object');
+    const merged = { ...proposed };
+    for (const field of BULK_EDIT_PROTECTED_FIELDS) {
+      if (field in current) merged[field] = current[field];
+      else delete merged[field];
+    }
+    const guard = "EXISTS (SELECT 1 FROM bulk_edit_requests WHERE id = ? AND status = 'pending')";
+    stmts.push(env.DB.prepare(
+      `UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0 AND ${guard}`,
+    ).bind(JSON.stringify(merged), now, user.id, request.order_id, requestId));
+  }
+  stmts.push(env.DB.prepare(
+    'UPDATE bulk_edit_requests SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = ?',
+  ).bind(approve ? 'approved' : 'rejected', user.id, now, requestId, 'pending'));
+  const results = await runBatches(env.DB, stmts);
+  const decisionResult = results[results.length - 1];
+  if (!decisionResult?.meta?.changes) {
+    throw new HttpError(400, 'not_pending', 'request was already decided');
+  }
+  const updated = await env.DB.prepare('SELECT * FROM bulk_edit_requests WHERE id = ?')
+    .bind(requestId).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: approve ? 'order_edit_approve' : 'order_edit_reject',
+    tableName: 'bulk_orders', rowId: request.order_id,
+    detail: `${orderNo}${request.changes_summary ? ': ' + request.changes_summary : ''} (${requestId})`,
+  });
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'order_edit_decision',
+    title: approve ? '订单修改申请已通过' : '订单修改申请被驳回',
+    body: approve
+      ? `你申请修改大货订单 ${orderNo} 的数据已通过。`
+      : `你申请修改大货订单 ${orderNo} 的数据已被驳回。`,
+    link: 'bulk', tableName: 'bulk_orders',
+  });
+  return json({ request: publicBulkEditRequest(updated, orderNo) }, 200, req);
+}
+
 // ---------- bulk orders: generic file upload (v10) ----------
 
 // Attachments and patterns are arbitrary files (renders, logos,
@@ -3032,7 +3220,7 @@ async function handleAdminClear(req, env, user) {
   // exist, so one missing table cannot fail the whole clear.
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'file_objects']) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'file_objects']) {
     has[t] = await optional(t);
   }
   const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement', 'bulk'] : [scope];
@@ -3068,6 +3256,9 @@ async function handleAdminClear(req, env, user) {
   if ((scope === 'all' || scope === 'bulk') && has.order_status_requests) {
     add('order_status_requests', env.DB.prepare('DELETE FROM order_status_requests'));
   }
+  if ((scope === 'all' || scope === 'bulk') && has.bulk_edit_requests) {
+    add('bulk_edit_requests', env.DB.prepare('DELETE FROM bulk_edit_requests'));
+  }
   // Order attachment files: registry rows go in the batch, the R2
   // objects are deleted after it (same best-effort pattern as photos).
   const fileKeys = new Set();
@@ -3080,11 +3271,11 @@ async function handleAdminClear(req, env, user) {
     await ensureAuxTables(env.DB);
     const placeholders = tables.map(() => '?').join(',');
     const legacySql = {
-      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision')",
+      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision')",
       warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
       suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
       procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
-      bulk: "type IN ('order_status_request', 'order_status_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
+      bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
     };
     add('notifications', env.DB.prepare(
       `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
@@ -3092,11 +3283,11 @@ async function handleAdminClear(req, env, user) {
   }
   if (has.audit_log) {
     const auditSql = {
-      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'file_upload', 'bulk_config_update', 'clear')",
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'file_upload', 'bulk_config_update', 'clear')",
       warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
       suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
       procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
-      bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
+      bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
     };
     add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
   }
@@ -3487,6 +3678,21 @@ export default {
       const rejectStatusMatch = /^\/api\/bulk\/status-requests\/([^/]+)\/reject$/.exec(path);
       if (rejectStatusMatch && method === 'POST') {
         return await handleDecideOrderStatusRequest(request, env, user, decodeURIComponent(rejectStatusMatch[1]), false);
+      }
+      if (path === '/api/bulk/edit-requests' && method === 'GET') {
+        return await handleListBulkEditRequests(request, env, user);
+      }
+      const orderEditMatch = /^\/api\/bulk\/([^/]+)\/edit-request$/.exec(path);
+      if (orderEditMatch && method === 'POST') {
+        return await handleCreateBulkEditRequest(request, env, user, decodeURIComponent(orderEditMatch[1]));
+      }
+      const approveBulkEditMatch = /^\/api\/bulk\/edit-requests\/([^/]+)\/approve$/.exec(path);
+      if (approveBulkEditMatch && method === 'POST') {
+        return await handleDecideBulkEditRequest(request, env, user, decodeURIComponent(approveBulkEditMatch[1]), true);
+      }
+      const rejectBulkEditMatch = /^\/api\/bulk\/edit-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectBulkEditMatch && method === 'POST') {
+        return await handleDecideBulkEditRequest(request, env, user, decodeURIComponent(rejectBulkEditMatch[1]), false);
       }
       if (path === '/api/files' && method === 'POST') {
         return await handleFileUpload(request, env, user);

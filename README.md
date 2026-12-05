@@ -1,4 +1,4 @@
-# zptb-api — ZPTB 共享后端（v10）
+# zptb-api — ZPTB 共享后端（v11）
 
 一个 Cloudflare Worker，给四个静态网站共用一个数据库：
 
@@ -11,6 +11,40 @@
 
 四个网站本身保持静态不变，只改 JS：登录后把数据同步到这里。
 照片存在 R2，文字数据存在 D1。全部免费额度内，预期 $0/月。
+
+## v11 改了什么（大货订单编辑审批，相对 v10）
+
+查订单里编辑已有订单的数据（客户、款式、件数、单价、订金、
+交货日期等全部可改）要走审批：普通文员提交修改，老板 / 文员
+主管（文员A）/ 管理员任意一人批了才生效，没批之前订单还是
+原来的。和状态审批共用 `bulk.approve` 权限。
+
+- 新表 `bulk_edit_requests`（`migrate-v11.sql`；Worker 也会懒建
+  表）：存申请时的 `old_data` 快照、拟改成的 `new_data` 全量、
+  可选的 `changes_summary`（改了什么的一句话说明，≤2000 字）。
+- `POST /api/bulk/:id/edit-request`，body
+  `{new_data, changes_summary?}`，要 `bulk.edit`。`new_data` 必须
+  是对象（≤5MB）；订单不存在/已删 404；同订单已有 pending
+  编辑申请返回 409 `request_pending`。成功返回 `201 {request}`
+  （`old_data`/`new_data` 以解析后对象返回，附 `order_no`），并给
+  所有有 `bulk.approve` 的人 + 管理员发铃铛通知（type
+  `order_edit_request`，link `bulk`，body 带订单号、申请人和
+  changes_summary）。
+- `GET /api/bulk/edit-requests`，要 `bulk.view`。审批人看全部
+  pending（拿 `old_data`/`new_data` 做改前→改后对照）；普通人
+  看自己发起的（全部状态）。每行附 `order_no`。
+- `POST /api/bulk/edit-requests/:id/approve|reject`，要
+  `bulk.approve`。approve 把 `new_data` 写回订单行，但
+  `order_no`/`orderNo`、`status`、`taken_by`/`takenBy`、
+  `created_at`/`createdAt` 强制保留订单当前值（编辑改不了单号、
+  状态、接单人、创建时间；状态仍走状态审批）；订单已删返回
+  404。并发守卫与状态审批相同，已决定过返回 400
+  `not_pending`。决定后给发起人发通知（type
+  `order_edit_decision`，link `bulk`）。
+- 一键清空 scope `bulk`/`all` 一并清 `bulk_edit_requests` 及相关
+  通知/审计；备份导出纳入新表。审计 action：
+  `order_edit_request` / `order_edit_approve` /
+  `order_edit_reject`。
 
 ## v10 改了什么（大货订单，相对 v9）
 
@@ -790,6 +824,8 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | `edit_decision`（v6） | 管理员批准/驳回修改数据申请 | 当初申请人 | `warehouse`（仓库货物查询页） |
 | `order_status_request`（v10） | 普通文员申请改大货订单状态 | 所有有 `bulk.approve` 的人 + 管理员 | `bulk`（大货订单页） |
 | `order_status_decision`（v10） | 状态申请被批准/驳回 | 当初申请人 | `bulk`（大货订单页） |
+| `order_edit_request`（v11） | 文员申请修改大货订单数据 | 所有有 `bulk.approve` 的人 + 管理员 | `bulk`（大货订单页） |
+| `order_edit_decision`（v11） | 订单修改申请被批准/驳回 | 当初申请人 | `bulk`（大货订单页） |
 | `low_stock`（v4） | 某编码的最新数量刚跌到阈值或以下 | 按低库存设置通知的人（默认老板 + 采购），上传者本人除外 | `warehouse-lookup`（仓库货物查询页） |
 
 `body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；修改申请写“谁申请修改哪个货号的数据、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”或“你申请修改货号什么的数据已通过/已被驳回”；低库存写“库存不足：编码（品名）仅剩 X 件，低于设定的 Y 件。”（品名、单位取自最新那次盘点里这一行的数据，没有就不写）。
@@ -1029,6 +1065,10 @@ CORS：允许
 | `GET /api/bulk/status-requests` | `bulk.view` | → `{requests:[...]}`（每行附 `order_no`）；审批人看全部 pending，普通人看自己发起的 |
 | `POST /api/bulk/status-requests/:id/approve` | `bulk.approve` | → `{request}`；状态写进订单行，通知发起人；订单已删 404，已决定过 400 `not_pending` |
 | `POST /api/bulk/status-requests/:id/reject` | `bulk.approve` | → `{request}`；订单不动，通知发起人；已决定过 400 `not_pending` |
+| `POST /api/bulk/:id/edit-request` | `bulk.edit` | `{new_data, changes_summary?}` → `201 {request}`（含解析后的 `old_data`/`new_data` + `order_no`），通知审批人；同订单已有 pending 编辑申请 409，订单不存在/已删 404，`new_data` 非对象 400（见 v11 章节） |
+| `GET /api/bulk/edit-requests` | `bulk.view` | → `{requests:[...]}`（每行附 `order_no`，`old_data`/`new_data` 为对象）；审批人看全部 pending，普通人看自己发起的 |
+| `POST /api/bulk/edit-requests/:id/approve` | `bulk.approve` | → `{request}`；`new_data` 写进订单行（单号/状态/接单人/创建时间保留现值），通知发起人；订单已删 404，已决定过 400 `not_pending` |
+| `POST /api/bulk/edit-requests/:id/reject` | `bulk.approve` | → `{request}`；订单不动，通知发起人；已决定过 400 `not_pending` |
 | `POST /api/files` | `bulk.create` 或 `bulk.edit` | `{name, content_type, data_base64}` → `201 {key, name, content_type, size}`；上限 10MB，key `files/bulk/<uuid>/<原文件名>`；危险扩展名/content_type 400（见 v10 章节） |
 | `GET /api/files/<key>` | `bulk.view` | → 文件字节 + 登记的 Content-Type + attachment 文件名 + nosniff；无登记 404 |
 | `GET /api/bulk/config` | `bulk.view` | → `{sizes, styles, colors}`；没设过给默认值（见 v10 章节） |
@@ -1048,6 +1088,8 @@ CORS：允许
 | `test-v4.mjs` | v4 本地测试（低库存设置 + 按件阈值 + 去重）：`node test-v4.mjs`，不联网、不碰线上库 |
 | `migrate-v10.sql` | v9 → v10 迁移：新建 `bulk_orders`、`customers`、`order_status_requests`、`file_objects` 及索引。Worker 也会懒建表，迁移跑一次即可 |
 | `test-v10.mjs` | v10 本地测试（大货订单权限/同步/状态审批/文件/配置/清空）：`node test-v10.mjs`，不联网、不碰线上库 |
+| `migrate-v11.sql` | v10 → v11 迁移：新建 `bulk_edit_requests` 及索引。Worker 也会懒建表，迁移跑一次即可 |
+| `test-v11.mjs` | v11 本地测试（大货订单编辑审批）：`node test-v11.mjs`，不联网、不碰线上库 |
 | `test-v5.mjs` | v5 本地测试（采购单已入库标记 + 货号注册表）：`node test-v5.mjs`，不联网、不碰线上库 |
 | `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份、货号注册、入库标记 |
 | `README.md` | 本文件 |
