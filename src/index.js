@@ -1,5 +1,5 @@
-// zptb-api — shared backend for the three ZPTB static sites.
-//   zptb-warehouse / zptb-suit / zptb-cai-gou  (static Workers)
+// zptb-api — shared backend for the ZPTB static sites.
+//   zptb-warehouse / zptb-suit / zptb-cai-gou / zptb-orders (static Workers)
 //   zptb-hub                                   (login entry + user admin UI)
 // Data model: document-per-entity. Each business row is one entity stored
 // as JSON text, so the frontends' exact structures are preserved and this
@@ -17,6 +17,7 @@ const ALLOWED_ORIGINS = new Set([
   'https://zptb-warehouse.1316668677.workers.dev',
   'https://zptb-suit.1316668677.workers.dev',
   'https://zptb-cai-gou.1316668677.workers.dev',
+  'https://zptb-orders.1316668677.workers.dev',
   'https://zptb-hub.1316668677.workers.dev',
 ]);
 
@@ -30,6 +31,11 @@ const ALLOWED_ORIGINS = new Set([
 const TABLE_PERMS = {
   warehouse_sessions: {
     view: ['warehouse', 'view'],
+    // v10: the bulk-orders site reads warehouse stock to show
+    // remaining quantities while picking fabric/accessories, so
+    // bulk.view alone may pull this table (read-only; push still
+    // needs the warehouse write permissions).
+    altView: ['bulk', 'view'],
   },
   warehouse_checks: {
     view: ['warehouse', 'view'],
@@ -39,6 +45,15 @@ const TABLE_PERMS = {
   },
   purchase_orders: {
     view: ['procurement', 'view'],
+  },
+  // v10: bulk orders + their customer list. Push needs bulk.create
+  // for new rows and bulk.edit for existing rows
+  // (see requiredPushPerms); deletes go through delete-requests.
+  bulk_orders: {
+    view: ['bulk', 'view'],
+  },
+  customers: {
+    view: ['bulk', 'view'],
   },
 };
 
@@ -77,6 +92,7 @@ const MAX_CHANGE_DATA_BYTES = 5 * 1024 * 1024;
 const MAX_ROW_ID_LENGTH = 128;
 const MAX_PULL_ROWS = 1000;
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // v10 order attachments / patterns
 const LOGIN_MAX_FAILURES = 10;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const EXCHANGE_MAX_FAILURES = 20;
@@ -89,6 +105,25 @@ const EXCHANGE_MAX_FAILURES = 20;
 const DEFAULT_LOW_STOCK_THRESHOLD = 10;
 const LOW_STOCK_MAX_THRESHOLD = 1000000;
 const LOW_STOCK_RECIPIENT_DUTIES = ['老板', '采购'];
+
+// v10 bulk orders: order lifecycle. Clerks without bulk.approve
+// cannot change status directly — they file a request a senior
+// clerk / boss / admin approves (see handleOrderStatusChange).
+const ORDER_STATUSES = ['pending', 'producing', 'delivered'];
+const ORDER_STATUS_LABELS = { pending: '待生产', producing: '生产中', delivered: '已交货' };
+// Editable pick-lists for the orders site (sizes / styles / colours),
+// stored in settings; these defaults apply until someone saves a list.
+// Colours match the warehouse site's fixed 12.
+const DEFAULT_BULK_CONFIG = {
+  sizes: ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL', '6XL', '均码'],
+  styles: ['T恤', 'Polo', '校服', '军装', '衬衫', '裤子', '裙子', '外套'],
+  colors: ['白色', '黑色', '红色', '黄色', '蓝色', '绿色', '灰色', '藏青色', '粉色', '橙色', '紫色', '棕色'],
+};
+const BULK_CONFIG_KEYS = {
+  sizes: 'bulk_sizes',
+  styles: 'bulk_styles',
+  colors: 'bulk_colors',
+};
 
 const enc = new TextEncoder();
 
@@ -172,6 +207,7 @@ function defaultPermissions(role) {
       warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true },
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
+      bulk: { view: true, create: true, edit: true, approve: true, export: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -184,9 +220,31 @@ function defaultPermissions(role) {
     warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: true, export: true, manage: false },
     suit: { view: true, create: true, edit: true, export: true },
     procurement: { view: true, create: true, edit: true, export: true },
+    // bulk defaults to all-false here: access for accounts created
+    // before v10 is derived from duty in parsePermissions (their
+    // stored JSON has no bulk key at all), and new accounts are
+    // stored complete, so an omitted bulk section stays off.
+    bulk: { view: false, create: false, edit: false, approve: false, export: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
+
+// v10 duty presets for bulk orders, applied ONLY when a staff
+// account's stored permissions have no bulk key at all (every
+// account created before v10). 文员/文员B/采购/程序员 can view,
+// create, edit and export orders; 文员A （总负责） and 老板 can also
+// approve status changes. The hub stores an explicit bulk object
+// once an admin edits the account, ending the derivation.
+// bulk.export is a front-end print/export gate; the server only
+// stores the value and never enforces it.
+const BULK_DUTY_PRESETS = {
+  '文员': { view: true, create: true, edit: true, approve: false, export: true },
+  '文员A': { view: true, create: true, edit: true, approve: true, export: true },
+  '文员B': { view: true, create: true, edit: true, approve: false, export: true },
+  '采购': { view: true, create: true, edit: true, approve: false, export: true },
+  '老板': { view: true, create: true, edit: true, approve: true, export: true },
+  '程序员': { view: true, create: true, edit: true, approve: false, export: true },
+};
 
 // Overlay caller-supplied values on a base permission object; unknown
 // keys and non-boolean values are ignored.
@@ -221,7 +279,7 @@ function completePermissions(role, input) {
 function hasPerm(perms, section, key) {
   return !!(perms && perms[section] && perms[section][key] === true);
 }
-function parsePermissions(raw, role) {
+function parsePermissions(raw, role, duty = '') {
   let parsed = null;
   try {
     parsed = JSON.parse(raw || '{}');
@@ -251,6 +309,16 @@ function parsePermissions(raw, role) {
   const wh = parsed.warehouse;
   if (!wh || typeof wh !== 'object' || typeof wh.outbound !== 'boolean') {
     out.warehouse.outbound = true;
+  }
+  // v10 legacy exception, same shape as outbound: accounts created
+  // before bulk orders have NO bulk key in their stored JSON, so
+  // their bulk access is derived from duty (existing 文员/文员A/文员B/
+  // 采购/老板/程序员 accounts work immediately). Once a bulk object is
+  // stored — even a partial one — it is authoritative and missing
+  // sub-keys stay false.
+  if (!('bulk' in parsed)) {
+    const preset = BULK_DUTY_PRESETS[duty];
+    if (preset) out.bulk = { ...preset };
   }
   return out;
 }
@@ -365,6 +433,30 @@ async function ensureAuxTables(db) {
       key TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT,
       content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_photo_objects_site ON photo_objects(site, created_at)'),
+    // v10 bulk orders: two sync tables (same shape as the other
+    // business tables), the status-approval queue, and the generic
+    // file registry for order attachments / patterns.
+    db.prepare(`CREATE TABLE IF NOT EXISTS bulk_orders (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_orders_updated ON bulk_orders(updated_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS customers (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_customers_updated ON customers(updated_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS order_status_requests (
+      id TEXT PRIMARY KEY, order_id TEXT NOT NULL,
+      from_status TEXT NOT NULL, to_status TEXT NOT NULL,
+      requested_by TEXT NOT NULL, requested_by_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_order_status_requests_status_created ON order_status_requests(status, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_order_status_requests_order ON order_status_requests(order_id, status)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS file_objects (
+      key TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT,
+      name TEXT NOT NULL, content_type TEXT NOT NULL,
+      size INTEGER NOT NULL, created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_file_objects_site ON file_objects(site, created_at)'),
   ]);
   // Structured scope on notifications so clear does not have to match
   // generated body text for new notifications.
@@ -432,7 +524,7 @@ function publicUser(row) {
     role: row.role,
     duty: row.duty || '',
     disabled: row.disabled === 1,
-    permissions: parsePermissions(row.permissions, row.role),
+    permissions: parsePermissions(row.permissions, row.role, row.duty || ''),
     created_at: row.created_at,
   };
 }
@@ -526,6 +618,8 @@ const TABLE_DISPLAY_NAMES = {
   warehouse_checks: '仓库盘点',
   suit_orders: '西装定制',
   purchase_orders: '采购单',
+  bulk_orders: '大货订单',
+  customers: '客户',
 };
 
 // Hub front-end anchor for a business table (used as the notification
@@ -533,6 +627,7 @@ const TABLE_DISPLAY_NAMES = {
 function tableLink(table) {
   if (table === 'suit_orders') return 'suit';
   if (table === 'purchase_orders') return 'procurement';
+  if (table === 'bulk_orders' || table === 'customers') return 'bulk';
   return 'warehouse';
 }
 
@@ -965,6 +1060,10 @@ const BACKUP_TABLES = [
   ['po_stocked_in', 'SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in', false],
   ['codes', 'SELECT code, item_key, session_id, updated_at FROM codes', false],
   ['photo_objects', 'SELECT key, site, owner_id, content_type, size, created_at FROM photo_objects', false],
+  ['bulk_orders', 'SELECT id, data, updated_at, deleted, updated_by FROM bulk_orders', false],
+  ['customers', 'SELECT id, data, updated_at, deleted, updated_by FROM customers', false],
+  ['order_status_requests', 'SELECT * FROM order_status_requests', false],
+  ['file_objects', 'SELECT key, site, owner_id, name, content_type, size, created_at FROM file_objects', false],
   ['notifications', 'SELECT * FROM notifications', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
@@ -1476,6 +1575,9 @@ function requiredPushPerms(change, existing) {
     return a[1] === b[1] ? [b] : [a, b];
   }
   if (change.table === 'suit_orders') return [exists ? ['suit', 'edit'] : ['suit', 'create']];
+  if (change.table === 'bulk_orders' || change.table === 'customers') {
+    return [exists ? ['bulk', 'edit'] : ['bulk', 'create']];
+  }
   return [exists ? ['procurement', 'edit'] : ['procurement', 'create']];
 }
 
@@ -1581,6 +1683,22 @@ async function handlePush(req, env, user) {
           throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
         }
       }
+      if (c.table === 'bulk_orders' && existing) {
+        // Status changes are approval-gated: a clerk without
+        // bulk.approve cannot move an existing order to another
+        // status by pushing edited data (or by dropping the status
+        // field). They must use POST /api/bulk/:id/status, which
+        // files an approval request. New orders (initial status
+        // 'pending') are fine for any bulk.edit user, and approvers
+        // may push status changes directly.
+        const oldObj = parseDataObject(existing.data);
+        const oldStatus = oldObj && ORDER_STATUSES.includes(oldObj.status) ? oldObj.status : 'pending';
+        const newObj = parseDataObject(c.data);
+        const newStatus = newObj ? newObj.status : undefined;
+        if (newStatus !== oldStatus && !hasPerm(user.permissions, 'bulk', 'approve')) {
+          throw new HttpError(403, 'forbidden', 'changing order status needs approval (missing permission bulk.approve); use the status request flow');
+        }
+      }
     }
     seenForPerm.set(key, { id: c.id, data: c._serialized, deleted: isDelete ? 1 : 0, updated_at: now });
   }
@@ -1662,7 +1780,7 @@ async function readClearEpochs(db) {
   try {
     const res = await db
       .prepare(
-        "SELECT key, value FROM settings WHERE key IN ('clear_epoch_warehouse', 'clear_epoch_suit', 'clear_epoch_procurement')",
+        "SELECT key, value FROM settings WHERE key IN ('clear_epoch_warehouse', 'clear_epoch_suit', 'clear_epoch_procurement', 'clear_epoch_bulk')",
       )
       .all();
     for (const r of res.results || []) {
@@ -1686,7 +1804,9 @@ async function handlePull(req, env, user) {
   let hasMore = false;
   for (const table of Object.keys(TABLE_PERMS)) {
     const [section, key] = TABLE_PERMS[table].view;
-    if (!hasPerm(user.permissions, section, key)) continue;
+    const alt = TABLE_PERMS[table].altView;
+    if (!hasPerm(user.permissions, section, key) &&
+        !(alt && hasPerm(user.permissions, alt[0], alt[1]))) continue;
     // Fetch one extra row per table to detect truncation. >=, not >:
     // a tombstone stamped in the same millisecond as the client's
     // watermark must not be skipped forever.
@@ -1911,7 +2031,7 @@ async function handleAdminPatchUser(req, env, user, targetId) {
     // did not send keep their current value (an old account's
     // default-allowed outbound is not silently switched off by an
     // unrelated edit), explicit booleans win.
-    const perms = normalizePermissions(newRole, body.permissions, parsePermissions(target.permissions, target.role));
+    const perms = normalizePermissions(newRole, body.permissions, parsePermissions(target.permissions, target.role, typeof body.duty === 'string' ? body.duty : target.duty || ''));
     sets.push('permissions = ?');
     params.push(JSON.stringify(perms));
   } else if (body.role !== undefined && body.role !== target.role) {
@@ -2051,6 +2171,8 @@ const TABLE_WRITE_PERMS = {
   warehouse_checks: [['warehouse', 'check'], ['warehouse', 'manage']],
   suit_orders: [['suit', 'edit']],
   purchase_orders: [['procurement', 'edit']],
+  bulk_orders: [['bulk', 'edit'], ['bulk', 'create']],
+  customers: [['bulk', 'edit'], ['bulk', 'create']],
 };
 async function handleDeleteRequestCreate(req, env, user) {
   const body = await readJson(req);
@@ -2464,6 +2586,375 @@ async function handleAdminRejectEditRequest(req, env, user, requestId) {
   return json({ request: publicEditRequest(updated) }, 200, req);
 }
 
+// ---------- bulk orders: status approval (v10) ----------
+
+// Order display number for notification bodies. The orders site owns
+// the data shape; accept the plausible field spellings and fall back
+// to the row id so the bell always names the order somehow.
+function orderDisplayNo(data, fallbackId) {
+  const obj = parseDataObject(data);
+  if (obj) {
+    for (const key of ['order_no', 'orderNo', 'no', 'number', 'code']) {
+      const v = obj[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+    }
+  }
+  return fallbackId;
+}
+function orderStatusOf(data) {
+  const obj = parseDataObject(data);
+  return obj && ORDER_STATUSES.includes(obj.status) ? obj.status : 'pending';
+}
+
+// Everyone who may approve a status change: enabled users whose
+// effective permissions carry bulk.approve (boss preset, a senior
+// clerk ticked per-account, and admins unless explicitly limited).
+async function notifyOrderApprovers(db, { type, title, body }) {
+  try {
+    const res = await db
+      .prepare('SELECT id, role, duty, permissions FROM users WHERE disabled = 0')
+      .all();
+    for (const r of res.results || []) {
+      if (hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'bulk', 'approve')) {
+        await notifyUser(db, { userId: r.id, type, title, body, link: 'bulk', tableName: 'bulk_orders' });
+      }
+    }
+  } catch {
+    // swallow: notifications must never break the request
+  }
+}
+
+// POST /api/bulk/:id/status {status}
+// Approvers change the status directly; everyone else with
+// bulk.edit files a request (one pending per order) and the
+// approvers get a bell notification.
+async function handleOrderStatusChange(req, env, user, orderId) {
+  if (!hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
+  }
+  const body = await readJson(req);
+  const toStatus = body.status;
+  if (!ORDER_STATUSES.includes(toStatus)) {
+    throw new HttpError(400, 'invalid_request', 'status must be pending, producing or delivered');
+  }
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(orderId).first();
+  if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
+  const data = parseDataObject(row.data);
+  if (!data) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+  const fromStatus = orderStatusOf(data);
+  const orderNo = orderDisplayNo(data, orderId);
+  if (toStatus === fromStatus) {
+    return json({ ok: true, applied: true, status: toStatus, order_id: orderId }, 200, req);
+  }
+  const now = Date.now();
+  if (hasPerm(user.permissions, 'bulk', 'approve')) {
+    data.status = toStatus;
+    const result = await env.DB.prepare(
+      'UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0',
+    ).bind(JSON.stringify(data), now, user.id, orderId).run();
+    if (!result?.meta?.changes) throw new HttpError(404, 'row_not_found');
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username, action: 'order_status_change',
+      tableName: 'bulk_orders', rowId: orderId,
+      detail: `${orderNo}: ${fromStatus} -> ${toStatus}`,
+    });
+    return json({ ok: true, applied: true, status: toStatus, order_id: orderId }, 200, req);
+  }
+  const pending = await env.DB.prepare(
+    "SELECT id FROM order_status_requests WHERE order_id = ? AND status = 'pending'",
+  ).bind(orderId).first();
+  if (pending) throw new HttpError(409, 'request_pending', 'this order already has a pending status request');
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    'INSERT INTO order_status_requests (id, order_id, from_status, to_status, requested_by, requested_by_name, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+  ).bind(id, orderId, fromStatus, toStatus, user.id, user.username, 'pending', now).run();
+  const request = await env.DB.prepare('SELECT * FROM order_status_requests WHERE id = ?')
+    .bind(id).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'order_status_request',
+    tableName: 'bulk_orders', rowId: orderId,
+    detail: `${orderNo}: ${fromStatus} -> ${toStatus} (${id})`,
+  });
+  await notifyOrderApprovers(env.DB, {
+    type: 'order_status_request',
+    title: '有新的订单状态审批',
+    body: `${user.username} 申请把大货订单 ${orderNo} 改为「${ORDER_STATUS_LABELS[toStatus]}」，请审批。`,
+  });
+  return json({ ok: true, applied: false, request: { ...request, order_no: orderNo } }, 201, req);
+}
+
+// GET /api/bulk/status-requests
+// Approvers see every pending request; everyone else sees their own
+// requests (all states, so they can track the outcome).
+async function handleListOrderStatusRequests(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const res = isApprover
+    ? await env.DB.prepare(
+        "SELECT * FROM order_status_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
+      ).all()
+    : await env.DB.prepare(
+        'SELECT * FROM order_status_requests WHERE requested_by = ? ORDER BY created_at DESC LIMIT 500',
+      ).bind(user.id).all();
+  const requests = res.results || [];
+  // Attach the order number for display (one lookup per distinct order).
+  const orderNos = new Map();
+  for (const r of requests) {
+    if (!orderNos.has(r.order_id)) {
+      const row = await env.DB.prepare('SELECT data FROM bulk_orders WHERE id = ?')
+        .bind(r.order_id).first();
+      orderNos.set(r.order_id, row ? orderDisplayNo(row.data, r.order_id) : r.order_id);
+    }
+    r.order_no = orderNos.get(r.order_id);
+  }
+  return json({ requests }, 200, req);
+}
+
+async function handleDecideOrderStatusRequest(req, env, user, requestId, approve) {
+  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
+  }
+  const request = await env.DB.prepare('SELECT * FROM order_status_requests WHERE id = ?')
+    .bind(requestId).first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(request.order_id).first();
+  if (approve && (!row || row.deleted === 1)) throw new HttpError(404, 'row_not_found');
+  const orderNo = row ? orderDisplayNo(row.data, request.order_id) : request.order_id;
+  const stmts = [];
+  if (approve) {
+    const data = parseDataObject(row.data);
+    if (!data) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+    data.status = request.to_status;
+    const guard = "EXISTS (SELECT 1 FROM order_status_requests WHERE id = ? AND status = 'pending')";
+    stmts.push(env.DB.prepare(
+      `UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0 AND ${guard}`,
+    ).bind(JSON.stringify(data), now, user.id, request.order_id, requestId));
+  }
+  stmts.push(env.DB.prepare(
+    'UPDATE order_status_requests SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = ?',
+  ).bind(approve ? 'approved' : 'rejected', user.id, now, requestId, 'pending'));
+  const results = await runBatches(env.DB, stmts);
+  const decisionResult = results[results.length - 1];
+  if (!decisionResult?.meta?.changes) {
+    throw new HttpError(400, 'not_pending', 'request was already decided');
+  }
+  const updated = await env.DB.prepare('SELECT * FROM order_status_requests WHERE id = ?')
+    .bind(requestId).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: approve ? 'order_status_approve' : 'order_status_reject',
+    tableName: 'bulk_orders', rowId: request.order_id,
+    detail: `${orderNo}: ${request.from_status} -> ${request.to_status} (${requestId})`,
+  });
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'order_status_decision',
+    title: approve ? '订单状态申请已通过' : '订单状态申请被驳回',
+    body: approve
+      ? `你申请把大货订单 ${orderNo} 改为「${ORDER_STATUS_LABELS[request.to_status]}」已通过。`
+      : `你申请把大货订单 ${orderNo} 改为「${ORDER_STATUS_LABELS[request.to_status]}」已被驳回。`,
+    link: 'bulk', tableName: 'bulk_orders',
+  });
+  return json({ request: { ...updated, order_no: orderNo } }, 200, req);
+}
+
+// ---------- bulk orders: generic file upload (v10) ----------
+
+// Attachments and patterns are arbitrary files (renders, logos,
+// CAD patterns), unlike photos which are magic-byte checked images.
+// Executable / web-page types are refused so an uploaded file can
+// never be served back as a page or program; downloads are always
+// attachments with nosniff on top of that.
+const BLOCKED_FILE_EXTS = new Set([
+  'html', 'htm', 'xhtml', 'shtml', 'js', 'mjs', 'cjs', 'php', 'phtml',
+  'jsp', 'asp', 'aspx', 'exe', 'bat', 'cmd', 'sh', 'bash', 'zsh',
+  'ps1', 'vbs', 'jar', 'com', 'msi', 'dll', 'svg',
+]);
+const BLOCKED_FILE_TYPES = new Set([
+  'text/html', 'application/xhtml+xml', 'text/javascript',
+  'application/javascript', 'application/x-javascript',
+  'application/x-msdownload', 'application/x-executable',
+  'application/x-sh', 'application/x-httpd-php', 'image/svg+xml',
+]);
+function sanitizeFileName(name) {
+  const base = String(name).split(/[\\/]/).pop().trim();
+  // Strip control characters; keep everything else (Chinese names,
+  // spaces, dots) so the original filename survives in the key.
+  return base.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 200);
+}
+function fileExtension(name) {
+  const m = /\.([A-Za-z0-9]{1,16})$/.exec(name);
+  return m ? m[1].toLowerCase() : '';
+}
+
+// POST /api/files {name, content_type, data_base64}
+async function handleFileUpload(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'create') && !hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.create or bulk.edit');
+  }
+  const body = await readJson(req);
+  const name = typeof body.name === 'string' ? sanitizeFileName(body.name) : '';
+  if (!name || name === '.' || name === '..') {
+    throw new HttpError(400, 'invalid_request', 'invalid file name');
+  }
+  if (BLOCKED_FILE_EXTS.has(fileExtension(name))) {
+    throw new HttpError(400, 'invalid_request', 'file type not allowed');
+  }
+  let contentType = typeof body.content_type === 'string' && body.content_type.trim()
+    ? body.content_type.trim().toLowerCase()
+    : 'application/octet-stream';
+  if (contentType.length > 100 || !/^[\w.+-]+\/[\w.+-]+$/.test(contentType)) {
+    throw new HttpError(400, 'invalid_request', 'invalid content_type');
+  }
+  if (BLOCKED_FILE_TYPES.has(contentType)) {
+    throw new HttpError(400, 'invalid_request', 'file type not allowed');
+  }
+  const b64 = body.data_base64;
+  if (typeof b64 !== 'string' || !b64) {
+    throw new HttpError(400, 'invalid_request', 'data_base64 is required');
+  }
+  // 10MB of bytes is ~13.4M base64 chars; reject longer payloads
+  // before decoding anything.
+  if (b64.length > Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4) {
+    throw new HttpError(400, 'invalid_request', 'file too large');
+  }
+  let bytes;
+  try {
+    bytes = base64ToBytes(b64.replace(/\s+/g, ''));
+  } catch {
+    throw new HttpError(400, 'invalid_request', 'data_base64 is not valid base64');
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_FILE_BYTES) {
+    throw new HttpError(400, 'invalid_request', 'file size out of range');
+  }
+  if (body.size !== undefined && Number(body.size) !== bytes.byteLength) {
+    throw new HttpError(400, 'invalid_request', 'size does not match data_base64');
+  }
+  const objectKey = `files/bulk/${crypto.randomUUID()}/${name}`;
+  await env.PHOTOS.put(objectKey, bytes, { httpMetadata: { contentType } });
+  try {
+    await env.DB.prepare(
+      'INSERT INTO file_objects (key, site, owner_id, name, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).bind(objectKey, 'bulk', user.id, name, contentType, bytes.byteLength, Date.now()).run();
+  } catch (err) {
+    try { await env.PHOTOS.delete(objectKey); } catch { /* best effort */ }
+    throw err;
+  }
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'file_upload',
+    tableName: 'bulk_orders', rowId: null, detail: objectKey,
+  });
+  return json({ key: objectKey, name, content_type: contentType, size: bytes.byteLength }, 201, req);
+}
+
+// GET /api/files/<key>
+async function handleFileDownload(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  const url = new URL(req.url);
+  let objectKey;
+  try {
+    objectKey = decodeURIComponent(url.pathname.slice('/api/files/'.length));
+  } catch {
+    throw new HttpError(400, 'invalid_request', 'invalid file key');
+  }
+  if (!objectKey.startsWith('files/') || objectKey.includes('..') || objectKey.length > 512) {
+    throw new HttpError(400, 'invalid_request', 'invalid file key');
+  }
+  const meta = await env.DB.prepare(
+    'SELECT key, name, content_type, size FROM file_objects WHERE key = ?',
+  ).bind(objectKey).first();
+  if (!meta) throw new HttpError(404, 'not_found');
+  const obj = await env.PHOTOS.get(objectKey);
+  if (!obj) throw new HttpError(404, 'not_found');
+  return new Response(obj.body, {
+    status: 200,
+    headers: {
+      'Content-Type': meta.content_type || 'application/octet-stream',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+      'X-Content-Type-Options': 'nosniff',
+      ...corsHeaders(req),
+    },
+  });
+}
+
+// ---------- bulk orders: pick-list config (v10) ----------
+
+function validBulkConfigList(value) {
+  if (!Array.isArray(value) || value.length > 100) return null;
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    const s = item.trim();
+    if (!s || s.length > 40) return null;
+    if (!out.includes(s)) out.push(s);
+  }
+  return out;
+}
+async function readBulkConfig(db) {
+  const config = {};
+  let stored = {};
+  try {
+    const res = await db.prepare(
+      'SELECT key, value FROM settings WHERE key IN (?, ?, ?)',
+    ).bind(...Object.values(BULK_CONFIG_KEYS)).all();
+    for (const r of res.results || []) stored[r.key] = r.value;
+  } catch { /* settings table absent: defaults apply */ }
+  for (const [field, settingKey] of Object.entries(BULK_CONFIG_KEYS)) {
+    let list = null;
+    if (stored[settingKey] !== undefined) {
+      try { list = validBulkConfigList(JSON.parse(stored[settingKey])); } catch { list = null; }
+    }
+    config[field] = list && list.length ? list : [...DEFAULT_BULK_CONFIG[field]];
+  }
+  return config;
+}
+async function handleGetBulkConfig(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  return json(await readBulkConfig(env.DB), 200, req);
+}
+async function handlePostBulkConfig(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
+  }
+  const body = await readJson(req);
+  const updates = [];
+  for (const field of Object.keys(BULK_CONFIG_KEYS)) {
+    if (body[field] === undefined) continue;
+    const list = validBulkConfigList(body[field]);
+    if (!list || list.length === 0) {
+      throw new HttpError(400, 'invalid_request', `invalid ${field}: array of non-empty strings, each <= 40 chars, at most 100 items`);
+    }
+    updates.push([field, list]);
+  }
+  if (updates.length === 0) throw new HttpError(400, 'invalid_request', 'nothing to update');
+  const now = Date.now();
+  await runBatches(env.DB, updates.map(([field, list]) =>
+    env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).bind(BULK_CONFIG_KEYS[field], JSON.stringify(list), now),
+  ));
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'bulk_config_update',
+    tableName: 'settings', rowId: null,
+    detail: updates.map(([f, l]) => `${f}=[${l.length}]`).join(', '),
+  });
+  return json(await readBulkConfig(env.DB), 200, req);
+}
+
 // ---------- admin: audit log / clear / backup ----------
 
 async function handleAdminAuditLog(req, env, user) {
@@ -2486,12 +2977,15 @@ const CLEAR_SCOPE_TABLES = {
   warehouse: ['warehouse_sessions', 'warehouse_checks'],
   suit: ['suit_orders'],
   procurement: ['purchase_orders'],
+  bulk: ['bulk_orders', 'customers'],
 };
 const ALL_BUSINESS_TABLES = [
   'warehouse_sessions',
   'warehouse_checks',
   'suit_orders',
   'purchase_orders',
+  'bulk_orders',
+  'customers',
 ];
 
 // Best-effort delete for tables that only exist after a later
@@ -2512,7 +3006,7 @@ async function handleAdminClear(req, env, user) {
   requireAdminPerm(user, 'clear');
   const body = await readJson(req);
   const scope = body.scope;
-  if (scope !== 'all' && scope !== 'warehouse' && scope !== 'suit' && scope !== 'procurement') {
+  if (scope !== 'all' && scope !== 'warehouse' && scope !== 'suit' && scope !== 'procurement' && scope !== 'bulk') {
     throw new HttpError(400, 'invalid_request', 'invalid clear scope');
   }
   if (body.confirm !== true) throw new HttpError(400, 'confirm_required', 'clear requires confirm:true');
@@ -2533,10 +3027,10 @@ async function handleAdminClear(req, env, user) {
   // exist, so one missing table cannot fail the whole clear.
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects']) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'file_objects']) {
     has[t] = await optional(t);
   }
-  const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement'] : [scope];
+  const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement', 'bulk'] : [scope];
   const stmts = [];
   const labels = [];
   const add = (label, stmt) => { labels.push(label); stmts.push(stmt); };
@@ -2551,7 +3045,7 @@ async function handleAdminClear(req, env, user) {
   if ((scope === 'all' || scope === 'warehouse') && has.codes) {
     add('codes', env.DB.prepare('DELETE FROM codes'));
   }
-  if (scope !== 'suit' && has.po_stocked_in) {
+  if ((scope === 'all' || scope === 'warehouse' || scope === 'procurement') && has.po_stocked_in) {
     add('po_stocked_in', env.DB.prepare('DELETE FROM po_stocked_in'));
   }
   if (has.delete_requests) {
@@ -2566,14 +3060,26 @@ async function handleAdminClear(req, env, user) {
   if ((scope === 'all' || scope === 'warehouse') && has.edit_requests) {
     add('edit_requests', env.DB.prepare('DELETE FROM edit_requests'));
   }
+  if ((scope === 'all' || scope === 'bulk') && has.order_status_requests) {
+    add('order_status_requests', env.DB.prepare('DELETE FROM order_status_requests'));
+  }
+  // Order attachment files: registry rows go in the batch, the R2
+  // objects are deleted after it (same best-effort pattern as photos).
+  const fileKeys = new Set();
+  if ((scope === 'all' || scope === 'bulk') && has.file_objects) {
+    const fileRes = await env.DB.prepare('SELECT key FROM file_objects').all();
+    for (const r of fileRes.results || []) if (r.key) fileKeys.add(r.key);
+    add('file_objects', env.DB.prepare('DELETE FROM file_objects'));
+  }
   if (has.notifications) {
     await ensureAuxTables(env.DB);
     const placeholders = tables.map(() => '?').join(',');
     const legacySql = {
-      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock')",
+      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision')",
       warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
       suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
       procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
+      bulk: "type IN ('order_status_request', 'order_status_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
     };
     add('notifications', env.DB.prepare(
       `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
@@ -2581,10 +3087,11 @@ async function handleAdminClear(req, env, user) {
   }
   if (has.audit_log) {
     const auditSql = {
-      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'clear')",
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'file_upload', 'bulk_config_update', 'clear')",
       warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
       suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
       procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
+      bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
     };
     add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
   }
@@ -2629,6 +3136,11 @@ async function handleAdminClear(req, env, user) {
     try { await env.PHOTOS.delete(key); photosDeleted += 1; }
     catch { warnings.push(`photo delete failed: ${key}`); }
   }
+  let filesDeleted = 0;
+  for (const key of fileKeys) {
+    try { await env.PHOTOS.delete(key); filesDeleted += 1; }
+    catch { warnings.push(`file delete failed: ${key}`); }
+  }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'clear',
     tableName: null, rowId: null,
@@ -2637,7 +3149,7 @@ async function handleAdminClear(req, env, user) {
   if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
     await evaluateLowStock(env.DB, {});
   }
-  return json({ ok: true, scope, cleared_at: now, cleared, photos_deleted: photosDeleted, warnings }, 200, req);
+  return json({ ok: true, scope, cleared_at: now, cleared, photos_deleted: photosDeleted, files_deleted: filesDeleted, warnings }, 200, req);
 }
 
 async function handleAdminBackup(req, env, user) {
@@ -2830,6 +3342,11 @@ export default {
 
       // Every other route requires a valid Bearer token.
       const user = await authenticate(request, env);
+      // v10 tables are created lazily; make sure they exist before
+      // any handler touches them. A failure here must not break the
+      // pre-v10 routes, so it is swallowed (the orders handlers will
+      // surface their own error if the tables are really missing).
+      try { await ensureAuxTables(env.DB); } catch { /* best effort */ }
 
       if (path === '/api/auth/logout' && method === 'POST') {
         return await handleLogout(request, env, user);
@@ -2939,6 +3456,38 @@ export default {
       }
       if (path === '/api/po-stock-in' && method === 'GET') {
         return await handleListPoStockedIn(request, env, user);
+      }
+      // v10 bulk orders. NOTE: /api/bulk/status-requests must be
+      // matched before /api/bulk/:id/status would swallow it —
+      // the :id pattern below only matches a trailing /status, and
+      // 'status-requests' has no such suffix, so order is safe; keep
+      // the explicit routes first anyway.
+      if (path === '/api/bulk/config' && method === 'GET') {
+        return await handleGetBulkConfig(request, env, user);
+      }
+      if (path === '/api/bulk/config' && method === 'POST') {
+        return await handlePostBulkConfig(request, env, user);
+      }
+      if (path === '/api/bulk/status-requests' && method === 'GET') {
+        return await handleListOrderStatusRequests(request, env, user);
+      }
+      const orderStatusMatch = /^\/api\/bulk\/([^/]+)\/status$/.exec(path);
+      if (orderStatusMatch && method === 'POST') {
+        return await handleOrderStatusChange(request, env, user, decodeURIComponent(orderStatusMatch[1]));
+      }
+      const approveStatusMatch = /^\/api\/bulk\/status-requests\/([^/]+)\/approve$/.exec(path);
+      if (approveStatusMatch && method === 'POST') {
+        return await handleDecideOrderStatusRequest(request, env, user, decodeURIComponent(approveStatusMatch[1]), true);
+      }
+      const rejectStatusMatch = /^\/api\/bulk\/status-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectStatusMatch && method === 'POST') {
+        return await handleDecideOrderStatusRequest(request, env, user, decodeURIComponent(rejectStatusMatch[1]), false);
+      }
+      if (path === '/api/files' && method === 'POST') {
+        return await handleFileUpload(request, env, user);
+      }
+      if (path.startsWith('/api/files/') && method === 'GET') {
+        return await handleFileDownload(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');

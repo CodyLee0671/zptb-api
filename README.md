@@ -1,15 +1,122 @@
-# zptb-api — ZPTB 共享后端（v9）
+# zptb-api — ZPTB 共享后端（v10）
 
-一个 Cloudflare Worker，给三个静态网站共用一个数据库：
+一个 Cloudflare Worker，给四个静态网站共用一个数据库：
 
 | 网站 | 用途 |
 | --- | --- |
 | zptb-warehouse | 仓库盘点 + 查货 / 入库 |
 | zptb-suit | 西装定制 |
 | zptb-cai-gou | 采购 |
+| zptb-orders | 大货订单（批量制作，与西装定制分开） |
 
-三个网站本身保持静态不变，只改 JS：登录后把数据同步到这里。
+四个网站本身保持静态不变，只改 JS：登录后把数据同步到这里。
 照片存在 R2，文字数据存在 D1。全部免费额度内，预期 $0/月。
+
+## v10 改了什么（大货订单，相对 v9）
+
+大货订单是批量制作订单（校服、军装、T恤、Polo 等），与西装定制
+完全分开：新/老客户下单、一单多款、选布料辅料（显示仓库剩余 +
+预留）、自带布料/辅料、码数件数、附件、订金/总价/尾款、交货
+日期、订单状态待生产/生产中/已交货、普通文员改状态要上级审批、
+查订单里上传纸样、用量后期在订单里填。订单数据的内部结构归前端
+所有，服务端只认 `data.status`（状态审批）和订单号字段（通知文案，
+容错取 `order_no`/`orderNo`/`no`/`number`/`code`，都没有就用行 id）。
+
+### 新同步表
+
+`bulk_orders`（大货订单）、`customers`（客户名单），结构与现有
+业务表一致（`id, data, updated_at, deleted, updated_by`）：
+
+- pull 要 `bulk.view`；push 新建行要 `bulk.create`，改已有行要
+  `bulk.edit`；删除走现有删除申请管理员审批（申请要 `bulk.view`
+  + `bulk.create`/`bulk.edit` 任一）。
+- 一键清空新 scope `bulk`（含两表 + 状态申请 + 相关通知 + 附件
+  文件），下发 `clear_epoch_bulk`，机制与现有 scope 一致；`all`
+  也包含。备份/审计纳入新表。
+- pull `warehouse_sessions` 放宽为 `warehouse.view` 或 `bulk.view`
+  任一（订单站选布料辅料时只读显示剩余量）；push 仓库表权限不变。
+
+### 权限组 `bulk`
+
+子键 `view` / `create` / `edit` / `approve` / `export`。
+`export` 是前端打印导出门控，服务端只存值不校验。
+
+职责预设（老账号存的 JSON 里**完全没有 `bulk` 键**时按职责推导，
+现有账号直接能用；存了 `bulk` 对象则缺子键按 `false`；管理员规则
+不变，全 true 除非明确存 false）：
+
+| duty | bulk 预设 |
+| --- | --- |
+| 文员 / 文员B / 采购 / 程序员 | `view` + `create` + `edit` + `export` |
+| 文员A（总负责） | 上面四项 + `approve` |
+| 老板 | 五项全 |
+| 其他/自定义 | 全 false（管理员在工作台逐项勾） |
+
+建/改账号接口接受 `bulk` 权限（与其它组同规则：只认布尔值、
+未知键忽略；改账号未传的键保持现值）。
+
+### 订单状态审批
+
+订单 `data.status` ∈ `pending`（待生产）/ `producing`（生产中）/
+`delivered`（已交货）。
+
+- `POST /api/bulk/:id/status`，body `{status}`，要 `bulk.edit`。
+  有 `bulk.approve` 的直接改，返回
+  `{ok:true, applied:true, status, order_id}`；没有的建审批申请
+  （表 `order_status_requests`），返回 `201 {ok:true, applied:false,
+  request}`，并给所有有 `bulk.approve` 的人 + 管理员发铃铛通知
+  （type `order_status_request`，link `bulk`，body 带订单号和目标
+  状态）。同订单已有 pending 申请返回 409 `request_pending`；
+  目标状态与当前相同直接返回 applied，不建申请；订单不存在/已删
+  404；status 非法 400。
+- `GET /api/bulk/status-requests`，要 `bulk.view`。审批人看全部
+  pending；普通人看自己发起的（全部状态）。每行附 `order_no`。
+- `POST /api/bulk/status-requests/:id/approve|reject`，要
+  `bulk.approve`。approve 把状态写进订单行（订单已删返回 404）；
+  并发守卫 `WHERE status='pending'`，已决定过返回 400
+  `not_pending`。决定后给发起人发通知（type
+  `order_status_decision`，link `bulk`）。
+- **push 防绕过**：push 已有 `bulk_orders` 行时，若 `data.status`
+  与服务器现值不同（包括删掉 status 字段）且用户无 `bulk.approve`，
+  整批拒绝 403 带 detail。新建订单初始 `pending` 允许有
+  `bulk.create` 的人；审批人 push 改状态放行。
+
+### 通用文件上传（附件/纸样）
+
+- `POST /api/files`，body `{name, content_type, data_base64}`，
+  要 `bulk.create` 或 `bulk.edit`。上限 10MB；存 R2，key 形如
+  `files/bulk/<uuid>/<原文件名>`；登记 `file_objects`
+  （`site='bulk'`）。返回 `201 {key, name, content_type, size}`。
+  危险类型拒绝 400：扩展名 `.html/.htm/.xhtml/.shtml/.js/.mjs/.cjs/
+  .php/.phtml/.jsp/.asp/.aspx/.exe/.bat/.cmd/.sh/.bash/.zsh/.ps1/
+  .vbs/.jar/.com/.msi/.dll/.svg`，或 content_type 为
+  `text/html`、`application/xhtml+xml`、JavaScript 类、
+  `application/x-msdownload`、`application/x-executable`、
+  `application/x-sh`、`application/x-httpd-php`、`image/svg+xml`。
+  base64 解码校验；body 带 `size` 时须与解码字节数一致。
+- `GET /api/files/<key>`（key 逐段 `encodeURIComponent`），要
+  `bulk.view`。返回文件字节 + 登记的 Content-Type +
+  `Content-Disposition: attachment`（原文件名）+ `nosniff`。
+  无登记记录返回 404。
+
+### 订单配置（可添加码数/款式/颜色）
+
+- `GET /api/bulk/config`，要 `bulk.view` → `{sizes, styles, colors}`。
+  存 settings 键 `bulk_sizes`/`bulk_styles`/`bulk_colors`，没设过
+  给默认值：sizes `XS,S,M,L,XL,2XL,3XL,4XL,5XL,6XL，均码`；
+  styles `T恤,Polo,校服,军装，衬衫，裤子，裙子，外套`；
+  colors 仓库现有 12 色（白色、黑色、红色、黄色、蓝色、绿色、
+  灰色、藏青色、粉色、橙色、紫色、棕色）。
+- `POST /api/bulk/config`，要 `bulk.edit`。body 可含任一/全部三键；
+  每值须是非空字符串数组、每项 trim 后非空且 ≤40 字、总数 ≤100
+  （自动去重保序）；至少传一键。返回更新后的全量配置。
+
+### 迁移
+
+`migrate-v10.sql` 建四张新表（`bulk_orders`、`customers`、
+`order_status_requests`、`file_objects`）。Worker 也会懒建表，
+先部署后迁移不断服务；权限推导和配置默认值都不需要迁移。
+CORS 新增 `https://zptb-orders.1316668677.workers.dev`。
 
 ## v9 改了什么（审计修复，相对 v8）
 
@@ -615,7 +722,8 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 `admin.clear` 权限（admin 默认有）。
 
 - `scope`：`all`（全部业务数据）| `warehouse`（盘点 + 查货）|
-  `suit`（西装订单）| `procurement`（采购单）。
+  `suit`（西装订单）| `procurement`（采购单）|
+  `bulk`（大货订单 + 客户，v10）。
 - `confirm` 必须传 `true`，否则返回 400 `confirm_required`；
   `scope` 非法返回 400 `invalid_request`。
 - 执行效果：把范围内所有行的 `deleted` 置为 1（同时更新
@@ -680,6 +788,8 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 | `po_new` | 同步上传一张新采购单 | 按这张单的 `visible_to` 能看到它的人，上传者本人除外 | `warehouse-check-domestic`（查货-国内货物页） |
 | `delete_decision` | 管理员批准/驳回删除申请 | 当初申请人 | 仓库 `warehouse`、西装 `suit`、采购 `procurement` |
 | `edit_decision`（v6） | 管理员批准/驳回修改数据申请 | 当初申请人 | `warehouse`（仓库货物查询页） |
+| `order_status_request`（v10） | 普通文员申请改大货订单状态 | 所有有 `bulk.approve` 的人 + 管理员 | `bulk`（大货订单页） |
+| `order_status_decision`（v10） | 状态申请被批准/驳回 | 当初申请人 | `bulk`（大货订单页） |
 | `low_stock`（v4） | 某编码的最新数量刚跌到阈值或以下 | 按低库存设置通知的人（默认老板 + 采购），上传者本人除外 | `warehouse-lookup`（仓库货物查询页） |
 
 `body` 是中文一句话：删除申请写“谁申请删除什么、原因是什么”；修改申请写“谁申请修改哪个货号的数据、原因是什么”；新采购单写“采购日期、运输方式、预计到达时间、共几项、柜号（海运才有）”；审批结果写“你申请删除什么已通过/已被驳回”或“你申请修改货号什么的数据已通过/已被驳回”；低库存写“库存不足：编码（品名）仅剩 X 件，低于设定的 Y 件。”（品名、单位取自最新那次盘点里这一行的数据，没有就不写）。
@@ -873,6 +983,7 @@ CORS：允许
 `https://zptb-warehouse.1316668677.workers.dev`、
 `https://zptb-suit.1316668677.workers.dev`、
 `https://zptb-cai-gou.1316668677.workers.dev`、
+`https://zptb-orders.1316668677.workers.dev`、
 `https://zptb-hub.1316668677.workers.dev`；
 允许 `Authorization`、`Content-Type`、`X-Photo-Id`、`X-Photo-Site`；
 处理 OPTIONS 预检。每个响应都带 CORS 头。
@@ -906,7 +1017,7 @@ CORS：允许
 | `GET /api/admin/users` | admin | → `{users:[{id,username,role,duty,disabled,permissions,created_at}]}`，绝不含密码哈希 |
 | `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
-| `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{ok:true, scope, cleared_at, cleared:{<表名>:<行数>}}`；业务行打墓碑并抹掉 JSON 内容，相关申请 / 通知 / 操作记录 / 派生状态一并清（见“一键清空”）；缺 `confirm:true` 返回 400 `confirm_required` |
+| `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement'\|'bulk', confirm:true}` → `{ok:true, scope, cleared_at, cleared:{<表名>:<行数>}}`；业务行打墓碑并抹掉 JSON 内容，相关申请 / 通知 / 操作记录 / 派生状态一并清（见“一键清空”）；缺 `confirm:true` 返回 400 `confirm_required` |
 | `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, edit_requests, audit_log, settings, low_stock_alerts, po_stocked_in, codes}}`；用户不含密码哈希和盐 |
 | `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
 | `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
@@ -914,6 +1025,14 @@ CORS：允许
 | `POST /api/settings` | admin | `{low_stock_threshold?, low_stock_recipients?}`（只传要改的键）→ 改完后的有效设置（和 GET 同形）；阈值须是非负整数（≤1000000），通知人须是已存在的用户 id；改完立即重算低库存 |
 | `POST /api/po-stock-in` | `warehouse.inbound` | `{po_id, session_id?}` → `200 {ok:true, stocked_in_at, stocked_in_by}`；同一张单第二次入库返回 409 `{error:'already_stocked_in', stocked_in_at, stocked_in_by}`（第一次入库的日期和查货人）；采购单已被删除/清空返回 404 `row_not_found`；`po_id` 为空/不是字符串返回 400 `invalid_request` |
 | `GET /api/po-stock-in` | `warehouse.view` | → `{stocked_in:[{po_id, stocked_in_at, stocked_in_by}]}`，按入库时间排序；供客户端登录后刷新本地已入库标记 |
+| `POST /api/bulk/:id/status` | `bulk.edit` | `{status:'pending'\|'producing'\|'delivered'}` → 有 `bulk.approve` 直接改 `{ok:true, applied:true, status, order_id}`；没有的建申请 `201 {ok:true, applied:false, request}` 并通知审批人；同订单已有 pending 申请 409，订单不存在/已删 404，status 非法 400（见 v10 章节） |
+| `GET /api/bulk/status-requests` | `bulk.view` | → `{requests:[...]}`（每行附 `order_no`）；审批人看全部 pending，普通人看自己发起的 |
+| `POST /api/bulk/status-requests/:id/approve` | `bulk.approve` | → `{request}`；状态写进订单行，通知发起人；订单已删 404，已决定过 400 `not_pending` |
+| `POST /api/bulk/status-requests/:id/reject` | `bulk.approve` | → `{request}`；订单不动，通知发起人；已决定过 400 `not_pending` |
+| `POST /api/files` | `bulk.create` 或 `bulk.edit` | `{name, content_type, data_base64}` → `201 {key, name, content_type, size}`；上限 10MB，key `files/bulk/<uuid>/<原文件名>`；危险扩展名/content_type 400（见 v10 章节） |
+| `GET /api/files/<key>` | `bulk.view` | → 文件字节 + 登记的 Content-Type + attachment 文件名 + nosniff；无登记 404 |
+| `GET /api/bulk/config` | `bulk.view` | → `{sizes, styles, colors}`；没设过给默认值（见 v10 章节） |
+| `POST /api/bulk/config` | `bulk.edit` | `{sizes?, styles?, colors?}` → 更新后的全量配置；每值非空字符串数组、每项 ≤40 字、总数 ≤100，否则 400 |
 
 ## 文件
 
@@ -927,6 +1046,8 @@ CORS：允许
 | `migrate-v5.sql` | v4 → v5 迁移：新建 `po_stocked_in` 和 `codes` 及索引。只对线上 v4 库跑一次 |
 | `test-v3.mjs` | v3 本地测试（通知）：`node test-v3.mjs`，不联网、不碰线上库 |
 | `test-v4.mjs` | v4 本地测试（低库存设置 + 按件阈值 + 去重）：`node test-v4.mjs`，不联网、不碰线上库 |
+| `migrate-v10.sql` | v9 → v10 迁移：新建 `bulk_orders`、`customers`、`order_status_requests`、`file_objects` 及索引。Worker 也会懒建表，迁移跑一次即可 |
+| `test-v10.mjs` | v10 本地测试（大货订单权限/同步/状态审批/文件/配置/清空）：`node test-v10.mjs`，不联网、不碰线上库 |
 | `test-v5.mjs` | v5 本地测试（采购单已入库标记 + 货号注册表）：`node test-v5.mjs`，不联网、不碰线上库 |
 | `src/index.js` | 全部路由、鉴权、权限校验、同步、照片、删除申请、清空、操作记录、备份、货号注册、入库标记 |
 | `README.md` | 本文件 |

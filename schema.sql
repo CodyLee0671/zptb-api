@@ -1,4 +1,4 @@
--- ZPTB shared backend schema v5 (Cloudflare D1 / SQLite)
+-- ZPTB shared backend schema v10 (Cloudflare D1 / SQLite)
 -- v2 adds: users.duty, delete_requests, audit_log (see below).
 -- v3 adds: notifications (hub bell).
 -- v4 adds: settings (low-stock notification configuration) and
@@ -6,8 +6,13 @@
 -- v5 adds: po_stocked_in (which purchase orders are already stocked
 -- in) and codes (the warehouse code registry: which code belongs to
 -- which goods, so the server can rename a conflicting code on push).
--- Fresh installs only: for an existing v4 database, apply
--- migrate-v5.sql instead — do NOT re-apply this file to a live v4 DB.
+-- v9 adds: login_attempts, photo_objects, notifications.table_name.
+-- v10 adds: bulk_orders + customers (bulk-order sync tables),
+-- order_status_requests (clerk status-change approvals) and
+-- file_objects (generic attachment registry for order files).
+-- Fresh installs only: for an existing database, apply the
+-- migrate-v*.sql files instead — do NOT re-apply this file to a
+-- live DB.
 -- Apply with:
 --   npx wrangler d1 execute zptb-shared --remote --file=./schema.sql
 --
@@ -236,3 +241,68 @@ CREATE TABLE IF NOT EXISTS photo_objects (
 );
 
 CREATE INDEX IF NOT EXISTS idx_photo_objects_site ON photo_objects(site);
+
+-- v10: bulk orders. Same document-per-entity sync shape as the other
+-- business tables. bulk_orders.data carries the whole order (customer,
+-- style lines, fabric/accessory picks, size quantities, deposit,
+-- delivery date, attachments, status pending/producing/delivered);
+-- customers.data carries one customer record for old-customer lookup.
+-- Status changes by clerks without bulk.approve go through
+-- order_status_requests instead of a direct write.
+CREATE TABLE IF NOT EXISTS bulk_orders (
+  id TEXT PRIMARY KEY, -- client-generated UUID (one bulk order)
+  data TEXT NOT NULL, -- JSON: the whole order as the site stores it
+  updated_at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bulk_orders_updated ON bulk_orders(updated_at);
+
+CREATE TABLE IF NOT EXISTS customers (
+  id TEXT PRIMARY KEY, -- client-generated UUID (one customer)
+  data TEXT NOT NULL, -- JSON: name / company / phone etc. as the site stores it
+  updated_at INTEGER NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  updated_by TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_customers_updated ON customers(updated_at);
+
+-- v10: order status-change approval queue. A clerk without
+-- bulk.approve files a request here; a senior clerk / boss / admin
+-- approves or rejects it. One pending request per order.
+CREATE TABLE IF NOT EXISTS order_status_requests (
+  id TEXT PRIMARY KEY, -- server-generated UUID
+  order_id TEXT NOT NULL, -- bulk_orders row id
+  from_status TEXT NOT NULL, -- 'pending' | 'producing' | 'delivered'
+  to_status TEXT NOT NULL,
+  requested_by TEXT NOT NULL, -- user id of the requester
+  requested_by_name TEXT NOT NULL DEFAULT '', -- username of the requester
+  status TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'approved' or 'rejected'
+  created_at INTEGER NOT NULL, -- ms epoch
+  decided_by TEXT, -- user id of the approver
+  decided_at INTEGER -- ms epoch
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_status_requests_status_created ON order_status_requests(status, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_order_status_requests_order ON order_status_requests(order_id, status);
+
+-- v10: generic file registry for order attachments / patterns
+-- (POST /api/files). The bytes live in R2 under
+-- files/bulk/<uuid>/<original name>; this row binds key -> name /
+-- content type / uploader so downloads can enforce bulk.view and
+-- serve the original filename. Executable/web types are refused at
+-- upload; downloads are always attachments with nosniff.
+CREATE TABLE IF NOT EXISTS file_objects (
+  key TEXT PRIMARY KEY, -- R2 object key, files/bulk/<uuid>/<name>
+  site TEXT NOT NULL, -- 'bulk'
+  owner_id TEXT, -- uploading user id
+  name TEXT NOT NULL, -- original filename
+  content_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_objects_site ON file_objects(site, created_at);
