@@ -1,0 +1,438 @@
+// Local test harness for zptb-api v13 (learning site / 学习网站）:
+// learn.access permission (admin default on, staff/legacy off),
+// assignments, anti-skip heartbeat + 98% completion, checkpoint
+// questions, 10-question quiz sampling, perfect-score certificate,
+// certificate verification, deadline reminders with dedupe, and
+// Range video streaming from R2, and the 2h ?vt= stream token
+// (detail video_url, no-auth Range playback, expired/wrong-course 403).
+// Runs the real Worker against in-memory SQLite + stub R2.
+// Usage: node test-v13.mjs   (exit 0 = all pass)
+
+import { DatabaseSync } from 'node:sqlite';
+import { pbkdf2Sync, randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const DIR = dirname(fileURLToPath(import.meta.url));
+const worker = (await import(join(DIR, 'src', 'index.js'))).default;
+
+// The answer key lives only in the Worker source; the test reads it
+// from there to answer quizzes, and separately asserts it never
+// appears in any API payload.
+const src = readFileSync(join(DIR, 'src', 'index.js'), 'utf8');
+function extractBank(name) {
+  const m = new RegExp(`const ${name} = (\\{[\\s\\S]*?\\n\\});`).exec(src);
+  if (!m) throw new Error(`cannot extract ${name}`);
+  return JSON.parse(m[1].replace(/,\s*([}\]])/g, '$1'));
+}
+const BANK = extractBank('LEARN_QUESTIONS');
+const CHECKPOINTS = extractBank('LEARN_CHECKPOINTS');
+const correctZh = (courseId, qid, bank = BANK) => {
+  const q = bank[courseId].find((x) => x.id === qid);
+  return q.options[q.answer].zh;
+};
+
+function makeDb(sqlite) {
+  function wrapStmt(sql) {
+    return {
+      _sql: sql, _params: [],
+      bind(...params) { this._params = params; return this; },
+      async run() {
+        const info = sqlite.prepare(this._sql).run(...this._params);
+        return { meta: { changes: info.changes, last_row_id: info.lastInsertRowid ?? null } };
+      },
+      async first() {
+        const row = sqlite.prepare(this._sql).get(...this._params);
+        return row === undefined ? null : row;
+      },
+      async all() { return { results: sqlite.prepare(this._sql).all(...this._params) }; },
+    };
+  }
+  return {
+    prepare: (sql) => wrapStmt(sql),
+    async batch(stmts) {
+      const out = [];
+      sqlite.exec('BEGIN');
+      try {
+        for (const s of stmts) out.push(await s.run());
+        sqlite.exec('COMMIT');
+      } catch (e) { sqlite.exec('ROLLBACK'); throw e; }
+      return out;
+    },
+  };
+}
+
+const sqlite = new DatabaseSync(':memory:');
+function splitSql(text) {
+  const noComments = text.split('\n').map((l) => {
+    const i = l.indexOf('--');
+    return i >= 0 ? l.slice(0, i) : l;
+  }).join('\n');
+  return noComments.split(';').map((s) => s.trim()).filter(Boolean);
+}
+for (const file of ['schema.sql', 'migrate-v5.sql', 'migrate-v6.sql', 'migrate-v10.sql', 'migrate-v11.sql', 'migrate-v13.sql']) {
+  for (const stmt of splitSql(readFileSync(join(DIR, file), 'utf8'))) sqlite.exec(stmt);
+}
+for (const stmt of splitSql(readFileSync(join(DIR, 'migrate-v9.sql'), 'utf8'))) {
+  if (/ALTER TABLE notifications ADD COLUMN/i.test(stmt)) continue;
+  sqlite.exec(stmt);
+}
+// Drop the video-token table the migration just created: the Worker
+// must recreate it lazily (ensureAuxTables) on first use, so
+// deploying code before running migrate-v13.sql cannot break playback.
+sqlite.exec('DROP TABLE IF EXISTS learn_video_tokens');
+
+// Pre-v13 stored shape: NO bulk key, NO learn key (legacy parsing).
+const FULL_STAFF = {
+  warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: false },
+  suit: { view: true, create: true, edit: true, export: true },
+  procurement: { view: true, create: true, edit: true, export: true },
+  admin: { users: false, permissions: false, approveDelete: false, clear: false },
+};
+const clone = (o) => JSON.parse(JSON.stringify(o));
+
+function seedUser(username, role, password, duty = '', permsJson = null) {
+  const salt = randomBytes(16).toString('base64');
+  const hash = pbkdf2Sync(password, Buffer.from(salt, 'base64'), 100000, 32, 'sha256').toString('base64');
+  const id = randomUUID();
+  sqlite.prepare(
+    'INSERT INTO users (id, username, password_hash, salt, role, duty, permissions, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)',
+  ).run(id, username, hash, salt, role, duty, permsJson ?? (role === 'admin' ? '{}' : JSON.stringify(FULL_STAFF)), Date.now());
+  return { id, username, password, duty };
+}
+
+const PW = 'test-password-13';
+const cody = seedUser('Cody', 'admin', PW);
+const learner = seedUser('learner', 'staff', PW, '文员');
+const noLearn = seedUser('nolearn', 'staff', PW, '文员');
+// learn-only account: every business view off, learn.access on.
+const learnOnlyPerms = clone(FULL_STAFF);
+for (const s of ['warehouse', 'suit', 'procurement']) {
+  for (const k of Object.keys(learnOnlyPerms[s])) learnOnlyPerms[s][k] = false;
+}
+learnOnlyPerms.bulk = { view: false, create: false, edit: false, approve: false, export: false };
+learnOnlyPerms.learn = { access: true };
+const learnOnly = seedUser('learnonly', 'staff', PW, '', JSON.stringify(learnOnlyPerms));
+
+const r2 = new Map();
+const videoBytes = new Uint8Array(1000).map((_, i) => i % 251);
+r2.set('learn/videos/bulk.mp4', videoBytes);
+r2.set('learn/videos/overview.mp4', videoBytes);
+const env = {
+  DB: makeDb(sqlite),
+  PHOTOS: {
+    put: async (key, body) => { r2.set(key, body); },
+    head: async (key) => (r2.has(key) ? { size: r2.get(key).byteLength ?? r2.get(key).length } : null),
+    get: async (key, opts) => {
+      if (!r2.has(key)) return null;
+      let body = r2.get(key);
+      if (opts?.range) body = body.slice(opts.range.offset, opts.range.offset + opts.range.length);
+      return { body, size: r2.get(key).byteLength ?? r2.get(key).length };
+    },
+    delete: async (key) => { r2.delete(key); },
+    list: async ({ prefix }) => ({
+      objects: [...r2.keys()].filter((k) => k.startsWith(prefix)).map((key) => ({ key })),
+      truncated: false,
+    }),
+  },
+};
+
+async function call(path, { method = 'GET', token = null, body = null, headers = {} } = {}) {
+  const h = { ...headers };
+  if (token) h['Authorization'] = 'Bearer ' + token;
+  let payload = null;
+  if (body !== null) { h['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
+  const res = await worker.fetch(new Request('https://api.test' + path, { method, headers: h, body: payload }), env);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const text = new TextDecoder().decode(buf);
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data, headers: res.headers, bytes: buf };
+}
+async function login(user) {
+  const r = await call('/api/auth/login', { method: 'POST', body: { username: user.username, password: user.password } });
+  if (r.status !== 200) throw new Error(`login ${user.username} failed: ${r.status} ${JSON.stringify(r.data)}`);
+  return r.data.token;
+}
+const notifsOf = async (token) => (await call('/api/notifications', { token })).data.notifications;
+const countType = async (token, type) => (await notifsOf(token)).filter((n) => n.type === type).length;
+
+let passed = 0, failed = 0;
+const failures = [];
+function check(name, cond, extra = '') {
+  if (cond) { passed++; console.log(`  PASS ${name}`); }
+  else { failed++; failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
+}
+
+console.log('== 0. question bank shape ==');
+for (const cid of ['overview', 'bulk', 'suit', 'warehouse', 'procurement']) {
+  check(`${cid}: 20 quiz questions`, BANK[cid].length === 20);
+  check(`${cid}: 6 checkpoints`, CHECKPOINTS[cid].length === 6);
+}
+const DUR = { overview: 269, bulk: 210, suit: 167, warehouse: 218, procurement: 137 };
+check('checkpoint at_seconds within 20%-80% of duration',
+  Object.entries(CHECKPOINTS).every(([cid, qs]) =>
+    qs.every((q) => q.at_seconds >= DUR[cid] * 0.2 && q.at_seconds <= DUR[cid] * 0.8)));
+
+const tCody = await login(cody);
+const tLearner = await login(learner);
+const tNoLearn = await login(noLearn);
+const tLearnOnly = await login(learnOnly);
+
+console.log('== 1. learn permission parsing ==');
+let r = await call('/api/auth/me', { token: tCody });
+check('admin me: learn.access true', r.data.user.permissions.learn.access === true, JSON.stringify(r.data.user.permissions));
+r = await call('/api/auth/me', { token: tLearner });
+check('legacy staff (no learn key): learn.access false, no parse error',
+  r.status === 200 && r.data.user.permissions.learn.access === false, JSON.stringify(r.data));
+check('legacy staff bulk duty preset still applies', r.data.user.permissions.bulk.view === true);
+r = await call('/api/auth/me', { token: tLearnOnly });
+const lp = r.data.user.permissions;
+check('learn-only me: learn true, all five site views false',
+  lp.learn.access === true && !lp.warehouse.view && !lp.suit.view &&
+  !lp.procurement.view && !lp.bulk.view, JSON.stringify(lp));
+r = await call('/api/learn/courses', { token: tNoLearn });
+check('no learn.access: GET courses 403 learn.access',
+  r.status === 403 && /learn\.access/.test(r.data.detail || ''), JSON.stringify(r.data));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tLearner, body: { user_id: learner.id, access: true } });
+check('non-admin cannot grant learn access 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tCody, body: { user_id: learner.id, access: true } });
+check('admin grants learner access', r.status === 200 && r.data.learn_access === true &&
+  r.data.user.permissions.learn.access === true, JSON.stringify(r.data));
+check('grant preserves other permissions (bulk duty preset baked in, warehouse view kept)',
+  r.data.user.permissions.warehouse.view === true && r.data.user.permissions.bulk.view === true);
+r = await call('/api/auth/me', { token: tLearner });
+check('learner me now learn.access true', r.data.user.permissions.learn.access === true);
+r = await call('/api/learn/courses', { method: 'OPTIONS', headers: { Origin: 'https://zptb-learn.1316668677.workers.dev' } });
+check('CORS allows learn origin',
+  r.headers.get('access-control-allow-origin') === 'https://zptb-learn.1316668677.workers.dev',
+  r.headers.get('access-control-allow-origin'));
+
+console.log('== 2. assignments + courses + deadline reminder ==');
+const deadline = Date.now() + 2 * 24 * 60 * 60 * 1000;
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody,
+  body: { user_id: learner.id, courses: [{ course_id: 'bulk', deadline }, { course_id: 'suit', deadline: null }] },
+});
+check('admin assigns bulk+suit', r.status === 200 && r.data.assignments.length === 2, JSON.stringify(r.data));
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody, body: { user_id: learner.id, courses: [{ course_id: 'nope' }] },
+});
+check('unknown course rejected 400', r.status === 400, JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tLearner });
+check('learner courses: bulk+suit with deadline/progress/cert state',
+  r.status === 200 && r.data.courses.length === 2 &&
+  r.data.courses[0].id === 'bulk' && r.data.courses[0].deadline === deadline &&
+  r.data.courses[0].duration_seconds === 210 && r.data.courses[0].passed === false &&
+  r.data.courses[0].progress.completed === false, JSON.stringify(r.data));
+check('deadline reminder: learner notified once', (await countType(tLearner, 'learn_deadline')) === 1);
+check('deadline reminder: admin notified once', (await countType(tCody, 'learn_deadline')) === 1);
+const dlNotif = (await notifsOf(tLearner)).find((n) => n.type === 'learn_deadline');
+check('deadline notification mentions course', dlNotif.body.includes('大货下单'), dlNotif.body);
+r = await call('/api/learn/courses', { token: tLearner });
+r = await call('/api/learn/admin/overview', { token: tCody });
+check('deadline reminder deduped across courses+overview triggers',
+  (await countType(tLearner, 'learn_deadline')) === 1 &&
+  (await countType(tCody, 'learn_deadline')) === 1);
+r = await call('/api/learn/courses/warehouse', { token: tLearner });
+check('unassigned course detail 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/courses/bulk', { token: tLearner });
+check('assigned detail: 6 checkpoints, at_seconds, bilingual, no answers',
+  r.status === 200 && r.data.course.checkpoints.length === 6 &&
+  r.data.course.checkpoints.every((q) => q.at_seconds > 0 && q.question_zh && q.question_en &&
+    q.options.length >= 2 && !('answer' in q)),
+  JSON.stringify(r.data).slice(0, 300));
+check('detail payload contains no answer field anywhere', !JSON.stringify(r.data).includes('"answer"'));
+
+console.log('== 3. video streaming ==');
+r = await call('/api/learn/video/warehouse', { token: tLearner });
+check('unassigned video 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/video/bulk', { token: tLearner, headers: { Range: 'bytes=100-199' } });
+check('range request 206 + Content-Range + 100 bytes',
+  r.status === 206 && r.headers.get('content-range') === 'bytes 100-199/1000' &&
+  r.bytes.length === 100 && r.headers.get('content-type') === 'video/mp4',
+  `${r.status} ${r.headers.get('content-range')} ${r.bytes.length}`);
+check('range bytes are the right slice', r.bytes[0] === 100 % 251 && r.bytes[99] === 199 % 251);
+r = await call('/api/learn/video/bulk', { token: tLearner, headers: { Range: 'bytes=-50' } });
+check('suffix range 206 last 50', r.status === 206 &&
+  r.headers.get('content-range') === 'bytes 950-999/1000' && r.bytes.length === 50);
+r = await call('/api/learn/video/bulk', { token: tLearner });
+check('full video 200 video/mp4', r.status === 200 &&
+  r.headers.get('content-type') === 'video/mp4' && r.bytes.length === 1000);
+r = await call('/api/learn/video/overview', { token: tCody });
+check('admin may watch unassigned course', r.status === 200, JSON.stringify(r.data).slice(0, 120));
+r = await call('/api/learn/video/suit', { token: tLearner });
+check('assigned but video not uploaded 404', r.status === 404, JSON.stringify(r.data));
+
+console.log('== 3b. video stream token (?vt=) ==');
+r = await call('/api/learn/courses/bulk', { token: tLearner });
+const videoUrl = r.data.course.video_url || '';
+const vtMatch = /^\/api\/learn\/video\/bulk\?vt=([A-Za-z0-9_-]+)$/.exec(videoUrl);
+check('detail course.video_url is relative /api/learn/video/bulk?vt=<token>',
+  r.status === 200 && !!vtMatch, videoUrl);
+const vt = vtMatch ? vtMatch[1] : '';
+const vtRow = sqlite.prepare('SELECT * FROM learn_video_tokens WHERE token = ?').get(vt);
+check('vt row minted for learner/bulk, expires ~2h out (lazy table creation works)',
+  !!vtRow && vtRow.user_id === learner.id && vtRow.course_id === 'bulk' &&
+  vtRow.expires_at > Date.now() + 110 * 60 * 1000 &&
+  vtRow.expires_at < Date.now() + 130 * 60 * 1000,
+  JSON.stringify(vtRow));
+r = await call(videoUrl, { headers: { Range: 'bytes=100-199' } });
+check('vt playback without Authorization: Range 206 + 100 bytes',
+  r.status === 206 && r.headers.get('content-range') === 'bytes 100-199/1000' &&
+  r.bytes.length === 100 && r.bytes[0] === 100 % 251,
+  `${r.status} ${r.headers.get('content-range')} ${r.bytes.length}`);
+r = await call(videoUrl);
+check('vt playback full video 200', r.status === 200 && r.bytes.length === 1000);
+r = await call(`/api/learn/video/overview?vt=${vt}`, { headers: { Range: 'bytes=0-9' } });
+check('bulk vt on overview (wrong course) 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/video/bulk?vt=not-a-real-token');
+check('unknown vt 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/video/bulk?vt=');
+check('empty vt 403 (not treated as no-vt)', r.status === 403, JSON.stringify(r.data));
+sqlite.prepare('UPDATE learn_video_tokens SET expires_at = ? WHERE token = ?')
+  .run(Date.now() - 1000, vt);
+r = await call(videoUrl, { headers: { Range: 'bytes=0-9' } });
+check('expired vt 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/video/bulk');
+check('no vt + no Authorization 401', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/learn/video/bulk', { headers: { Range: 'bytes=0-9' } });
+check('no vt + no Authorization + Range still 401', r.status === 401, JSON.stringify(r.data));
+
+console.log('== 4. heartbeat anti-skip + completion ==');
+const heartbeat = (token, course_id, position) =>
+  call('/api/learn/progress/heartbeat', { method: 'POST', token, body: { course_id, position } });
+r = await heartbeat(tLearner, 'warehouse', 10);
+check('heartbeat unassigned 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/quiz/start', { method: 'POST', token: tLearner, body: { course_id: 'suit' } });
+check('quiz before completion 403', r.status === 403, JSON.stringify(r.data));
+r = await heartbeat(tLearner, 'bulk', 200);
+check('first heartbeat jump to 200 truncated to <=15, corrected',
+  r.status === 200 && r.data.corrected === true && r.data.progress.max_position <= 15,
+  JSON.stringify(r.data));
+const firstMax = r.data.progress.max_position;
+r = await heartbeat(tLearner, 'bulk', 200);
+check('immediate repeat jump advances <= elapsed+3 tolerance',
+  r.data.progress.max_position <= firstMax + 3.5, JSON.stringify(r.data));
+check('watched_seconds does not run ahead of real time',
+  r.data.progress.watched_seconds <= 16, JSON.stringify(r.data.progress));
+// Simulate watching: backdate last heartbeat 10s, advance position 10s.
+let pos = r.data.progress.max_position;
+let completed = false;
+for (let i = 0; i < 40 && !completed; i++) {
+  sqlite.prepare('UPDATE learn_progress SET last_heartbeat_at = last_heartbeat_at - 10000 WHERE user_id = ? AND course_id = ?')
+    .run(learner.id, 'bulk');
+  pos = Math.min(210, pos + 10);
+  r = await heartbeat(tLearner, 'bulk', pos);
+  completed = r.data.progress.completed;
+}
+check('98% of duration marks completed', completed && r.data.progress.max_position >= 210 * 0.98,
+  JSON.stringify(r.data.progress));
+check('watched_seconds capped at duration', r.data.progress.watched_seconds <= 210);
+const completedAt = r.data.progress.completed_at;
+r = await heartbeat(tLearner, 'bulk', 210);
+check('completed_at stamped once', r.data.progress.completed_at === completedAt);
+
+console.log('== 5. checkpoints ==');
+const cp = CHECKPOINTS.bulk[0];
+const cpRight = cp.options.findIndex((o) => o.zh === correctZh('bulk', cp.id, CHECKPOINTS));
+r = await call('/api/learn/checkpoint', {
+  method: 'POST', token: tLearner,
+  body: { course_id: 'bulk', question_id: cp.id, answer_index: cpRight },
+});
+check('checkpoint correct answer -> correct:true', r.status === 200 && r.data.correct === true, JSON.stringify(r.data));
+r = await call('/api/learn/checkpoint', {
+  method: 'POST', token: tLearner,
+  body: { course_id: 'bulk', question_id: cp.id, answer_index: (cpRight + 1) % cp.options.length },
+});
+check('checkpoint wrong answer -> correct:false', r.data.correct === false, JSON.stringify(r.data));
+
+console.log('== 6. quiz sampling, grading, certificate ==');
+async function startQuiz(token, course_id) {
+  const res = await call('/api/learn/quiz/start', { method: 'POST', token, body: { course_id } });
+  if (res.status !== 200) throw new Error(`quiz start failed ${res.status} ${JSON.stringify(res.data)}`);
+  return res.data;
+}
+const answerAll = (quiz, courseId, wrongFirst = false) => quiz.questions.map((q, i) => {
+  const right = q.options.findIndex((o) => o.zh === correctZh(courseId, q.id));
+  return wrongFirst && i === 0 ? (right + 1) % q.options.length : right;
+});
+let quiz = await startQuiz(tLearner, 'bulk');
+check('quiz samples exactly 10 questions', quiz.questions.length === 10 && quiz.total === 10);
+check('quiz questions unique', new Set(quiz.questions.map((q) => q.id)).size === 10);
+check('quiz payload has no answers', !JSON.stringify(quiz).includes('"answer"'));
+r = await call('/api/learn/quiz/submit', {
+  method: 'POST', token: tLearner,
+  body: { session_id: quiz.session_id, answers: answerAll(quiz, 'bulk', true) },
+});
+check('one wrong: 9/10, not passed, no certificate',
+  r.status === 200 && r.data.score === 9 && r.data.total === 10 &&
+  r.data.passed === false && r.data.cert_no === null, JSON.stringify(r.data));
+r = await call('/api/learn/quiz/submit', {
+  method: 'POST', token: tLearner,
+  body: { session_id: quiz.session_id, answers: answerAll(quiz, 'bulk') },
+});
+check('resubmitting same session 400', r.status === 400, JSON.stringify(r.data));
+quiz = await startQuiz(tLearner, 'bulk');
+r = await call('/api/learn/quiz/submit', {
+  method: 'POST', token: tLearner,
+  body: { session_id: quiz.session_id, answers: answerAll(quiz, 'bulk') },
+});
+check('perfect score passes and issues certificate',
+  r.status === 200 && r.data.score === 10 && r.data.passed === true &&
+  /^ZPTB-LEARN-\d{8}-[A-Z0-9]{6}$/.test(r.data.cert_no || ''), JSON.stringify(r.data));
+const certNo = r.data.cert_no;
+r = await call(`/api/learn/certificates/${certNo}`, { token: tNoLearn });
+check('certificate verifies for any logged-in user (no learn.access)',
+  r.status === 200 && r.data.valid === true && r.data.username === 'learner' &&
+  r.data.course_id === 'bulk' && r.data.course_title_zh === '大货下单' && r.data.issued_at > 0,
+  JSON.stringify(r.data));
+r = await call('/api/learn/certificates/ZPTB-LEARN-20260101-XXXXXX', { token: tLearner });
+check('fake certificate valid:false', r.status === 200 && r.data.valid === false, JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tLearner });
+const bulkView = r.data.courses.find((c) => c.id === 'bulk');
+check('courses shows passed + certificate after quiz',
+  bulkView.passed === true && bulkView.certificate.cert_no === certNo, JSON.stringify(bulkView));
+quiz = await startQuiz(tLearner, 'bulk');
+r = await call('/api/learn/quiz/submit', {
+  method: 'POST', token: tLearner,
+  body: { session_id: quiz.session_id, answers: answerAll(quiz, 'bulk') },
+});
+check('re-pass returns same certificate (one per user/course)',
+  r.data.passed === true && r.data.cert_no === certNo, JSON.stringify(r.data));
+
+console.log('== 7. admin overview + assignment replace ==');
+r = await call('/api/learn/admin/overview', { token: tLearner });
+check('non-admin overview 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/overview', { token: tCody });
+const learnerRow = r.data.users.find((u) => u.username === 'learner');
+const learnerBulk = learnerRow?.courses.find((c) => c.id === 'bulk');
+check('overview: learner access/attempts/best/cert',
+  r.status === 200 && learnerRow.learn_access === true &&
+  learnerBulk.attempts === 3 && learnerBulk.best_score === 10 &&
+  learnerBulk.certificate.cert_no === certNo, JSON.stringify(learnerRow).slice(0, 400));
+check('overview lists all 5 courses catalogue', r.data.courses.length === 5);
+const noLearnRow = r.data.users.find((u) => u.username === 'nolearn');
+check('overview: nolearn access false', noLearnRow.learn_access === false);
+// Replace assignments: drop suit, keep bulk (same deadline), add
+// warehouse with a date-string deadline.
+const whDate = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody,
+  body: { user_id: learner.id, courses: [{ course_id: 'bulk', deadline }, { course_id: 'warehouse', deadline: whDate }] },
+});
+check('assignment replace accepts date-string deadline', r.status === 200 &&
+  typeof r.data.assignments[1].deadline === 'number', JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tLearner });
+check('replace drops suit, adds warehouse',
+  r.data.courses.map((c) => c.id).join(',') === 'bulk,warehouse', JSON.stringify(r.data.courses.map((c) => c.id)));
+check('new near deadline (warehouse, unpassed) alerts once more',
+  (await countType(tLearner, 'learn_deadline')) === 2);
+r = await call('/api/learn/courses', { token: tLearner });
+check('warehouse deadline alert deduped', (await countType(tLearner, 'learn_deadline')) === 2);
+check('passed bulk deadline does not re-alert', (await countType(tCody, 'learn_deadline')) === 2);
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failures.length) console.log('failures:', failures.join(', '));
+process.exit(failed ? 1 : 0);

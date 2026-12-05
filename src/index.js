@@ -19,6 +19,7 @@ const ALLOWED_ORIGINS = new Set([
   'https://zptb-cai-gou.1316668677.workers.dev',
   'https://zptb-orders.1316668677.workers.dev',
   'https://zptb-hub.1316668677.workers.dev',
+  'https://zptb-learn.1316668677.workers.dev',
 ]);
 
 // Business tables and the permission each operation needs.
@@ -208,6 +209,10 @@ function defaultPermissions(role) {
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
       bulk: { view: true, create: true, edit: true, approve: true, export: true },
+      // v13 learning site: admins always have access (the learn
+      // handlers also let role admin through regardless of a stored
+      // false, same as the other admin gates).
+      learn: { access: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -225,6 +230,11 @@ function defaultPermissions(role) {
     // stored JSON has no bulk key at all), and new accounts are
     // stored complete, so an omitted bulk section stays off.
     bulk: { view: false, create: false, edit: false, approve: false, export: false },
+    // v13: learning access is opt-in per account (admins tick it in
+    // the hub / POST /api/learn/admin/access). No duty preset grants
+    // it, and accounts stored before v13 have no learn key, which
+    // parses to false here — never auto-completed into access.
+    learn: { access: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -329,7 +339,9 @@ function corsHeaders(req) {
   const origin = req.headers.get('Origin');
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, Range',
+    // The learning site's video player reads these off 206 responses.
+    'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
@@ -468,6 +480,42 @@ async function ensureAuxTables(db) {
       name TEXT NOT NULL, content_type TEXT NOT NULL,
       size INTEGER NOT NULL, created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_file_objects_site ON file_objects(site, created_at)'),
+  ]);
+  // v13 learning site tables (see migrate-v13.sql).
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_assignments (
+      user_id TEXT NOT NULL, course_id TEXT NOT NULL, deadline INTEGER,
+      assigned_by TEXT, created_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, course_id))`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_progress (
+      user_id TEXT NOT NULL, course_id TEXT NOT NULL,
+      watched_seconds REAL NOT NULL DEFAULT 0,
+      max_position REAL NOT NULL DEFAULT 0,
+      completed_at INTEGER, last_heartbeat_at INTEGER,
+      PRIMARY KEY (user_id, course_id))`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_quiz_sessions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, course_id TEXT NOT NULL,
+      question_ids TEXT NOT NULL, option_orders TEXT NOT NULL,
+      created_at INTEGER NOT NULL, submitted_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_learn_quiz_sessions_user_course ON learn_quiz_sessions(user_id, course_id, created_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_quiz_attempts (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, course_id TEXT NOT NULL,
+      score INTEGER NOT NULL, total INTEGER NOT NULL,
+      passed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_learn_quiz_attempts_user_course ON learn_quiz_attempts(user_id, course_id, created_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_certificates (
+      cert_no TEXT PRIMARY KEY, user_id TEXT NOT NULL, course_id TEXT NOT NULL,
+      issued_at INTEGER NOT NULL, UNIQUE (user_id, course_id))`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_deadline_alerts (
+      user_id TEXT NOT NULL, course_id TEXT NOT NULL, deadline INTEGER NOT NULL,
+      alerted_at INTEGER NOT NULL, PRIMARY KEY (user_id, course_id, deadline))`),
+    // Short-lived video stream tokens: a <video> tag cannot send an
+    // Authorization header, so the course detail mints one of these
+    // (2h) and the player streams /api/learn/video/:id?vt=<token>.
+    db.prepare(`CREATE TABLE IF NOT EXISTS learn_video_tokens (
+      token TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+      course_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_learn_video_tokens_expires ON learn_video_tokens(expires_at)'),
   ]);
   // Structured scope on notifications so clear does not have to match
   // generated body text for new notifications.
@@ -1082,6 +1130,12 @@ const BACKUP_TABLES = [
   ['bulk_edit_requests', 'SELECT * FROM bulk_edit_requests', false],
   ['file_objects', 'SELECT key, site, owner_id, name, content_type, size, created_at FROM file_objects', false],
   ['notifications', 'SELECT * FROM notifications', false],
+  ['learn_assignments', 'SELECT * FROM learn_assignments', false],
+  ['learn_progress', 'SELECT * FROM learn_progress', false],
+  ['learn_quiz_sessions', 'SELECT * FROM learn_quiz_sessions', false],
+  ['learn_quiz_attempts', 'SELECT * FROM learn_quiz_attempts', false],
+  ['learn_certificates', 'SELECT * FROM learn_certificates', false],
+  ['learn_deadline_alerts', 'SELECT * FROM learn_deadline_alerts', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -3613,6 +3667,866 @@ async function handleMarkNotificationsRead(req, env, user) {
   return json({ read }, 200, req);
 }
 
+// ---------- learning site (v13) ----------
+//
+// Courses, durations and the question bank are static config in code;
+// per-user state (assignments / progress / quiz / certificates) is in
+// the learn_* D1 tables (migrate-v13.sql), videos in R2 under
+// learn/videos/<course_id>.mp4. Answers exist ONLY here on the
+// server: question payloads never carry the correct index, quiz
+// option order is shuffled per session and stored in D1, and grading
+// is server-side. A quiz passes only with a perfect score, which
+// issues the course certificate (one per user/course).
+//
+// Access: every learn route needs learn.access (admins always pass),
+// except certificate verification, which any logged-in user may use
+// (that is its point — a boss without learn access can check a cert).
+// Watching / progress / quiz for a course additionally need that
+// course assigned to the user; admins may preview unassigned.
+
+const LEARN_COURSES = [
+  { id: 'overview', title_zh: '总介绍', title_en: 'Overview', duration_seconds: 269 },
+  { id: 'bulk', title_zh: '大货下单', title_en: 'Bulk Orders', duration_seconds: 210 },
+  { id: 'suit', title_zh: '西装定制', title_en: 'Suit Customisation', duration_seconds: 167 },
+  { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 218 },
+  { id: 'procurement', title_zh: '采购', title_en: 'Procurement', duration_seconds: 137 },
+];
+const LEARN_COURSE_BY_ID = Object.fromEntries(LEARN_COURSES.map((c) => [c.id, c]));
+const LEARN_QUIZ_SIZE = 10;
+const LEARN_COMPLETE_RATIO = 0.98;
+const LEARN_HEARTBEAT_TOLERANCE_SECONDS = 3;
+// Furthest a first heartbeat (or a spammed one) can claim beyond the
+// real watched time the server has actually seen elapse. Bounds the
+// +3s tolerance so rapid-fire heartbeats cannot skip the video:
+// max_position can never run more than this far ahead of real time.
+const LEARN_POSITION_SLACK_SECONDS = 15;
+// Real-time credit per heartbeat is capped, so pausing for an hour
+// does not bank an hour of seek allowance. The learning site should
+// heartbeat every few seconds while playing (well under this cap).
+const LEARN_HEARTBEAT_MAX_CREDIT_SECONDS = 30;
+const LEARN_DEADLINE_WARN_MS = 3 * 24 * 60 * 60 * 1000;
+// Lifetime of the ?vt= stream token minted by the course detail.
+// Long enough for one sitting (pause/resume included); the detail is
+// re-fetched on every player open, which mints a fresh one.
+const LEARN_VIDEO_TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
+
+// Question bank: per course 20 quiz questions (single-choice /
+// true-false, bilingual) drawn from the video scripts, plus 6
+// in-video checkpoint questions pinned at at_seconds (20%-80% of the
+// duration, only covering content before that point). `answer` is
+// the index into `options` and never leaves the server.
+const LEARN_QUESTIONS = {
+  "overview": [
+    {"id": "overview-q1", "question_zh": "ZPTB 系统一共有哪几个业务系统（不含工作台）？", "question_en": "How many business systems are there besides the hub?", "options": [{"zh": "两个", "en": "Two"}, {"zh": "四个：大货下单、西装定制、仓储、采购", "en": "Four: Bulk Orders, Suit, Warehouse, Procurement"}, {"zh": "六个", "en": "Six"}, {"zh": "只有一个", "en": "One"}], "answer": 1},
+    {"id": "overview-q2", "question_zh": "登录 ZPTB 系统应该从哪里进？", "question_en": "Where do you log in to the ZPTB system?", "options": [{"zh": "每个系统单独注册账号", "en": "Register separately on each system"}, {"zh": "不用登录直接用", "en": "No login needed"}, {"zh": "从工作台登录，一个账号通用", "en": "Log in at the hub; one account for all"}, {"zh": "用微信扫码", "en": "Scan with WeChat"}], "answer": 2},
+    {"id": "overview-q3", "question_zh": "工作台首页的卡片为什么每个人看到的不一样？", "question_en": "Why does everyone see different cards on the hub home page?", "options": [{"zh": "按账号权限显示，没权限的系统不显示", "en": "Cards follow account permissions; no permission, no card"}, {"zh": "随机显示", "en": "They are random"}, {"zh": "按手机型号显示", "en": "They depend on the phone model"}, {"zh": "先到先得", "en": "First come, first served"}], "answer": 0},
+    {"id": "overview-q4", "question_zh": "没登录时能看到系统里的业务数据。", "question_en": "You can see business data before logging in.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "overview-q5", "question_zh": "黄金法则：做完事情之后要点什么？", "question_en": "Golden rule: what do you tap after finishing work?", "options": [{"zh": "刷新", "en": "Refresh"}, {"zh": "一键上传服务器", "en": "One-tap upload to server"}, {"zh": "退出登录", "en": "Log out"}, {"zh": "删除", "en": "Delete"}], "answer": 1},
+    {"id": "overview-q6", "question_zh": "一键上传按钮变成黄色是什么意思？", "question_en": "What does a yellow upload button mean?", "options": [{"zh": "系统坏了", "en": "The system is broken"}, {"zh": "有数据还没上传", "en": "There is data not yet uploaded"}, {"zh": "已经上传完了", "en": "Upload is finished"}, {"zh": "要充电了", "en": "Charge your phone"}], "answer": 1},
+    {"id": "overview-q7", "question_zh": "「刷新拉取」的作用是什么？", "question_en": "What does Refresh / Pull do?", "options": [{"zh": "把自己的数据上传", "en": "Uploads your data"}, {"zh": "删除旧数据", "en": "Deletes old data"}, {"zh": "只下载别人上传的新数据，不上传", "en": "Downloads others' new data only; it does not upload"}, {"zh": "重启手机", "en": "Restarts the phone"}], "answer": 2},
+    {"id": "overview-q8", "question_zh": "数据先存在自己手机上，点了一键上传，别人才能看到。", "question_en": "Data is saved on your phone first; others see it only after you upload.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "overview-q9", "question_zh": "为什么同步要手动点，不做实时自动同步？", "question_en": "Why is sync manual instead of real-time?", "options": [{"zh": "赞比亚网络慢，手动上传更可靠", "en": "Internet in Zambia is slow; manual upload is more reliable"}, {"zh": "为了省电", "en": "To save battery"}, {"zh": "管理员忘了做", "en": "The admin forgot"}, {"zh": "手机不支持", "en": "Phones do not support it"}], "answer": 0},
+    {"id": "overview-q10", "question_zh": "哪个系统打开页面会自动同步？", "question_en": "Which system auto-syncs when opened?", "options": [{"zh": "仓储", "en": "Warehouse"}, {"zh": "采购", "en": "Procurement"}, {"zh": "大货下单", "en": "Bulk Orders"}, {"zh": "西装定制历史订单", "en": "Suit order history"}], "answer": 3},
+    {"id": "overview-q11", "question_zh": "右上角铃铛是做什么的？", "question_en": "What is the bell at the top right for?", "options": [{"zh": "闹钟", "en": "An alarm clock"}, {"zh": "通知：审批、低库存、新采购单等消息", "en": "Notifications: approvals, low stock, new POs"}, {"zh": "拍照", "en": "Taking photos"}, {"zh": "打电话", "en": "Making calls"}], "answer": 1},
+    {"id": "overview-q12", "question_zh": "工作台首页订单进度里，红色标记的订单是什么意思？", "question_en": "On the hub order progress, what does a red order mean?", "options": [{"zh": "已交货", "en": "Delivered"}, {"zh": "逾期或 3 天内到期", "en": "Overdue or due within 3 days"}, {"zh": "金额最大", "en": "Largest amount"}, {"zh": "新订单", "en": "New order"}], "answer": 1},
+    {"id": "overview-q13", "question_zh": "黄色标记的订单是什么意思？", "question_en": "What does a yellow order mean?", "options": [{"zh": "7 天内到期", "en": "Due within 7 days"}, {"zh": "已取消", "en": "Cancelled"}, {"zh": "没付订金", "en": "No deposit paid"}, {"zh": "客户是老客户", "en": "Returning customer"}], "answer": 0},
+    {"id": "overview-q14", "question_zh": "上传到服务器的数据，自己可以随便删掉。", "question_en": "Once uploaded, you can delete data freely by yourself.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "overview-q15", "question_zh": "普通文员改订单状态、删订单，要经过什么？", "question_en": "What must happen when a clerk changes order status or deletes an order?", "options": [{"zh": "不用管，直接生效", "en": "Nothing; it applies at once"}, {"zh": "提交审批，老板/文员A/管理员批准才生效", "en": "Approval by boss / Clerk A / admin"}, {"zh": "等第二天自动生效", "en": "It applies the next day"}, {"zh": "重启系统", "en": "Restart the system"}], "answer": 1},
+    {"id": "overview-q16", "question_zh": "尺码、款式、颜色这些基础资料在哪里改？", "question_en": "Where are sizes, styles and colours edited?", "options": [{"zh": "每个系统里各改各的", "en": "Separately in each system"}, {"zh": "工作台设置里改，各系统共用一份", "en": "In hub Settings; shared by all systems"}, {"zh": "不能改", "en": "They cannot be changed"}, {"zh": "在 Excel 里改", "en": "In Excel"}], "answer": 1},
+    {"id": "overview-q17", "question_zh": "账号和权限由谁管理？", "question_en": "Who manages accounts and permissions?", "options": [{"zh": "每个人自己管", "en": "Each person manages their own"}, {"zh": "管理员在工作台设置里管", "en": "The admin, in hub Settings"}, {"zh": "客户管", "en": "Customers"}, {"zh": "不用管", "en": "Nobody needs to"}], "answer": 1},
+    {"id": "overview-q18", "question_zh": "退出登录和账号显示只在工作台，其它系统页眉只有系统名、铃铛和返回工作台。", "question_en": "Account display and logout are only on the hub; other systems show the system name, bell and back-to-hub.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "overview-q19", "question_zh": "货少到设定数量时，铃铛会通知谁？", "question_en": "When stock falls to the set level, who gets the bell notification?", "options": [{"zh": "所有客户", "en": "All customers"}, {"zh": "老板和采购（管理员可改通知人）", "en": "Boss and procurement (admin can change recipients)"}, {"zh": "没人", "en": "Nobody"}, {"zh": "车间工人", "en": "Workshop workers"}], "answer": 1},
+    {"id": "overview-q20", "question_zh": "遇到不会用或系统出问题，应该找谁？", "question_en": "Who do you ask if you cannot use the system or something goes wrong?", "options": [{"zh": "客户", "en": "The customer"}, {"zh": "自己乱改数据", "en": "Change data at random"}, {"zh": "管理员", "en": "The admin"}, {"zh": "等它自己好", "en": "Wait for it to fix itself"}], "answer": 2},
+  ],
+  "bulk": [
+    {"id": "bulk-q1", "question_zh": "大货下单系统是接什么订单用的？", "question_en": "What orders is Bulk Orders for?", "options": [{"zh": "西装单件定制", "en": "Single custom suits"}, {"zh": "校服、军装这类大单", "en": "Large orders such as school uniforms and military uniforms"}, {"zh": "仓库盘点", "en": "Warehouse stocktaking"}, {"zh": "国内采购", "en": "Purchasing in China"}], "answer": 1},
+    {"id": "bulk-q2", "question_zh": "大货下单有哪四个入口？", "question_en": "What are the four entries in Bulk Orders?", "options": [{"zh": "新客户、老客户、查订单、待审批", "en": "New customer, Returning customer, Orders, Pending approvals"}, {"zh": "入库、查货、出库、查询", "en": "In, Check, Out, Lookup"}, {"zh": "开始定制、历史订单", "en": "Start, History"}, {"zh": "采购、运输、到货、入库", "en": "Purchase, Ship, Arrive, Stock in"}], "answer": 0},
+    {"id": "bulk-q3", "question_zh": "新客户下单第一步要填什么？", "question_en": "What do you fill in first for a new customer?", "options": [{"zh": "量体数据", "en": "Measurements"}, {"zh": "姓名、公司、电话、交货日期、币种、订金", "en": "Name, company, phone, delivery date, currency, deposit"}, {"zh": "柜号", "en": "Container number"}, {"zh": "货号", "en": "Item code"}], "answer": 1},
+    {"id": "bulk-q4", "question_zh": "币种可以选择哪几种？", "question_en": "Which currencies can you choose?", "options": [{"zh": "只有克瓦查", "en": "Kwacha only"}, {"zh": "克瓦查/美金/人民币/欧元", "en": "Kwacha / USD / CNY / EUR"}, {"zh": "只有美金", "en": "USD only"}, {"zh": "英镑/日元", "en": "GBP / JPY"}], "answer": 1},
+    {"id": "bulk-q5", "question_zh": "一单只能做一款衣服。", "question_en": "One order can only contain one style.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "bulk-q6", "question_zh": "款式或颜色不够选时怎么办？", "question_en": "What if a style or colour is missing from the list?", "options": [{"zh": "随便选一个差不多的", "en": "Pick a similar one"}, {"zh": "找管理员在工作台设置里加", "en": "Ask the admin to add it in hub Settings"}, {"zh": "写在备注里就行不用管", "en": "Ignore it"}, {"zh": "取消订单", "en": "Cancel the order"}], "answer": 1},
+    {"id": "bulk-q7", "question_zh": "选布料辅料时能看到什么数量？", "question_en": "What quantities do you see when picking fabric/accessories?", "options": [{"zh": "只看到总数量", "en": "Total only"}, {"zh": "剩余、已预留、可用数量", "en": "Remaining, reserved and available"}, {"zh": "看不到数量", "en": "No quantities"}, {"zh": "只看到价格", "en": "Price only"}], "answer": 1},
+    {"id": "bulk-q8", "question_zh": "客户自己带布料时应该选什么？", "question_en": "What do you select if the customer brings their own fabric?", "options": [{"zh": "从仓库选一款", "en": "Pick one from the warehouse"}, {"zh": "选「自带」", "en": "Select customer-supplied (自带）"}, {"zh": "不填", "en": "Leave it blank"}, {"zh": "选最贵的", "en": "Pick the most expensive"}], "answer": 1},
+    {"id": "bulk-q9", "question_zh": "填各码件数时，总件数怎么来？", "question_en": "How is the total quantity worked out?", "options": [{"zh": "自己手算填", "en": "You calculate it yourself"}, {"zh": "逐码填，系统自动算总件数", "en": "Fill each size; the system totals it"}, {"zh": "固定 100 件", "en": "Fixed at 100"}, {"zh": "客户说了算", "en": "The customer decides"}], "answer": 1},
+    {"id": "bulk-q10", "question_zh": "填了单价之后，系统自动算什么？", "question_en": "After entering the unit price, what does the system calculate?", "options": [{"zh": "总价和尾款", "en": "Total price and balance due"}, {"zh": "交货日期", "en": "Delivery date"}, {"zh": "布料用量", "en": "Fabric usage"}, {"zh": "工人工资", "en": "Worker wages"}], "answer": 0},
+    {"id": "bulk-q11", "question_zh": "特殊工艺要求应该写在哪里？", "question_en": "Where do special process requirements go?", "options": [{"zh": "不用写", "en": "Nowhere"}, {"zh": "工艺说明里，图片文件可以作附件附上", "en": "In the process notes; images/files can be attached"}, {"zh": "写在客户姓名里", "en": "In the customer name"}, {"zh": "口头告诉车间", "en": "Tell the workshop verbally"}], "answer": 1},
+    {"id": "bulk-q12", "question_zh": "提交订单后生成什么？订单号怎么来？", "question_en": "What is generated on submit, and where does the order number come from?", "options": [{"zh": "生成排产单可打印导出，订单号自动生成", "en": "A production sheet to print/export; order number is automatic"}, {"zh": "什么都不生成", "en": "Nothing"}, {"zh": "生成发票，订单号手写", "en": "An invoice; write the number by hand"}, {"zh": "生成证书", "en": "A certificate"}], "answer": 0},
+    {"id": "bulk-q13", "question_zh": "老客户下单怎么找老客户资料？", "question_en": "How do you find a returning customer's details?", "options": [{"zh": "重新填一遍", "en": "Type everything again"}, {"zh": "搜电话或姓名，资料自动带出来", "en": "Search phone or name; details fill in automatically"}, {"zh": "翻纸质本子", "en": "Search a paper notebook"}, {"zh": "问客户要订单号", "en": "Ask for an order number"}], "answer": 1},
+    {"id": "bulk-q14", "question_zh": "布料用量必须在下单时填好，不能后补。", "question_en": "Fabric usage must be entered when ordering and cannot be added later.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "bulk-q15", "question_zh": "用量和纸样文件在哪里补？", "question_en": "Where do you add usage and pattern files?", "options": [{"zh": "查订单里，生产前补用量、上传纸样", "en": "In Orders, before production"}, {"zh": "工作台设置里", "en": "In hub Settings"}, {"zh": "采购系统里", "en": "In Procurement"}, {"zh": "不能补", "en": "They cannot be added"}], "answer": 0},
+    {"id": "bulk-q16", "question_zh": "普通文员改订单或删订单，怎么才生效？", "question_en": "How do a clerk's edit or delete take effect?", "options": [{"zh": "直接生效", "en": "Immediately"}, {"zh": "提交审批，老板/文员A/管理员批准才生效", "en": "After approval by boss / Clerk A / admin"}, {"zh": "第二天生效", "en": "The next day"}, {"zh": "客户批准", "en": "Customer approval"}], "answer": 1},
+    {"id": "bulk-q17", "question_zh": "订单状态有哪几个？", "question_en": "What are the order statuses?", "options": [{"zh": "待生产、生产中、已交货", "en": "Pending, Producing, Delivered"}, {"zh": "已付款、未付款", "en": "Paid, Unpaid"}, {"zh": "入库、出库", "en": "In, Out"}, {"zh": "新客户、老客户", "en": "New, Returning"}], "answer": 0},
+    {"id": "bulk-q18", "question_zh": "普通文员改订单状态不用审批。", "question_en": "A clerk can change order status without approval.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "bulk-q19", "question_zh": "下完单的黄金法则是什么？", "question_en": "What is the golden rule after placing an order?", "options": [{"zh": "关掉页面", "en": "Close the page"}, {"zh": "点一键上传服务器，黄色就是有待上传", "en": "Tap upload; yellow means pending upload"}, {"zh": "打印十份", "en": "Print ten copies"}, {"zh": "等别人上传", "en": "Wait for others"}], "answer": 1},
+    {"id": "bulk-q20", "question_zh": "「刷新」在大货系统里是做什么？", "question_en": "What does Refresh do in Bulk Orders?", "options": [{"zh": "上传自己的订单", "en": "Uploads your orders"}, {"zh": "只下载别人的新单", "en": "Downloads others' new orders only"}, {"zh": "删除订单", "en": "Deletes orders"}, {"zh": "改状态", "en": "Changes status"}], "answer": 1},
+  ],
+  "suit": [
+    {"id": "suit-q1", "question_zh": "西装定制系统有两个入口，是哪两个？", "question_en": "What are the two entries in Suit Customisation?", "options": [{"zh": "新客户、老客户", "en": "New, Returning"}, {"zh": "开始定制衣服、查看历史订单", "en": "Start customising, Order history"}, {"zh": "入库、出库", "en": "In, Out"}, {"zh": "采购、查货", "en": "Purchase, Check"}], "answer": 1},
+    {"id": "suit-q2", "question_zh": "第一步客户信息要填什么？", "question_en": "What goes in step 1, customer info?", "options": [{"zh": "姓名、电话、交货日期，选做什么衣服", "en": "Name, phone, delivery date, garment types"}, {"zh": "柜号和船期", "en": "Container and shipping date"}, {"zh": "各码件数", "en": "Quantities per size"}, {"zh": "货号", "en": "Item code"}], "answer": 0},
+    {"id": "suit-q3", "question_zh": "西装、夹克、裤子可以多选，一单做几件。", "question_en": "Suit, jacket and trousers can be multi-selected in one order.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "suit-q4", "question_zh": "订单号是怎么来的？", "question_en": "Where does the order number come from?", "options": [{"zh": "手写编一个", "en": "Make one up"}, {"zh": "系统自动生成", "en": "Generated automatically"}, {"zh": "客户提供", "en": "From the customer"}, {"zh": "用客户电话当单号", "en": "Use the phone number"}], "answer": 1},
+    {"id": "suit-q5", "question_zh": "第二步量体一共有多少个数据？", "question_en": "How many measurements are there in step 2?", "options": [{"zh": "10 个", "en": "10"}, {"zh": "20 个", "en": "20"}, {"zh": "31 个", "en": "31"}, {"zh": "50 个", "en": "50"}], "answer": 2},
+    {"id": "suit-q6", "question_zh": "量体应该怎么填？", "question_en": "How should measurements be entered?", "options": [{"zh": "量一个填一个", "en": "Measure one, enter one"}, {"zh": "全部量完凭记忆填", "en": "Measure all, then fill from memory"}, {"zh": "抄上一单的", "en": "Copy the last order"}, {"zh": "估算就行", "en": "Estimate them"}], "answer": 0},
+    {"id": "suit-q7", "question_zh": "体型特点怎么记录？", "question_en": "How are body features recorded?", "options": [{"zh": "不用记录", "en": "Not recorded"}, {"zh": "点标签选", "en": "Tap the tags"}, {"zh": "画图", "en": "Draw a picture"}, {"zh": "写在姓名里", "en": "In the name field"}], "answer": 1},
+    {"id": "suit-q8", "question_zh": "第三步选材料，面料和纽扣按什么选？", "question_en": "In step 3, how are fabric and buttons chosen?", "options": [{"zh": "按颜色随便选", "en": "By colour at random"}, {"zh": "按仓库货号选，拍照附上，备注写清", "en": "By warehouse code, with photos and clear remarks"}, {"zh": "客户自己去买", "en": "Customer buys them"}, {"zh": "不用选", "en": "No need to choose"}], "answer": 1},
+    {"id": "suit-q9", "question_zh": "款式细节（比如领型、口袋）怎么选？", "question_en": "How are style details chosen?", "options": [{"zh": "点标签选", "en": "Tap the tags"}, {"zh": "不用选", "en": "Skip them"}, {"zh": "写在电话号码里", "en": "In the phone field"}, {"zh": "版师自己猜", "en": "The pattern maker guesses"}], "answer": 0},
+    {"id": "suit-q10", "question_zh": "第四步订单单要做什么？", "question_en": "What do you do in step 4, the order sheet?", "options": [{"zh": "直接提交不用看", "en": "Submit without checking"}, {"zh": "核对全部信息再生成订单单", "en": "Check everything, then generate the sheet"}, {"zh": "只看价格", "en": "Check price only"}, {"zh": "删掉照片", "en": "Delete photos"}], "answer": 1},
+    {"id": "suit-q11", "question_zh": "导出 Word 打印出来是给谁用的？", "question_en": "Who is the printed Word export for?", "options": [{"zh": "客户收藏", "en": "The customer"}, {"zh": "版师照着做的单，两页双面打印", "en": "The pattern maker; two pages, double-sided"}, {"zh": "仓库入库", "en": "Warehouse stock-in"}, {"zh": "采购对单", "en": "Procurement checking"}], "answer": 1},
+    {"id": "suit-q12", "question_zh": "导出的 Word 还能导入回来继续改。", "question_en": "The exported Word file can be imported back to continue editing.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "suit-q13", "question_zh": "历史订单里能看到谁的订单？", "question_en": "Whose orders appear in Order history?", "options": [{"zh": "只有自己的", "en": "Only your own"}, {"zh": "所有人的，自动同步汇到这里", "en": "Everyone's; they sync here automatically"}, {"zh": "只有老板的", "en": "Only the boss's"}, {"zh": "只有今天的", "en": "Only today's"}], "answer": 1},
+    {"id": "suit-q14", "question_zh": "西装订单状态有哪几个？", "question_en": "What are the suit order statuses?", "options": [{"zh": "待生产、生产中、已交货", "en": "Pending, Producing, Delivered"}, {"zh": "已付款、未付款", "en": "Paid, Unpaid"}, {"zh": "入库、出库", "en": "In, Out"}, {"zh": "新、老", "en": "New, Returning"}], "answer": 0},
+    {"id": "suit-q15", "question_zh": "快到期的西装订单会在哪里提醒？", "question_en": "Where are soon-due suit orders flagged?", "options": [{"zh": "采购系统", "en": "Procurement"}, {"zh": "工作台订单进度", "en": "Hub order progress"}, {"zh": "仓库查询", "en": "Warehouse lookup"}, {"zh": "哪里都不提醒", "en": "Nowhere"}], "answer": 1},
+    {"id": "suit-q16", "question_zh": "量体数据填错了不用改，版师会自己看出来。", "question_en": "Wrong measurements do not need fixing; the pattern maker will notice.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "suit-q17", "question_zh": "照片什么时候同步到服务器？", "question_en": "When do photos sync to the server?", "options": [{"zh": "永远不同步", "en": "Never"}, {"zh": "联网后自动同步", "en": "Automatically when online"}, {"zh": "打印时同步", "en": "When printing"}, {"zh": "月底同步", "en": "At month end"}], "answer": 1},
+    {"id": "suit-q18", "question_zh": "西装系统的黄金法则是什么？", "question_en": "What is the golden rule for the suit system?", "options": [{"zh": "打开页面自动同步，但做完确认一下同步成功", "en": "It auto-syncs on open; still confirm sync succeeded"}, {"zh": "永远不用联网", "en": "Never go online"}, {"zh": "每天删一次订单", "en": "Delete orders daily"}, {"zh": "只用纸质单", "en": "Paper only"}], "answer": 0},
+    {"id": "suit-q19", "question_zh": "交货日期应该填在哪里？", "question_en": "Where is the delivery date entered?", "options": [{"zh": "第一步客户信息里", "en": "Step 1, customer info"}, {"zh": "量体里", "en": "In measurements"}, {"zh": "备注里随便写", "en": "Anywhere in remarks"}, {"zh": "不用填", "en": "Not needed"}], "answer": 0},
+    {"id": "suit-q20", "question_zh": "遇到问题找谁？", "question_en": "Who do you ask when there is a problem?", "options": [{"zh": "客户", "en": "The customer"}, {"zh": "管理员", "en": "The admin"}, {"zh": "版师", "en": "The pattern maker"}, {"zh": "没人", "en": "Nobody"}], "answer": 1},
+  ],
+  "warehouse": [
+    {"id": "warehouse-q1", "question_zh": "仓储系统主要做哪几件事？", "question_en": "What does the Warehouse system mainly do?", "options": [{"zh": "下单、审批、交货", "en": "Order, approve, deliver"}, {"zh": "入库、查货、出库、货物查询，外加出入库记录", "en": "Stock in, Check, Stock out, Lookup, plus movement records"}, {"zh": "采购、运输、到货", "en": "Purchase, ship, arrive"}, {"zh": "量体、选料、订单单", "en": "Measure, materials, sheet"}], "answer": 1},
+    {"id": "warehouse-q2", "question_zh": "入库第一步做什么？", "question_en": "What is the first step of stock-in?", "options": [{"zh": "新建入库表，逐行录货品、数量、颜色尺码、拍照", "en": "Create a stock-in sheet; enter items, qty, colour/size, photos row by row"}, {"zh": "直接放进仓库不用录", "en": "Put goods away without recording"}, {"zh": "先出库", "en": "Stock out first"}, {"zh": "先查货", "en": "Check first"}], "answer": 0},
+    {"id": "warehouse-q3", "question_zh": "入库确认后点什么？货号怎么来？", "question_en": "After confirming stock-in, what do you tap and where does the code come from?", "options": [{"zh": "点放入仓库，货号自动生成", "en": "Tap Put into warehouse; code is automatic"}, {"zh": "点删除，货号手写", "en": "Delete; write code by hand"}, {"zh": "不用点，货号客户给", "en": "Nothing; customer gives the code"}, {"zh": "点刷新", "en": "Refresh"}], "answer": 0},
+    {"id": "warehouse-q4", "question_zh": "同一种货再次入库，会沿用原来的货号。", "question_en": "The same goods stocked in again keep the original code.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "warehouse-q5", "question_zh": "入库表导出 Excel 有什么特点？", "question_en": "What does the exported stock-in Excel include?", "options": [{"zh": "只有数量", "en": "Quantities only"}, {"zh": "带照片，表头有日期和负责人", "en": "Photos, with date and person in charge in the header"}, {"zh": "只有货号", "en": "Codes only"}, {"zh": "什么都没有", "en": "Nothing"}], "answer": 1},
+    {"id": "warehouse-q6", "question_zh": "查仓库里已有的货，怎么做？", "question_en": "How do you check goods already in the warehouse?", "options": [{"zh": "选一张以前的入库表逐行核对，对打勾，不对打叉填新数量", "en": "Pick an old stock-in sheet; tick if right, cross and enter new qty if wrong"}, {"zh": "全部重新入库", "en": "Stock everything in again"}, {"zh": "只看总数", "en": "Check the total only"}, {"zh": "不用查", "en": "No checking needed"}], "answer": 0},
+    {"id": "warehouse-q7", "question_zh": "查完仓库货之后会发生什么？", "question_en": "What happens after checking warehouse goods?", "options": [{"zh": "什么都不发生", "en": "Nothing"}, {"zh": "自动导出查货表，数量写回库存", "en": "A check sheet exports and quantities write back to stock"}, {"zh": "库存清零", "en": "Stock resets to zero"}, {"zh": "订单自动交货", "en": "Orders deliver automatically"}], "answer": 1},
+    {"id": "warehouse-q8", "question_zh": "国内运过来的货，查货时选什么？", "question_en": "For goods shipped from China, what do you select when checking?", "options": [{"zh": "仓库货", "en": "Warehouse goods"}, {"zh": "国内运过去的，采购单自动带入", "en": "China-shipped goods; the PO loads automatically"}, {"zh": "新客户", "en": "New customer"}, {"zh": "历史订单", "en": "Order history"}], "answer": 1},
+    {"id": "warehouse-q9", "question_zh": "国内的货可以直接入库，不用先查。", "question_en": "Goods from China can be stocked in directly without checking.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "warehouse-q10", "question_zh": "国内货逐行确认完数量后点什么？", "question_en": "After confirming China goods row by row, what do you tap?", "options": [{"zh": "一键入库", "en": "One-tap stock-in"}, {"zh": "删除采购单", "en": "Delete the PO"}, {"zh": "出库", "en": "Stock out"}, {"zh": "刷新", "en": "Refresh"}], "answer": 0},
+    {"id": "warehouse-q11", "question_zh": "国内货查出数量不对，会生成什么？", "question_en": "If China goods quantities differ, what is generated?", "options": [{"zh": "排产单", "en": "Production sheet"}, {"zh": "差异表", "en": "A discrepancy sheet"}, {"zh": "证书", "en": "A certificate"}, {"zh": "发票", "en": "An invoice"}], "answer": 1},
+    {"id": "warehouse-q12", "question_zh": "出库时填的数量超过库存会怎样？", "question_en": "What if the stock-out quantity exceeds stock?", "options": [{"zh": "照样出", "en": "It still goes out"}, {"zh": "系统拦住出不了", "en": "The system blocks it"}, {"zh": "库存变成负数", "en": "Stock goes negative"}, {"zh": "自动采购补货", "en": "It auto-purchases more"}], "answer": 1},
+    {"id": "warehouse-q13", "question_zh": "谁能做出库？", "question_en": "Who can stock out?", "options": [{"zh": "所有人", "en": "Everyone"}, {"zh": "只有有出库权限的人", "en": "Only users with outbound permission"}, {"zh": "只有客户", "en": "Only customers"}, {"zh": "没人能", "en": "Nobody"}], "answer": 1},
+    {"id": "warehouse-q14", "question_zh": "货物查询怎么查现库存？", "question_en": "How do you look up current stock?", "options": [{"zh": "搜货号看现库存", "en": "Search the code to see current stock"}, {"zh": "翻纸质账本", "en": "Search a paper ledger"}, {"zh": "问采购", "en": "Ask procurement"}, {"zh": "查不到", "en": "It cannot be looked up"}], "answer": 0},
+    {"id": "warehouse-q15", "question_zh": "货物查询里库存不足的货怎么显示？", "question_en": "How is low stock shown in lookup?", "options": [{"zh": "不显示", "en": "Hidden"}, {"zh": "红行排在最前", "en": "Red rows first"}, {"zh": "排在最后", "en": "Last"}, {"zh": "变灰色", "en": "Greyed out"}], "answer": 1},
+    {"id": "warehouse-q16", "question_zh": "在货物查询里改数量、颜色、尺码、备注，要什么？", "question_en": "Editing qty/colour/size/remark in lookup needs what?", "options": [{"zh": "直接改", "en": "Nothing; edit directly"}, {"zh": "管理员审批", "en": "Admin approval"}, {"zh": "客户同意", "en": "Customer consent"}, {"zh": "不能改任何东西", "en": "Nothing can be edited"}], "answer": 1},
+    {"id": "warehouse-q17", "question_zh": "货号也可以在货物查询里改。", "question_en": "The item code can also be edited in lookup.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "warehouse-q18", "question_zh": "出入库记录是什么样的？", "question_en": "What are the movement records like?", "options": [{"zh": "一条时间线，谁、什么时候、入了出了什么，点进去看明细", "en": "A timeline: who, when, what moved; tap for details"}, {"zh": "只有总数", "en": "Totals only"}, {"zh": "只有照片", "en": "Photos only"}, {"zh": "没有记录", "en": "No records"}], "answer": 0},
+    {"id": "warehouse-q19", "question_zh": "低库存提醒通知谁？", "question_en": "Who gets low-stock notifications?", "options": [{"zh": "所有客户", "en": "All customers"}, {"zh": "铃铛通知老板和采购", "en": "Boss and procurement via the bell"}, {"zh": "没人", "en": "Nobody"}, {"zh": "车间", "en": "The workshop"}], "answer": 1},
+    {"id": "warehouse-q20", "question_zh": "仓储的黄金法则是什么？", "question_en": "What is the warehouse golden rule?", "options": [{"zh": "做完点一键上传，黄色待上传，刷新只下载", "en": "Upload when done; yellow = pending; refresh only downloads"}, {"zh": "永远离线用", "en": "Always stay offline"}, {"zh": "每天清空库存", "en": "Clear stock daily"}, {"zh": "只导出 Excel", "en": "Excel only"}], "answer": 0},
+  ],
+  "procurement": [
+    {"id": "procurement-q1", "question_zh": "采购系统是给谁用的？", "question_en": "Who is the Procurement system for?", "options": [{"zh": "赞比亚车间", "en": "Zambia workshop"}, {"zh": "国内采购填采购单，赞比亚仓储查货入库", "en": "China purchasing writes POs; Zambia warehouse checks and stocks in"}, {"zh": "客户下单", "en": "Customers ordering"}, {"zh": "版师", "en": "Pattern makers"}], "answer": 1},
+    {"id": "procurement-q2", "question_zh": "新建采购单逐行填什么？", "question_en": "What goes in each PO row?", "options": [{"zh": "货品、数量、颜色尺码、拍照", "en": "Item, quantity, colour/size, photo"}, {"zh": "量体数据", "en": "Measurements"}, {"zh": "各码件数", "en": "Quantities per size"}, {"zh": "客户电话", "en": "Customer phone"}], "answer": 0},
+    {"id": "procurement-q3", "question_zh": "采购单的货品种类跟仓储是同一种类。", "question_en": "PO item kinds are the same kinds as in Warehouse.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "procurement-q4", "question_zh": "运输信息要填什么？", "question_en": "What transport info is entered?", "options": [{"zh": "海运还是空运、发货日期、预计到货、柜号", "en": "Sea/air, ship date, ETA, container number"}, {"zh": "司机姓名", "en": "Driver name"}, {"zh": "车牌号", "en": "Plate number"}, {"zh": "不用填", "en": "Nothing"}], "answer": 0},
+    {"id": "procurement-q5", "question_zh": "采购单导出 Excel 是给谁对单的？", "question_en": "Who is the exported PO Excel for?", "options": [{"zh": "客户", "en": "The customer"}, {"zh": "文员对单", "en": "The clerk to check against"}, {"zh": "版师", "en": "The pattern maker"}, {"zh": "老板收藏", "en": "The boss"}], "answer": 1},
+    {"id": "procurement-q6", "question_zh": "上传采购单时要选什么？", "question_en": "What do you choose when uploading a PO?", "options": [{"zh": "谁能看这张单", "en": "Who can see this PO"}, {"zh": "交货日期", "en": "Delivery date"}, {"zh": "币种", "en": "Currency"}, {"zh": "款式", "en": "Style"}], "answer": 0},
+    {"id": "procurement-q7", "question_zh": "采购单默认谁能看？", "question_en": "Who can see a PO by default?", "options": [{"zh": "只有自己", "en": "Only you"}, {"zh": "所有人，也可以只选几个人", "en": "Everyone, or only selected people"}, {"zh": "只有客户", "en": "Only customers"}, {"zh": "没人", "en": "Nobody"}], "answer": 1},
+    {"id": "procurement-q8", "question_zh": "管理员能看到全部采购单。", "question_en": "The admin can see all purchase orders.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "procurement-q9", "question_zh": "上传后，赞比亚文员在哪里看到这张单？", "question_en": "After upload, where does the Zambia clerk see the PO?", "options": [{"zh": "西装历史订单", "en": "Suit history"}, {"zh": "仓储查货里自动出现", "en": "It appears automatically in Warehouse checking"}, {"zh": "大货查订单", "en": "Bulk orders"}, {"zh": "看不到", "en": "Nowhere"}], "answer": 1},
+    {"id": "procurement-q10", "question_zh": "赞比亚文员对采购单做什么之后才能入库？", "question_en": "What must the Zambia clerk do before stocking in?", "options": [{"zh": "逐行确认数量后一键入库", "en": "Confirm quantities row by row, then one-tap stock-in"}, {"zh": "直接入库", "en": "Stock in directly"}, {"zh": "删掉采购单", "en": "Delete the PO"}, {"zh": "等一个月", "en": "Wait a month"}], "answer": 0},
+    {"id": "procurement-q11", "question_zh": "同一张采购单可以重复入库多次。", "question_en": "The same PO can be stocked in repeatedly.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "procurement-q12", "question_zh": "两个人同时改同一张采购单会怎样？", "question_en": "What if two people edit the same PO at once?", "options": [{"zh": "系统会提醒，以最新上传为准", "en": "The system warns; the latest upload wins"}, {"zh": "两份都保留合并", "en": "Both merge"}, {"zh": "单子被删除", "en": "The PO is deleted"}, {"zh": "没影响", "en": "No effect"}], "answer": 0},
+    {"id": "procurement-q13", "question_zh": "改采购单之前应该先做什么？", "question_en": "What should you do before editing a PO?", "options": [{"zh": "先刷新拿到最新版", "en": "Refresh to get the latest version"}, {"zh": "先删除", "en": "Delete it first"}, {"zh": "先导出十份", "en": "Export ten copies"}, {"zh": "什么都不用", "en": "Nothing"}], "answer": 0},
+    {"id": "procurement-q14", "question_zh": "采购的黄金法则是什么？", "question_en": "What is the procurement golden rule?", "options": [{"zh": "填完点一键上传，黄色待上传，刷新只下载", "en": "Upload when done; yellow = pending; refresh only downloads"}, {"zh": "填完关页面", "en": "Close the page"}, {"zh": "只发微信照片", "en": "Send WeChat photos only"}, {"zh": "月底一起传", "en": "Upload monthly"}], "answer": 0},
+    {"id": "procurement-q15", "question_zh": "预计到货时间填在哪里？", "question_en": "Where is the ETA entered?", "options": [{"zh": "运输信息里", "en": "In the transport info"}, {"zh": "备注里随便写", "en": "Anywhere in remarks"}, {"zh": "不用填", "en": "Not needed"}, {"zh": "货品名称里", "en": "In the item name"}], "answer": 0},
+    {"id": "procurement-q16", "question_zh": "柜号是填什么的？", "question_en": "What is the container number for?", "options": [{"zh": "记录这批货装在哪个柜子", "en": "Which container the goods are in"}, {"zh": "客户编号", "en": "Customer number"}, {"zh": "订单号", "en": "Order number"}, {"zh": "货号", "en": "Item code"}], "answer": 0},
+    {"id": "procurement-q17", "question_zh": "采购单不用拍照，写名字就行。", "question_en": "PO rows do not need photos; names are enough.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
+    {"id": "procurement-q18", "question_zh": "海运和空运在哪里选？", "question_en": "Where do you choose sea or air freight?", "options": [{"zh": "运输信息里", "en": "In the transport info"}, {"zh": "工作台设置", "en": "Hub Settings"}, {"zh": "仓储查询", "en": "Warehouse lookup"}, {"zh": "不用选", "en": "No need to choose"}], "answer": 0},
+    {"id": "procurement-q19", "question_zh": "只想让某几个文员看一张采购单，怎么做？", "question_en": "How do you limit a PO to a few clerks?", "options": [{"zh": "上传时只选那几个人", "en": "Select only those people at upload"}, {"zh": "把单子藏起来", "en": "Hide the PO"}, {"zh": "改个名字", "en": "Rename it"}, {"zh": "做不到", "en": "Impossible"}], "answer": 0},
+    {"id": "procurement-q20", "question_zh": "遇到问题找谁？", "question_en": "Who do you ask when there is a problem?", "options": [{"zh": "客户", "en": "The customer"}, {"zh": "管理员", "en": "The admin"}, {"zh": "船公司", "en": "The shipping line"}, {"zh": "没人", "en": "Nobody"}], "answer": 1},
+  ],
+};
+const LEARN_CHECKPOINTS = {
+  "overview": [
+    {"id": "overview-cp1", "question_zh": "刚才讲的：登录应该从哪里进？", "question_en": "Just covered: where do you log in?", "options": [{"zh": "每个系统单独登录", "en": "Each system separately"}, {"zh": "工作台，一个账号通用", "en": "The hub; one account for all"}, {"zh": "不用登录", "en": "No login"}], "answer": 1, "at_seconds": 55},
+    {"id": "overview-cp2", "question_zh": "上传按钮黄色是什么意思？", "question_en": "What does a yellow upload button mean?", "options": [{"zh": "有数据还没上传", "en": "Data not yet uploaded"}, {"zh": "上传完了", "en": "Upload finished"}, {"zh": "系统坏了", "en": "System broken"}], "answer": 0, "at_seconds": 90},
+    {"id": "overview-cp3", "question_zh": "「刷新拉取」会把自己的数据上传吗？", "question_en": "Does Refresh upload your data?", "options": [{"zh": "会", "en": "Yes"}, {"zh": "不会，只下载别人的新数据", "en": "No; it only downloads others' data"}], "answer": 1, "at_seconds": 125},
+    {"id": "overview-cp4", "question_zh": "铃铛通知里会有什么消息？", "question_en": "What arrives in the bell?", "options": [{"zh": "审批、低库存、新采购单等", "en": "Approvals, low stock, new POs"}, {"zh": "天气预报", "en": "Weather"}, {"zh": "广告", "en": "Ads"}], "answer": 0, "at_seconds": 160},
+    {"id": "overview-cp5", "question_zh": "普通文员删订单要谁批准？", "question_en": "Who approves a clerk's delete?", "options": [{"zh": "不用批准", "en": "Nobody"}, {"zh": "老板/文员A/管理员", "en": "Boss / Clerk A / admin"}, {"zh": "客户", "en": "The customer"}], "answer": 1, "at_seconds": 195},
+    {"id": "overview-cp6", "question_zh": "订单进度里红色代表什么？", "question_en": "What does red mean in order progress?", "options": [{"zh": "逾期或 3 天内到期", "en": "Overdue or due within 3 days"}, {"zh": "已交货", "en": "Delivered"}, {"zh": "新订单", "en": "New order"}], "answer": 0, "at_seconds": 210},
+  ],
+  "bulk": [
+    {"id": "bulk-cp1", "question_zh": "刚才讲的：大货下单接的是什么单？", "question_en": "Just covered: what orders is this for?", "options": [{"zh": "西装单件", "en": "Single suits"}, {"zh": "校服、军装这类大单", "en": "Large orders like uniforms"}, {"zh": "国内采购", "en": "China purchasing"}], "answer": 1, "at_seconds": 45},
+    {"id": "bulk-cp2", "question_zh": "一单可以做几款？", "question_en": "How many styles per order?", "options": [{"zh": "只能一款", "en": "One only"}, {"zh": "可以多款", "en": "Multiple styles"}], "answer": 1, "at_seconds": 70},
+    {"id": "bulk-cp3", "question_zh": "选布料时能看到哪几个数量？", "question_en": "Which quantities show when picking fabric?", "options": [{"zh": "剩余、已预留、可用", "en": "Remaining, reserved, available"}, {"zh": "只有价格", "en": "Price only"}, {"zh": "看不到", "en": "None"}], "answer": 0, "at_seconds": 95},
+    {"id": "bulk-cp4", "question_zh": "填单价后系统自动算什么？", "question_en": "After unit price, the system calculates?", "options": [{"zh": "总价和尾款", "en": "Total and balance"}, {"zh": "交货日期", "en": "Delivery date"}, {"zh": "用量", "en": "Usage"}], "answer": 0, "at_seconds": 115},
+    {"id": "bulk-cp5", "question_zh": "老客户资料怎么带出来？", "question_en": "How are returning customer details loaded?", "options": [{"zh": "重新手填", "en": "Retype them"}, {"zh": "搜电话或姓名自动带出", "en": "Search phone/name; auto-filled"}], "answer": 1, "at_seconds": 140},
+    {"id": "bulk-cp6", "question_zh": "用量和纸样在哪里补？", "question_en": "Where are usage and patterns added?", "options": [{"zh": "查订单里", "en": "In Orders"}, {"zh": "下单时必须填", "en": "Must be at ordering"}, {"zh": "采购系统", "en": "Procurement"}], "answer": 0, "at_seconds": 165},
+  ],
+  "suit": [
+    {"id": "suit-cp1", "question_zh": "刚才讲的：两个入口是哪两个？", "question_en": "Just covered: the two entries are?", "options": [{"zh": "新客户、老客户", "en": "New, Returning"}, {"zh": "开始定制衣服、查看历史订单", "en": "Start customising, Order history"}], "answer": 1, "at_seconds": 35},
+    {"id": "suit-cp2", "question_zh": "西装、夹克、裤子能多选吗？", "question_en": "Can suit/jacket/trousers be multi-selected?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能", "en": "No"}], "answer": 0, "at_seconds": 55},
+    {"id": "suit-cp3", "question_zh": "量体一共多少个数据？", "question_en": "How many measurements?", "options": [{"zh": "10 个", "en": "10"}, {"zh": "31 个", "en": "31"}, {"zh": "50 个", "en": "50"}], "answer": 1, "at_seconds": 75},
+    {"id": "suit-cp4", "question_zh": "面料纽扣按什么选？", "question_en": "Fabric and buttons are chosen by?", "options": [{"zh": "仓库货号", "en": "Warehouse code"}, {"zh": "随便选", "en": "At random"}, {"zh": "客户自带", "en": "Customer-supplied"}], "answer": 0, "at_seconds": 95},
+    {"id": "suit-cp5", "question_zh": "导出 Word 打印是给谁的单？", "question_en": "The printed Word sheet is for?", "options": [{"zh": "版师", "en": "The pattern maker"}, {"zh": "仓库", "en": "The warehouse"}, {"zh": "客户收藏", "en": "The customer"}], "answer": 0, "at_seconds": 115},
+    {"id": "suit-cp6", "question_zh": "历史订单里有谁的订单？", "question_en": "Whose orders are in history?", "options": [{"zh": "只有自己的", "en": "Only yours"}, {"zh": "所有人的，自动同步", "en": "Everyone's, auto-synced"}], "answer": 1, "at_seconds": 130},
+  ],
+  "warehouse": [
+    {"id": "warehouse-cp1", "question_zh": "刚才讲的：入库确认后点什么？", "question_en": "Just covered: after confirming stock-in, tap?", "options": [{"zh": "放入仓库，货号自动生成", "en": "Put into warehouse; code automatic"}, {"zh": "删除", "en": "Delete"}, {"zh": "刷新", "en": "Refresh"}], "answer": 0, "at_seconds": 45},
+    {"id": "warehouse-cp2", "question_zh": "查仓库货时，数量不对怎么办？", "question_en": "When checking, if quantity is wrong?", "options": [{"zh": "打勾带过", "en": "Tick it anyway"}, {"zh": "打叉填新数量", "en": "Cross it and enter the new quantity"}], "answer": 1, "at_seconds": 75},
+    {"id": "warehouse-cp3", "question_zh": "国内货能直接入库吗？", "question_en": "Can China goods be stocked in directly?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能，必须先逐行查货确认", "en": "No; check row by row first"}], "answer": 1, "at_seconds": 105},
+    {"id": "warehouse-cp4", "question_zh": "出库数量超库存会怎样？", "question_en": "Stock-out over available quantity?", "options": [{"zh": "系统拦住", "en": "The system blocks it"}, {"zh": "照样出", "en": "It goes out anyway"}], "answer": 0, "at_seconds": 130},
+    {"id": "warehouse-cp5", "question_zh": "货物查询里库存不足怎么显示？", "question_en": "How is low stock shown in lookup?", "options": [{"zh": "红行排最前", "en": "Red rows first"}, {"zh": "不显示", "en": "Hidden"}, {"zh": "排最后", "en": "Last"}], "answer": 0, "at_seconds": 155},
+    {"id": "warehouse-cp6", "question_zh": "改货物数量要谁审批？", "question_en": "Who approves editing item quantity?", "options": [{"zh": "不用审批", "en": "Nobody"}, {"zh": "管理员", "en": "The admin"}, {"zh": "客户", "en": "The customer"}], "answer": 1, "at_seconds": 170},
+  ],
+  "procurement": [
+    {"id": "procurement-cp1", "question_zh": "刚才讲的：采购系统是给谁用的？", "question_en": "Just covered: who uses Procurement?", "options": [{"zh": "国内采购填单，赞比亚查货入库", "en": "China writes POs; Zambia checks in"}, {"zh": "客户下单", "en": "Customers"}, {"zh": "版师", "en": "Pattern makers"}], "answer": 0, "at_seconds": 30},
+    {"id": "procurement-cp2", "question_zh": "运输信息要填什么？", "question_en": "Transport info includes?", "options": [{"zh": "海运/空运、发货日期、预计到货、柜号", "en": "Sea/air, ship date, ETA, container no."}, {"zh": "司机姓名", "en": "Driver name"}, {"zh": "不用填", "en": "Nothing"}], "answer": 0, "at_seconds": 48},
+    {"id": "procurement-cp3", "question_zh": "导出 Excel 给谁对单？", "question_en": "The Excel export is for?", "options": [{"zh": "文员对单", "en": "The clerk to check"}, {"zh": "客户", "en": "The customer"}, {"zh": "版师", "en": "The pattern maker"}], "answer": 0, "at_seconds": 66},
+    {"id": "procurement-cp4", "question_zh": "上传时选谁能看，默认是？", "question_en": "Visibility at upload defaults to?", "options": [{"zh": "所有人，可改只选几个人", "en": "Everyone; can limit to selected people"}, {"zh": "只有自己", "en": "Only you"}, {"zh": "没人", "en": "Nobody"}], "answer": 0, "at_seconds": 84},
+    {"id": "procurement-cp5", "question_zh": "上传后赞比亚文员在哪里看到单？", "question_en": "Where does the Zambia clerk see the PO?", "options": [{"zh": "仓储查货里自动出现", "en": "Automatically in Warehouse checking"}, {"zh": "西装历史", "en": "Suit history"}, {"zh": "看不到", "en": "Nowhere"}], "answer": 0, "at_seconds": 100},
+    {"id": "procurement-cp6", "question_zh": "同一张采购单能重复入库吗？", "question_en": "Can the same PO be stocked in twice?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能，入过不能再入", "en": "No; once stocked in, not again"}], "answer": 1, "at_seconds": 108},
+  ],
+};
+
+function requireLearn(user) {
+  if (user.role !== 'admin' && !hasPerm(user.permissions, 'learn', 'access')) {
+    throw new HttpError(403, 'forbidden', 'missing permission learn.access');
+  }
+}
+function learnCourseOr404(courseId) {
+  const course = LEARN_COURSE_BY_ID[courseId];
+  if (!course) throw new HttpError(404, 'not_found', 'unknown course');
+  return course;
+}
+async function learnAssignment(db, userId, courseId) {
+  return db.prepare('SELECT * FROM learn_assignments WHERE user_id = ? AND course_id = ?')
+    .bind(userId, courseId).first();
+}
+async function requireAssignedOrAdmin(env, user, courseId) {
+  if (user.role === 'admin') return null;
+  const assignment = await learnAssignment(env.DB, user.id, courseId);
+  if (!assignment) {
+    throw new HttpError(403, 'forbidden', 'course not assigned to you');
+  }
+  return assignment;
+}
+function publicLearnQuestion(q, optionOrder = null) {
+  const order = optionOrder || q.options.map((_, i) => i);
+  return {
+    id: q.id,
+    type: q.options.length === 2 ? 'true_false' : 'single_choice',
+    question_zh: q.question_zh,
+    question_en: q.question_en,
+    options: order.map((i) => ({ zh: q.options[i].zh, en: q.options[i].en })),
+  };
+}
+function publicLearnProgress(course, row) {
+  const watched = row ? Number(row.watched_seconds) || 0 : 0;
+  const maxPosition = row ? Number(row.max_position) || 0 : 0;
+  return {
+    course_id: course.id,
+    watched_seconds: Math.round(watched * 10) / 10,
+    max_position: Math.round(maxPosition * 10) / 10,
+    duration_seconds: course.duration_seconds,
+    percent: Math.min(100, Math.round((maxPosition / course.duration_seconds) * 1000) / 10),
+    completed: !!(row && row.completed_at),
+    completed_at: row ? row.completed_at : null,
+    last_heartbeat_at: row ? row.last_heartbeat_at : null,
+  };
+}
+function publicLearnCourse(course, assignment, progressRow, certRow) {
+  return {
+    id: course.id,
+    course_id: course.id,
+    title_zh: course.title_zh,
+    title_en: course.title_en,
+    duration_seconds: course.duration_seconds,
+    video_key: `learn/videos/${course.id}.mp4`,
+    assigned: !!assignment,
+    deadline: assignment ? assignment.deadline : null,
+    progress: publicLearnProgress(course, progressRow),
+    certificate: certRow
+      ? { cert_no: certRow.cert_no, issued_at: certRow.issued_at }
+      : null,
+    passed: !!certRow,
+  };
+}
+// Deadline input: ms epoch number, ISO string, or YYYY-MM-DD.
+// Returns ms epoch, null for "no deadline", undefined for invalid.
+function parseLearnDeadline(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+  }
+  if (typeof value === 'string') {
+    const ms = Date.parse(value.trim());
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  }
+  return undefined;
+}
+
+// Deadline reminders: an assigned, not-yet-passed course whose
+// deadline is within 3 days (or overdue) notifies the learner and
+// every admin once per (user, course, deadline) — learn_deadline_
+// alerts is the dedupe ledger. Runs opportunistically from
+// GET /api/learn/courses and the admin overview; best-effort, never
+// fails the request that triggered it.
+async function checkLearnDeadlines(db) {
+  try {
+    await ensureAuxTables(db);
+    const now = Date.now();
+    const res = await db.prepare(
+      `SELECT a.user_id, a.course_id, a.deadline, u.username
+       FROM learn_assignments a
+       JOIN users u ON u.id = a.user_id AND u.disabled = 0
+       LEFT JOIN learn_certificates c
+         ON c.user_id = a.user_id AND c.course_id = a.course_id
+       WHERE a.deadline IS NOT NULL AND a.deadline <= ? AND c.cert_no IS NULL`,
+    ).bind(now + LEARN_DEADLINE_WARN_MS).all();
+    for (const row of res.results || []) {
+      const course = LEARN_COURSE_BY_ID[row.course_id];
+      if (!course) continue;
+      const ins = await db.prepare(
+        `INSERT OR IGNORE INTO learn_deadline_alerts
+           (user_id, course_id, deadline, alerted_at) VALUES (?, ?, ?, ?)`,
+      ).bind(row.user_id, row.course_id, row.deadline, now).run();
+      if (!ins?.meta?.changes) continue; // already alerted for this deadline
+      const dateText = new Date(row.deadline).toISOString().slice(0, 10);
+      const title = '学习课程快到期了';
+      const body = `${row.username} 的课程「${course.title_zh} ${course.title_en}」截止日期 ${dateText}，还没通过考试。`;
+      const notified = new Set();
+      const ok = await notifyUser(db, {
+        userId: row.user_id, type: 'learn_deadline', title, body, link: 'learn',
+      });
+      if (!ok) {
+        // Notification failed: drop the ledger row so a later check retries.
+        try {
+          await db.prepare(
+            'DELETE FROM learn_deadline_alerts WHERE user_id = ? AND course_id = ? AND deadline = ?',
+          ).bind(row.user_id, row.course_id, row.deadline).run();
+        } catch { /* best effort */ }
+        continue;
+      }
+      notified.add(row.user_id);
+      const admins = await db.prepare(
+        "SELECT id FROM users WHERE role = 'admin' AND disabled = 0",
+      ).all();
+      for (const a of admins.results || []) {
+        if (notified.has(a.id)) continue;
+        await notifyUser(db, {
+          userId: a.id, type: 'learn_deadline', title, body, link: 'learn',
+        });
+        notified.add(a.id);
+      }
+    }
+  } catch {
+    // swallow: deadline reminders must never break the request
+  }
+}
+
+async function learnUserCourseRows(db, userId) {
+  const [assignments, progress, certs] = await Promise.all([
+    db.prepare('SELECT * FROM learn_assignments WHERE user_id = ?').bind(userId).all(),
+    db.prepare('SELECT * FROM learn_progress WHERE user_id = ?').bind(userId).all(),
+    db.prepare('SELECT * FROM learn_certificates WHERE user_id = ?').bind(userId).all(),
+  ]);
+  const byCourse = (rows) => Object.fromEntries((rows.results || []).map((r) => [r.course_id, r]));
+  return {
+    assignments: byCourse(assignments),
+    progress: byCourse(progress),
+    certs: byCourse(certs),
+  };
+}
+
+// GET /api/learn/courses — the caller's assigned courses with
+// progress, deadline and certificate state.
+async function handleLearnCourses(req, env, user) {
+  requireLearn(user);
+  await checkLearnDeadlines(env.DB);
+  const rows = await learnUserCourseRows(env.DB, user.id);
+  const courses = LEARN_COURSES
+    .filter((c) => rows.assignments[c.id])
+    .map((c) => publicLearnCourse(c, rows.assignments[c.id], rows.progress[c.id], rows.certs[c.id]));
+  return json({ courses }, 200, req);
+}
+
+// Mint a short-lived stream token for one user/course. The token is
+// bound to the course (a bulk token cannot play overview) and expires
+// after LEARN_VIDEO_TOKEN_TTL_MS; expired rows are swept on mint.
+async function mintLearnVideoToken(env, userId, courseId) {
+  await ensureAuxTables(env.DB);
+  const now = Date.now();
+  const token = bytesToBase64Url(randomBytes(32));
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM learn_video_tokens WHERE expires_at <= ?').bind(now),
+    env.DB.prepare(
+      `INSERT INTO learn_video_tokens (token, user_id, course_id, expires_at)
+       VALUES (?, ?, ?, ?)`,
+    ).bind(token, userId, courseId, now + LEARN_VIDEO_TOKEN_TTL_MS),
+  ]);
+  return token;
+}
+
+// GET /api/learn/courses/:id — detail + checkpoint questions
+// (no answers). Unassigned learners get 403; admins may preview.
+// course.video_url is a relative stream URL carrying a 2h ?vt= token
+// (the frontend prepends the API base and hands it to <video src>,
+// which cannot send an Authorization header).
+async function handleLearnCourseDetail(req, env, user, courseId) {
+  requireLearn(user);
+  const course = learnCourseOr404(courseId);
+  const assignment = await requireAssignedOrAdmin(env, user, courseId);
+  const rows = await learnUserCourseRows(env.DB, user.id);
+  const view = publicLearnCourse(
+    course,
+    assignment || rows.assignments[courseId] || null,
+    rows.progress[courseId],
+    rows.certs[courseId],
+  );
+  view.checkpoints = (LEARN_CHECKPOINTS[courseId] || []).map((q) => ({
+    ...publicLearnQuestion(q),
+    at_seconds: q.at_seconds,
+  }));
+  const vt = await mintLearnVideoToken(env, user.id, course.id);
+  view.video_url = `/api/learn/video/${course.id}?vt=${vt}`;
+  return json({ course: view }, 200, req);
+}
+
+// GET /api/learn/video/:courseId — stream the course video from R2
+// with Range support so the player can buffer/seek within the
+// watched portion. Two auth paths:
+//   ?vt=<token>  short-lived stream token from the course detail
+//                (no Authorization header; the router lets this path
+//                through before authenticate() only when vt is
+//                present — see handleLearnVideoToken).
+//   Bearer       the normal session token; unassigned learners get
+//                403, admins pass. No vt + no Bearer is a plain 401.
+async function handleLearnVideo(req, env, user, courseId) {
+  requireLearn(user);
+  const course = learnCourseOr404(courseId);
+  await requireAssignedOrAdmin(env, user, courseId);
+  return streamLearnVideo(req, env, course);
+}
+
+// ?vt= path: the token alone authorises streaming its own course
+// until it expires. Unknown / expired / wrong-course tokens are all
+// 403 (no hint which check failed).
+async function handleLearnVideoToken(req, env, courseId, vt) {
+  await ensureAuxTables(env.DB);
+  const row = vt
+    ? await env.DB.prepare('SELECT * FROM learn_video_tokens WHERE token = ?').bind(vt).first()
+    : null;
+  if (!row || row.course_id !== courseId || row.expires_at <= Date.now()) {
+    throw new HttpError(403, 'forbidden', 'video link expired; reopen the course');
+  }
+  const course = learnCourseOr404(courseId);
+  return streamLearnVideo(req, env, course);
+}
+
+async function streamLearnVideo(req, env, course) {
+  const key = `learn/videos/${course.id}.mp4`;
+  let size = null;
+  if (env.PHOTOS.head) {
+    const head = await env.PHOTOS.head(key);
+    if (!head) throw new HttpError(404, 'not_found', 'video not uploaded yet');
+    size = head.size;
+  }
+  const headers = {
+    'Content-Type': 'video/mp4',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-store',
+    ...corsHeaders(req),
+  };
+  const rangeHeader = req.headers.get('Range');
+  if (rangeHeader && size !== null) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    let start = null;
+    let end = null;
+    if (m && (m[1] !== '' || m[2] !== '')) {
+      if (m[1] === '') {
+        const suffix = Number.parseInt(m[2], 10);
+        if (suffix > 0) { start = Math.max(0, size - suffix); end = size - 1; }
+      } else {
+        start = Number.parseInt(m[1], 10);
+        end = m[2] === '' ? size - 1 : Math.min(Number.parseInt(m[2], 10), size - 1);
+      }
+    }
+    if (start === null || start >= size || end < start) {
+      return new Response(null, {
+        status: 416,
+        headers: { ...headers, 'Content-Range': `bytes */${size}` },
+      });
+    }
+    const obj = await env.PHOTOS.get(key, { range: { offset: start, length: end - start + 1 } });
+    if (!obj) throw new HttpError(404, 'not_found', 'video not uploaded yet');
+    return new Response(obj.body, {
+      status: 206,
+      headers: {
+        ...headers,
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+        'Content-Length': String(end - start + 1),
+      },
+    });
+  }
+  const obj = await env.PHOTOS.get(key);
+  if (!obj) throw new HttpError(404, 'not_found', 'video not uploaded yet');
+  if (size === null && typeof obj.size === 'number') size = obj.size;
+  if (size !== null) headers['Content-Length'] = String(size);
+  return new Response(obj.body, { status: 200, headers });
+}
+
+// POST /api/learn/progress/heartbeat {course_id, position}
+// Anti-skip: the accepted position may advance past the previous
+// max_position by at most the real seconds since the last heartbeat
+// + 3s tolerance, and never more than LEARN_POSITION_SLACK_SECONDS
+// ahead of the real watched time the server has seen. Over-claims
+// are truncated to the corrected value (returned as position /
+// max_position with corrected: true). watched_seconds grows only by
+// real elapsed time, capped at the duration. Reaching 98% of the
+// duration stamps completed_at (once).
+async function handleLearnHeartbeat(req, env, user) {
+  requireLearn(user);
+  const body = await readJson(req);
+  const course = learnCourseOr404(typeof body.course_id === 'string' ? body.course_id : '');
+  await requireAssignedOrAdmin(env, user, course.id);
+  const claimed = Number(body.position);
+  if (!Number.isFinite(claimed) || claimed < 0) {
+    throw new HttpError(400, 'invalid_request', 'position must be a number >= 0');
+  }
+  const now = Date.now();
+  const prev = await env.DB.prepare(
+    'SELECT * FROM learn_progress WHERE user_id = ? AND course_id = ?',
+  ).bind(user.id, course.id).first();
+  const prevMax = prev ? Number(prev.max_position) || 0 : 0;
+  const prevWatched = prev ? Number(prev.watched_seconds) || 0 : 0;
+  const elapsed = prev && prev.last_heartbeat_at
+    ? Math.min(LEARN_HEARTBEAT_MAX_CREDIT_SECONDS, Math.max(0, (now - prev.last_heartbeat_at) / 1000))
+    : 0;
+  const cap = Math.min(
+    course.duration_seconds,
+    prevMax + elapsed + (prev ? LEARN_HEARTBEAT_TOLERANCE_SECONDS : LEARN_POSITION_SLACK_SECONDS),
+    prevWatched + elapsed + LEARN_POSITION_SLACK_SECONDS,
+  );
+  const accepted = Math.min(claimed, Math.max(prevMax, cap));
+  const corrected = accepted < claimed - 0.001;
+  const maxPosition = Math.max(prevMax, accepted);
+  // watched_seconds grows by real elapsed time while the claimed
+  // position is at/past the frontier (playing, or claiming to). A
+  // paused heartbeat (position == max) or a rewind adds nothing.
+  // Basing this on the claim rather than the accepted position also
+  // unfreezes max_position after an over-claim: watched catches up
+  // in real time and the slack cap rises with it.
+  const watched = prev
+    ? Math.min(course.duration_seconds,
+        prevWatched + (claimed > prevMax ? Math.min(elapsed, claimed - prevMax) : 0))
+    : Math.min(course.duration_seconds, accepted);
+  const completedAt = (prev && prev.completed_at) ||
+    (maxPosition >= course.duration_seconds * LEARN_COMPLETE_RATIO ? now : null);
+  await env.DB.prepare(
+    `INSERT INTO learn_progress
+       (user_id, course_id, watched_seconds, max_position, completed_at, last_heartbeat_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, course_id) DO UPDATE SET
+       watched_seconds = excluded.watched_seconds,
+       max_position = excluded.max_position,
+       completed_at = excluded.completed_at,
+       last_heartbeat_at = excluded.last_heartbeat_at`,
+  ).bind(user.id, course.id, watched, maxPosition, completedAt, now).run();
+  const progress = publicLearnProgress(course, {
+    watched_seconds: watched, max_position: maxPosition,
+    completed_at: completedAt, last_heartbeat_at: now,
+  });
+  return json({ progress, position: Math.round(accepted * 10) / 10, corrected }, 200, req);
+}
+
+// POST /api/learn/checkpoint {course_id, question_id, answer_index}
+async function handleLearnCheckpoint(req, env, user) {
+  requireLearn(user);
+  const body = await readJson(req);
+  const course = learnCourseOr404(typeof body.course_id === 'string' ? body.course_id : '');
+  await requireAssignedOrAdmin(env, user, course.id);
+  const q = (LEARN_CHECKPOINTS[course.id] || []).find((x) => x.id === body.question_id);
+  if (!q) throw new HttpError(404, 'not_found', 'unknown checkpoint question');
+  const answerIndex = Number(body.answer_index);
+  if (!Number.isInteger(answerIndex) || answerIndex < 0 || answerIndex >= q.options.length) {
+    throw new HttpError(400, 'invalid_request', 'invalid answer_index');
+  }
+  return json({ correct: answerIndex === q.answer }, 200, req);
+}
+
+function shuffledIndices(n) {
+  const arr = Array.from({ length: n }, (_, i) => i);
+  const rand = new Uint32Array(n);
+  crypto.getRandomValues(rand);
+  for (let i = n - 1; i > 0; i--) {
+    const j = rand[i] % (i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+// POST /api/learn/quiz/start {course_id} — needs the video completed.
+// Samples 10 of the 20 questions, shuffles each question's options,
+// stores the session server-side, returns questions without answers.
+async function handleLearnQuizStart(req, env, user) {
+  requireLearn(user);
+  const body = await readJson(req);
+  const course = learnCourseOr404(typeof body.course_id === 'string' ? body.course_id : '');
+  await requireAssignedOrAdmin(env, user, course.id);
+  const progress = await env.DB.prepare(
+    'SELECT completed_at FROM learn_progress WHERE user_id = ? AND course_id = ?',
+  ).bind(user.id, course.id).first();
+  if (!progress || !progress.completed_at) {
+    throw new HttpError(403, 'forbidden', 'finish watching the video before the quiz');
+  }
+  const bank = LEARN_QUESTIONS[course.id] || [];
+  const picked = shuffledIndices(bank.length).slice(0, LEARN_QUIZ_SIZE);
+  const questions = picked.map((i) => bank[i]);
+  const optionOrders = questions.map((q) => shuffledIndices(q.options.length));
+  const sessionId = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO learn_quiz_sessions
+       (id, user_id, course_id, question_ids, option_orders, created_at, submitted_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+  ).bind(
+    sessionId, user.id, course.id,
+    JSON.stringify(questions.map((q) => q.id)),
+    JSON.stringify(optionOrders),
+    Date.now(),
+  ).run();
+  return json({
+    session_id: sessionId,
+    course_id: course.id,
+    total: questions.length,
+    questions: questions.map((q, i) => publicLearnQuestion(q, optionOrders[i])),
+  }, 200, req);
+}
+
+function learnCertNo(now) {
+  // Asia/Shanghai calendar date, matching how the factory reads dates.
+  const date = new Date(now + 8 * 60 * 60 * 1000).toISOString().slice(0, 10).replace(/-/g, '');
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const rand = new Uint32Array(6);
+  crypto.getRandomValues(rand);
+  const suffix = Array.from(rand, (r) => alphabet[r % alphabet.length]).join('');
+  return `ZPTB-LEARN-${date}-${suffix}`;
+}
+
+// POST /api/learn/quiz/submit {session_id, answers}
+// answers: array of chosen option indices aligned with the start
+// response, or an object {question_id: index}. Perfect score passes
+// and issues the certificate (existing one is returned on re-pass).
+async function handleLearnQuizSubmit(req, env, user) {
+  requireLearn(user);
+  const body = await readJson(req);
+  if (typeof body.session_id !== 'string' || !body.session_id) {
+    throw new HttpError(400, 'invalid_request', 'session_id is required');
+  }
+  const session = await env.DB.prepare('SELECT * FROM learn_quiz_sessions WHERE id = ?')
+    .bind(body.session_id).first();
+  if (!session || session.user_id !== user.id) throw new HttpError(404, 'not_found');
+  if (session.submitted_at) throw new HttpError(400, 'already_submitted', 'this quiz was already submitted');
+  const course = learnCourseOr404(session.course_id);
+  let questionIds;
+  let optionOrders;
+  try {
+    questionIds = JSON.parse(session.question_ids);
+    optionOrders = JSON.parse(session.option_orders);
+  } catch {
+    throw new HttpError(500, 'internal_error');
+  }
+  const bank = Object.fromEntries((LEARN_QUESTIONS[course.id] || []).map((q) => [q.id, q]));
+  const answers = body.answers;
+  if (!Array.isArray(answers) && (!answers || typeof answers !== 'object')) {
+    throw new HttpError(400, 'invalid_request', 'answers must be an array or object');
+  }
+  let score = 0;
+  questionIds.forEach((qid, i) => {
+    const q = bank[qid];
+    if (!q) return;
+    const chosen = Array.isArray(answers) ? answers[i] : answers[qid];
+    const order = optionOrders[i] || q.options.map((_, k) => k);
+    if (Number.isInteger(chosen) && order[chosen] === q.answer) score += 1;
+  });
+  const total = questionIds.length;
+  const passed = score === total;
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare('UPDATE learn_quiz_sessions SET submitted_at = ? WHERE id = ?')
+      .bind(now, session.id),
+    env.DB.prepare(
+      `INSERT INTO learn_quiz_attempts (id, user_id, course_id, score, total, passed, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(crypto.randomUUID(), user.id, course.id, score, total, passed ? 1 : 0, now),
+  ]);
+  let certNo = null;
+  if (passed) {
+    const existing = await env.DB.prepare(
+      'SELECT cert_no FROM learn_certificates WHERE user_id = ? AND course_id = ?',
+    ).bind(user.id, course.id).first();
+    if (existing) {
+      certNo = existing.cert_no;
+    } else {
+      for (let attempt = 0; attempt < 5 && !certNo; attempt++) {
+        const candidate = learnCertNo(now);
+        try {
+          await env.DB.prepare(
+            `INSERT INTO learn_certificates (cert_no, user_id, course_id, issued_at)
+             VALUES (?, ?, ?, ?)`,
+          ).bind(candidate, user.id, course.id, now).run();
+          certNo = candidate;
+        } catch { /* cert_no collision: mint another */ }
+      }
+      if (!certNo) throw new HttpError(500, 'internal_error', 'could not issue certificate');
+      await logAudit(env.DB, {
+        userId: user.id, username: user.username, action: 'learn_certificate',
+        tableName: 'learn_certificates', rowId: certNo, detail: course.id,
+      });
+    }
+  }
+  return json({ score, total, passed, cert_no: certNo, course_id: course.id }, 200, req);
+}
+
+// GET /api/learn/certificates/:certNo — verify a certificate. Any
+// logged-in user may check (no learn.access needed).
+async function handleLearnCertificateVerify(req, env, user, certNo) {
+  const row = await env.DB.prepare(
+    `SELECT c.cert_no, c.course_id, c.issued_at, u.username
+     FROM learn_certificates c JOIN users u ON u.id = c.user_id
+     WHERE c.cert_no = ?`,
+  ).bind(certNo).first();
+  if (!row) {
+    return json({ valid: false, cert_no: certNo }, 200, req);
+  }
+  const course = LEARN_COURSE_BY_ID[row.course_id];
+  return json({
+    valid: true,
+    cert_no: row.cert_no,
+    username: row.username,
+    name: row.username,
+    course_id: row.course_id,
+    course_title_zh: course ? course.title_zh : row.course_id,
+    course_title_en: course ? course.title_en : row.course_id,
+    issued_at: row.issued_at,
+  }, 200, req);
+}
+
+// GET /api/learn/admin/overview — every account's learn access,
+// assignments, progress, quiz results and certificates.
+async function handleLearnAdminOverview(req, env, user) {
+  requireAdmin(user);
+  await checkLearnDeadlines(env.DB);
+  const usersRes = await env.DB.prepare(
+    'SELECT id, username, role, duty, permissions, disabled, created_at FROM users ORDER BY created_at ASC',
+  ).all();
+  const [assignmentsRes, progressRes, attemptsRes, certsRes] = await Promise.all([
+    env.DB.prepare('SELECT * FROM learn_assignments').all(),
+    env.DB.prepare('SELECT * FROM learn_progress').all(),
+    env.DB.prepare('SELECT * FROM learn_quiz_attempts ORDER BY created_at ASC').all(),
+    env.DB.prepare('SELECT * FROM learn_certificates').all(),
+  ]);
+  const key = (r) => `${r.user_id}|${r.course_id}`;
+  const assignments = Object.fromEntries((assignmentsRes.results || []).map((r) => [key(r), r]));
+  const progress = Object.fromEntries((progressRes.results || []).map((r) => [key(r), r]));
+  const certs = Object.fromEntries((certsRes.results || []).map((r) => [key(r), r]));
+  const attemptsByKey = {};
+  for (const a of attemptsRes.results || []) {
+    (attemptsByKey[key(a)] = attemptsByKey[key(a)] || []).push(a);
+  }
+  const users = (usersRes.results || []).map((row) => {
+    const pub = publicUser(row);
+    const courses = LEARN_COURSES
+      .filter((c) => assignments[`${row.id}|${c.id}`] || progress[`${row.id}|${c.id}`] || certs[`${row.id}|${c.id}`])
+      .map((c) => {
+        const k = `${row.id}|${c.id}`;
+        const attempts = attemptsByKey[k] || [];
+        const view = publicLearnCourse(c, assignments[k] || null, progress[k], certs[k]);
+        view.attempts = attempts.length;
+        view.best_score = attempts.length ? Math.max(...attempts.map((a) => a.score)) : null;
+        view.last_attempt = attempts.length
+          ? {
+              score: attempts[attempts.length - 1].score,
+              total: attempts[attempts.length - 1].total,
+              passed: attempts[attempts.length - 1].passed === 1,
+              created_at: attempts[attempts.length - 1].created_at,
+            }
+          : null;
+        return view;
+      });
+    return {
+      id: pub.id,
+      username: pub.username,
+      role: pub.role,
+      duty: pub.duty,
+      disabled: pub.disabled,
+      learn_access: row.role === 'admin' || hasPerm(pub.permissions, 'learn', 'access'),
+      courses,
+      certificates: courses.filter((c) => c.certificate).map((c) => ({
+        course_id: c.id, cert_no: c.certificate.cert_no, issued_at: c.certificate.issued_at,
+      })),
+    };
+  });
+  return json({
+    courses: LEARN_COURSES.map((c) => ({
+      id: c.id, course_id: c.id, title_zh: c.title_zh, title_en: c.title_en,
+      duration_seconds: c.duration_seconds,
+    })),
+    users,
+  }, 200, req);
+}
+
+// POST /api/learn/admin/access {user_id, access} — toggle one
+// account's learn.access, preserving every other permission.
+async function handleLearnAdminAccess(req, env, user) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'permissions');
+  const body = await readJson(req);
+  if (typeof body.user_id !== 'string' || typeof body.access !== 'boolean') {
+    throw new HttpError(400, 'invalid_request', 'user_id and boolean access are required');
+  }
+  const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(body.user_id).first();
+  if (!target) throw new HttpError(404, 'not_found', 'unknown user');
+  const perms = parsePermissions(target.permissions, target.role, target.duty || '');
+  perms.learn.access = body.access;
+  await env.DB.prepare('UPDATE users SET permissions = ? WHERE id = ?')
+    .bind(JSON.stringify(perms), target.id).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'learn_access_update',
+    tableName: 'users', rowId: target.id, detail: `${target.username} learn.access=${body.access}`,
+  });
+  const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(target.id).first();
+  return json({
+    user: publicUser(updated),
+    learn_access: updated.role === 'admin' || body.access,
+  }, 200, req);
+}
+
+// POST /api/learn/admin/assignments {user_id, courses:[{course_id,
+// deadline}]} — replaces the user's whole assignment set. Progress
+// and certificates are kept (they are history, not assignment).
+async function handleLearnAdminAssignments(req, env, user) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'permissions');
+  const body = await readJson(req);
+  if (typeof body.user_id !== 'string' || !Array.isArray(body.courses)) {
+    throw new HttpError(400, 'invalid_request', 'user_id and courses array are required');
+  }
+  const target = await env.DB.prepare('SELECT id, username FROM users WHERE id = ?')
+    .bind(body.user_id).first();
+  if (!target) throw new HttpError(404, 'not_found', 'unknown user');
+  const seen = new Set();
+  const rows = [];
+  for (const item of body.courses) {
+    const courseId = item && typeof item.course_id === 'string' ? item.course_id : '';
+    if (!LEARN_COURSE_BY_ID[courseId]) {
+      throw new HttpError(400, 'invalid_request', `unknown course ${courseId || '(empty)'}`);
+    }
+    if (seen.has(courseId)) continue;
+    seen.add(courseId);
+    const deadline = parseLearnDeadline(item.deadline);
+    if (deadline === undefined) {
+      throw new HttpError(400, 'invalid_request', `invalid deadline for ${courseId}`);
+    }
+    rows.push({ course_id: courseId, deadline });
+  }
+  const now = Date.now();
+  await runBatches(env.DB, [
+    env.DB.prepare('DELETE FROM learn_assignments WHERE user_id = ?').bind(target.id),
+    ...rows.map((r) => env.DB.prepare(
+      `INSERT INTO learn_assignments (user_id, course_id, deadline, assigned_by, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).bind(target.id, r.course_id, r.deadline, user.id, now)),
+  ]);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'learn_assignments_update',
+    tableName: 'learn_assignments', rowId: target.id,
+    detail: `${target.username}: ${rows.map((r) => r.course_id).join(',') || '(none)'}`,
+  });
+  return json({ user_id: target.id, assignments: rows }, 200, req);
+}
+
 // ---------- router ----------
 
 export default {
@@ -3634,6 +4548,20 @@ export default {
       }
       if (path === '/api/auth/exchange' && method === 'POST') {
         return await handleExchange(request, env);
+      }
+      // Learning-site video streaming with a short-lived ?vt= token:
+      // a <video> tag cannot send Authorization, so this one path is
+      // let through before authenticate() — but ONLY when vt is
+      // present. Without vt the request falls through to the normal
+      // Bearer check below (401 when unauthenticated). The token is
+      // validated (exists / unexpired / course match) in the handler.
+      const learnVideoTokenMatch = /^\/api\/learn\/video\/([^/]+)$/.exec(path);
+      if (learnVideoTokenMatch && method === 'GET' && url.searchParams.has('vt')) {
+        return await handleLearnVideoToken(
+          request, env,
+          decodeURIComponent(learnVideoTokenMatch[1]),
+          url.searchParams.get('vt') || '',
+        );
       }
 
       // Every other route requires a valid Bearer token.
@@ -3812,6 +4740,46 @@ export default {
         return await handleFileDownload(request, env, user);
       }
 
+      // v13 learning site. Admin routes and the fixed sub-paths are
+      // matched before /api/learn/courses/:id would swallow them
+      // (different prefixes, so order is belt-and-braces).
+      if (path === '/api/learn/courses' && method === 'GET') {
+        return await handleLearnCourses(request, env, user);
+      }
+      const learnCourseMatch = /^\/api\/learn\/courses\/([^/]+)$/.exec(path);
+      if (learnCourseMatch && method === 'GET') {
+        return await handleLearnCourseDetail(request, env, user, decodeURIComponent(learnCourseMatch[1]));
+      }
+      const learnVideoMatch = /^\/api\/learn\/video\/([^/]+)$/.exec(path);
+      if (learnVideoMatch && method === 'GET') {
+        return await handleLearnVideo(request, env, user, decodeURIComponent(learnVideoMatch[1]));
+      }
+      if (path === '/api/learn/progress/heartbeat' && method === 'POST') {
+        return await handleLearnHeartbeat(request, env, user);
+      }
+      if (path === '/api/learn/checkpoint' && method === 'POST') {
+        return await handleLearnCheckpoint(request, env, user);
+      }
+      if (path === '/api/learn/quiz/start' && method === 'POST') {
+        return await handleLearnQuizStart(request, env, user);
+      }
+      if (path === '/api/learn/quiz/submit' && method === 'POST') {
+        return await handleLearnQuizSubmit(request, env, user);
+      }
+      const learnCertMatch = /^\/api\/learn\/certificates\/([^/]+)$/.exec(path);
+      if (learnCertMatch && method === 'GET') {
+        return await handleLearnCertificateVerify(request, env, user, decodeURIComponent(learnCertMatch[1]));
+      }
+      if (path === '/api/learn/admin/overview' && method === 'GET') {
+        return await handleLearnAdminOverview(request, env, user);
+      }
+      if (path === '/api/learn/admin/access' && method === 'POST') {
+        return await handleLearnAdminAccess(request, env, user);
+      }
+      if (path === '/api/learn/admin/assignments' && method === 'POST') {
+        return await handleLearnAdminAssignments(request, env, user);
+      }
+
       throw new HttpError(404, 'not_found');
     } catch (err) {
       return errJson(err, request);
@@ -3861,6 +4829,7 @@ export default {
       await env.DB.batch([
         env.DB.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
         env.DB.prepare('DELETE FROM auth_codes WHERE expires_at <= ?').bind(now),
+        env.DB.prepare('DELETE FROM learn_video_tokens WHERE expires_at <= ?').bind(now),
         env.DB.prepare('DELETE FROM login_attempts WHERE updated_at <= ?').bind(now - day),
         env.DB.prepare('DELETE FROM notifications WHERE read_at IS NOT NULL AND read_at <= ?').bind(now - 180 * day),
         env.DB.prepare('DELETE FROM notifications WHERE read_at IS NULL AND created_at <= ?').bind(now - 365 * day),
