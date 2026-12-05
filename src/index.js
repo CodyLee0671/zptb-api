@@ -2920,8 +2920,13 @@ async function readBulkConfig(db) {
   return config;
 }
 async function handleGetBulkConfig(req, env, user) {
-  if (!hasPerm(user.permissions, 'bulk', 'view')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  // Shared sizes/styles/colours config: readable by anyone who can view
+  // bulk orders, warehouse, procurement or suit (hub Settings edits it,
+  // the other sites read it for their dropdowns).
+  const p = user.permissions;
+  if (!hasPerm(p, 'bulk', 'view') && !hasPerm(p, 'warehouse', 'view') &&
+      !hasPerm(p, 'procurement', 'view') && !hasPerm(p, 'suit', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission to view shared config');
   }
   return json(await readBulkConfig(env.DB), 200, req);
 }

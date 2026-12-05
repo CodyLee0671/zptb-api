@@ -342,7 +342,7 @@ check('config defaults', r.status === 200 &&
   eq(r.data.styles, ['T恤', 'Polo', '校服', '军装', '衬衫', '裤子', '裙子', '外套']) &&
   r.data.colors.length === 12 && r.data.colors.includes('藏青色'), JSON.stringify(r.data));
 r = await call('/api/bulk/config', { token: tNoBulk });
-check('config GET needs bulk.view 403', r.status === 403);
+check('config GET shared: warehouse/procurement/suit view also allowed', r.status === 200);
 r = await call('/api/bulk/config', { method: 'POST', token: tViewOnly, body: { sizes: ['M'] } });
 check('config POST needs bulk.edit 403', r.status === 403);
 r = await call('/api/bulk/config', { method: 'POST', token: tClerkB, body: { sizes: ['2XS', 'XS', 'S', 'M', 'L', 'XL', '2XL', '均码'] } });
