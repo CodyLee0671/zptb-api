@@ -829,7 +829,8 @@ async function evaluateLowStock(db, { excludeUserId = null } = {}) {
     const itemThresholds = await collectItemThresholds(db);
     // Recipients: the configured list (or the duty default), restricted
     // to accounts that still exist and are enabled. The user whose push
-    // triggered this evaluation is never notified about their own push.
+    // triggered this evaluation is included (owner decision 2026-12-05:
+    // the operator's own bell should ring too).
     const enabledRes = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
     const enabled = new Set((enabledRes.results || []).map((r) => r.id));
     const recipients = settings.recipients.filter(
@@ -862,8 +863,7 @@ async function evaluateLowStock(db, { excludeUserId = null } = {}) {
             })) delivered++;
           }
           // Only a delivered notification consumes the episode. No
-          // recipients (or the only recipient pushed it themselves),
-          // or a failed write, leaves notified=0 so a later
+          // recipients, or a failed write, leaves notified=0 so a later
           // evaluation can still alert.
           notified = delivered > 0;
         }
@@ -1642,7 +1642,7 @@ async function handlePush(req, env, user) {
   }
   if (activeChanges.some((c) =>
     c.table === 'warehouse_sessions' || c.table === 'warehouse_checks' || c.table === 'purchase_orders')) {
-    await evaluateLowStock(env.DB, { excludeUserId: user.id });
+    await evaluateLowStock(env.DB, {});
   }
   for (const c of changes) { delete c._serialized; delete c._baseUpdatedAt; }
   return json(

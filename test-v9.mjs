@@ -185,15 +185,18 @@ check('count 100 then stock-out 95 -> cumulative 5 is low, boss notified',
   sqlite.prepare("SELECT COUNT(*) n FROM notifications WHERE user_id=? AND type='low_stock'").get(boss.id).n >= 1);
 const alert = sqlite.prepare('SELECT * FROM low_stock_alerts WHERE code=?').get('FG-LS-001');
 check('alert quantity is cumulative 5, notified=1', alert && alert.quantity === 5 && alert.notified === 1, JSON.stringify(alert));
-// sole recipient is the pusher: episode must not be consumed
+// sole recipient is the pusher: pusher is notified too (2026-12-05)
 await call('/api/settings', { method: 'POST', token: tCody, body: { low_stock_recipients: [clerk.id] } });
 r = await push(tClerk, [{ table: 'warehouse_sessions', id: 'ls2-base', data: { date: '2026-12-01', items: [item('FG-LS-002', 3)] } }]);
 const alert2 = sqlite.prepare('SELECT * FROM low_stock_alerts WHERE code=?').get('FG-LS-002');
-check('sole recipient = pusher: notified stays 0', alert2 && alert2.notified === 0, JSON.stringify(alert2));
+check('sole recipient = pusher: pusher notified, notified=1',
+  alert2 && alert2.notified === 1 &&
+  sqlite.prepare("SELECT COUNT(*) n FROM notifications WHERE user_id=? AND type='low_stock'").get(clerk.id).n >= 1,
+  JSON.stringify(alert2));
 await call('/api/settings', { method: 'POST', token: tCody, body: { low_stock_recipients: [boss.id, caigou.id] } });
 r = await push(tClerk2, [{ table: 'warehouse_sessions', id: 'ls2-touch', data: { date: '2026-12-03', items: [item('FG-LS-003', 50)] } }]);
 const alert2b = sqlite.prepare('SELECT * FROM low_stock_alerts WHERE code=?').get('FG-LS-002');
-check('later evaluation delivers and marks notified', alert2b && alert2b.notified === 1, JSON.stringify(alert2b));
+check('notified stays 1 on later evaluation (no duplicate episode)', alert2b && alert2b.notified === 1, JSON.stringify(alert2b));
 
 console.log('== 3. record-type permissions ==');
 r = await push(tNoIn, [{ table: 'warehouse_sessions', id: 'tp-in', data: { source: 'stockin', items: [item('FG-TP-001', 5)] } }]);

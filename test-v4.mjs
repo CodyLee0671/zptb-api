@@ -311,7 +311,7 @@ check('push session S2 by procurement 200', r.status === 200, JSON.stringify(r.d
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('boss got FG-PO-001 too (now 3)', nBoss.length === 3 && hasBody(nBoss, 'FG-PO-001'), `got ${nBoss.length}`);
-check('uploader (procurement, a recipient) was NOT notified', nCaigou.length === 2, `got ${nCaigou.length}`);
+check('uploader (procurement, a recipient) WAS notified too (2026-12-05)', nCaigou.length === 3, `got ${nCaigou.length}`);
 
 console.log('== (d) no duplicate on repeat push while still low ==');
 r = await call('/api/sync/push', {
@@ -337,7 +337,7 @@ check('repeat push 200', r.status === 200, JSON.stringify(r.data));
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('boss still 3 after repeat low push', nBoss.length === 3, `got ${nBoss.length}`);
-check('procurement still 2 after repeat low push', nCaigou.length === 2, `got ${nCaigou.length}`);
+check('procurement still 3 after repeat low push', nCaigou.length === 3, `got ${nCaigou.length}`);
 
 console.log('== (e) recovery then second drop re-notifies ==');
 r = await call('/api/sync/push', {
@@ -385,7 +385,7 @@ check('second drop push 200', r.status === 200, JSON.stringify(r.data));
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('boss re-notified after recovery + second drop (now 4)', nBoss.length === 4, `got ${nBoss.length}`);
-check('procurement re-notified too (now 3)', nCaigou.length === 3, `got ${nCaigou.length}`);
+check('procurement re-notified too (now 4)', nCaigou.length === 4, `got ${nCaigou.length}`);
 
 console.log('== (f) PO per-item threshold ==');
 const p1 = randomUUID();
@@ -424,7 +424,7 @@ nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('qty 15 below PO threshold 20 notifies (boss now 5)', nBoss.length === 5 && hasBody(nBoss, 'FG-TS-009'), `got ${nBoss.length}`);
 check('notice body shows PO threshold 20', hasBody(nBoss, '20'));
-check('procurement got it too (now 4)', nCaigou.length === 4, `got ${nCaigou.length}`);
+check('procurement got it too (now 5)', nCaigou.length === 5, `got ${nCaigou.length}`);
 
 console.log('== (g) settings POST triggers evaluation ==');
 const s4 = randomUUID();
@@ -449,7 +449,7 @@ check('POST threshold 50 200', r.status === 200 && r.data.low_stock_threshold ==
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('raising threshold to 50 notifies for FG-TS-010 (boss now 6)', nBoss.length === 6 && hasBody(nBoss, 'FG-TS-010'), `got ${nBoss.length}`);
-check('procurement got it too (now 5)', nCaigou.length === 5, `got ${nCaigou.length}`);
+check('procurement got it too (now 6)', nCaigou.length === 6, `got ${nCaigou.length}`);
 r = await call('/api/settings', { method: 'POST', token: tCody, body: { low_stock_threshold: 10 } });
 check('POST threshold back to 10 200', r.status === 200 && r.data.low_stock_threshold === 10, JSON.stringify(r.data));
 nBoss = await lowNotifs(tBoss);
@@ -511,14 +511,14 @@ nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('qty 20 below check-record threshold 25 notifies (boss now 7)', nBoss.length === 7 && hasBody(nBoss, 'FG-TS-012'), `got ${nBoss.length}`);
 check('notice body shows threshold 25', hasBody(nBoss, '25'));
-check('procurement got it too (now 6)', nCaigou.length === 6, `got ${nCaigou.length}`);
+check('procurement got it too (now 7)', nCaigou.length === 7, `got ${nCaigou.length}`);
 
 console.log('== (j) explicit recipient list is respected ==');
 r = await call('/api/settings', { method: 'POST', token: tCody, body: { low_stock_recipients: [boss.id] } });
 check('POST recipients [boss] 200', r.status === 200 && sameIdSet(r.data.low_stock_recipients, [boss.id]), JSON.stringify(r.data));
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
-check('no new notices from the settings change itself', nBoss.length === 7 && nCaigou.length === 6, `boss ${nBoss.length}, caigou ${nCaigou.length}`);
+check('no new notices from the settings change itself', nBoss.length === 7 && nCaigou.length === 7, `boss ${nBoss.length}, caigou ${nCaigou.length}`);
 const s7 = randomUUID();
 r = await call('/api/sync/push', {
   method: 'POST',
@@ -537,7 +537,7 @@ check('push session with FG-TS-013 qty 1 200', r.status === 200, JSON.stringify(
 nBoss = await lowNotifs(tBoss);
 nCaigou = await lowNotifs(tCaigou);
 check('only the boss was notified (boss now 8)', nBoss.length === 8 && hasBody(nBoss, 'FG-TS-013'), `got ${nBoss.length}`);
-check('procurement got nothing new (still 6)', nCaigou.length === 6, `got ${nCaigou.length}`);
+check('procurement got nothing new (still 7)', nCaigou.length === 7, `got ${nCaigou.length}`);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {
