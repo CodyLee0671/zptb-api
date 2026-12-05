@@ -1053,6 +1053,16 @@ async function handlePoStockIn(req, env, user) {
   if (!poId || poId.length > 128) throw new HttpError(400, 'invalid_request');
   const sessionId =
     typeof body.session_id === 'string' && body.session_id ? body.session_id : null;
+  // A PO row that exists as a tombstone was deleted or cleared. A stale
+  // phone must not be able to stock it in again and recreate warehouse
+  // stock from it. (No row at all is still allowed: Excel-imported POs
+  // may not have been pushed yet.)
+  const poRow = await env.DB.prepare(
+    'SELECT deleted FROM purchase_orders WHERE id = ?',
+  )
+    .bind(poId)
+    .first();
+  if (poRow && poRow.deleted === 1) throw new HttpError(404, 'row_not_found');
   const existing = await env.DB.prepare(
     'SELECT po_id, stocked_in_at, stocked_in_by FROM po_stocked_in WHERE po_id = ?',
   )
@@ -1230,28 +1240,55 @@ async function handlePush(req, env, user) {
     }
     if (!TABLE_PERMS[c.table]) throw new HttpError(400, 'unknown_table');
   }
-  // New-vs-existing, decided per row: one SELECT per table for the
-  // non-deleted changes, so an update of an existing row needs the
-  // edit permission while a brand-new row needs the create/add/check
-  // permission.
+  // New-vs-existing, decided per row: one SELECT per table for every
+  // change, so an update of an existing row needs the edit permission
+  // while a brand-new row needs the create/add/check permission. The
+  // deleted flag matters too: a tombstoned row (deleted through the
+  // approval flow, or wiped by an admin clear) must never be
+  // resurrected by a stale phone re-pushing its local copy. Such
+  // changes are skipped (and reported in skipped_deleted) instead of
+  // failing the whole push, so the phone's other new data still syncs
+  // and its next pull receives the tombstone and drops the local row.
   const idsByTable = {};
   for (const c of changes) {
-    if (c.deleted === 1 || c.deleted === true) continue;
     (idsByTable[c.table] ||= []).push(c.id);
   }
   const existingByTable = {};
   for (const [table, ids] of Object.entries(idsByTable)) {
     const placeholders = ids.map(() => '?').join(',');
-    const res = await env.DB.prepare(`SELECT id FROM ${table} WHERE id IN (${placeholders})`)
+    const res = await env.DB.prepare(
+      `SELECT id, deleted FROM ${table} WHERE id IN (${placeholders})`,
+    )
       .bind(...ids)
       .all();
-    existingByTable[table] = new Set((res.results || []).map((r) => r.id));
+    existingByTable[table] = new Map(
+      (res.results || []).map((r) => [r.id, r.deleted === 1]),
+    );
   }
-  // Permission check first, for ALL changes: a single forbidden change
-  // fails the whole push so the client can fix it and retry cleanly.
-  // Deletes no longer go through sync at all (non-admins get 403);
-  // deletion goes through delete-requests instead.
+  const activeChanges = [];
+  const skippedDeleted = [];
+  const deletedState = new Map();
   for (const c of changes) {
+    const key = c.table + ':' + c.id;
+    if (!deletedState.has(key)) {
+      deletedState.set(
+        key,
+        !!(existingByTable[c.table] && existingByTable[c.table].get(c.id)),
+      );
+    }
+    const isDelete = c.deleted === 1 || c.deleted === true;
+    if (deletedState.get(key) && !isDelete) {
+      skippedDeleted.push({ table: c.table, id: c.id });
+      continue;
+    }
+    activeChanges.push(c);
+    deletedState.set(key, isDelete);
+  }
+  // Permission check first, for ALL active changes: a single forbidden
+  // change fails the whole push so the client can fix it and retry
+  // cleanly. Deletes no longer go through sync at all (non-admins get
+  // 403); deletion goes through delete-requests instead.
+  for (const c of activeChanges) {
     const isDelete = c.deleted === 1 || c.deleted === true;
     if (isDelete) {
       if (user.role !== 'admin') {
@@ -1295,11 +1332,11 @@ async function handlePush(req, env, user) {
   // in that case the push proceeds exactly as v4 did.
   let renamedCodes = [];
   try {
-    renamedCodes = await reconcileWarehouseCodes(env.DB, changes);
+    renamedCodes = await reconcileWarehouseCodes(env.DB, activeChanges);
   } catch {
     renamedCodes = [];
   }
-  const stmts = changes.map((c) =>
+  const stmts = activeChanges.map((c) =>
     env.DB.prepare(
       `INSERT INTO ${c.table} (id, data, updated_at, deleted, updated_by) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
@@ -1322,7 +1359,7 @@ async function handlePush(req, env, user) {
   // Audit log, one entry per change. Best-effort: a logging failure
   // must not fail an already-applied push.
   try {
-    const auditStmts = changes.map((c) =>
+    const auditStmts = activeChanges.map((c) =>
       env.DB.prepare(
         'INSERT INTO audit_log (id, user_id, username, action, table_name, row_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       ).bind(
@@ -1347,7 +1384,7 @@ async function handlePush(req, env, user) {
   // to an existing PO and deletes never notify. Notifications are
   // best-effort and never fail the push.
   const seenPOIds = new Set();
-  for (const c of changes) {
+  for (const c of activeChanges) {
     if (c.table !== 'purchase_orders') continue;
     if (c.deleted === 1 || c.deleted === true) continue;
     if (seenPOIds.has(c.id)) continue;
@@ -1360,7 +1397,7 @@ async function handlePush(req, env, user) {
   // re-check every code. Best-effort; never fails the push. The user
   // whose push this is never gets notified about their own push.
   if (
-    changes.some(
+    activeChanges.some(
       (c) =>
         c.table === 'warehouse_sessions' ||
         c.table === 'warehouse_checks' ||
@@ -1369,7 +1406,41 @@ async function handlePush(req, env, user) {
   ) {
     await evaluateLowStock(env.DB, { excludeUserId: user.id });
   }
-  return json({ ok: true, server_time: now, applied: changes.length, renamed_codes: renamedCodes }, 200, req);
+  return json(
+    {
+      ok: true,
+      server_time: now,
+      applied: activeChanges.length,
+      skipped_deleted: skippedDeleted,
+      renamed_codes: renamedCodes,
+    },
+    200,
+    req,
+  );
+}
+
+// Admin clears stamp a per-scope epoch in settings. Pull returns the
+// epochs so a phone can drop local-only records from before a clear
+// even when those records never reached the server (and therefore
+// have no tombstone row to pull). Missing settings table / keys just
+// means no clear has been recorded yet.
+async function readClearEpochs(db) {
+  const epochs = {};
+  try {
+    const res = await db
+      .prepare(
+        "SELECT key, value FROM settings WHERE key IN ('clear_epoch_warehouse', 'clear_epoch_suit', 'clear_epoch_procurement')",
+      )
+      .all();
+    for (const r of res.results || []) {
+      const scope = String(r.key).replace('clear_epoch_', '');
+      const value = Number.parseInt(r.value, 10);
+      if (Number.isFinite(value) && value > 0) epochs[scope] = value;
+    }
+  } catch {
+    // ignore: epochs are an aid to clients, never a reason to fail pull
+  }
+  return epochs;
 }
 
 async function handlePull(req, env, user) {
@@ -1379,8 +1450,11 @@ async function handlePull(req, env, user) {
   for (const table of Object.keys(TABLE_PERMS)) {
     const [section, key] = TABLE_PERMS[table].view;
     if (!hasPerm(user.permissions, section, key)) continue; // no view: table is hidden
+    // >=, not >: a tombstone stamped in the same millisecond as the
+    // client's watermark must not be skipped forever. Re-delivering
+    // the boundary rows is harmless because clients merge by id.
     const res = await env.DB.prepare(
-      `SELECT id, data, updated_at, deleted, updated_by FROM ${table} WHERE updated_at > ? ORDER BY updated_at ASC`,
+      `SELECT id, data, updated_at, deleted, updated_by FROM ${table} WHERE updated_at >= ? ORDER BY updated_at ASC`,
     )
       .bind(since)
       .all();
@@ -1414,7 +1488,11 @@ async function handlePull(req, env, user) {
     }
   }
   rows.sort((a, b) => a.updated_at - b.updated_at);
-  return json({ rows, server_time: Date.now() }, 200, req);
+  return json(
+    { rows, server_time: Date.now(), clear_epochs: await readClearEpochs(env.DB) },
+    200,
+    req,
+  );
 }
 
 async function handlePhotoUpload(req, env, user) {
@@ -2096,6 +2174,25 @@ const CLEAR_SCOPE_TABLES = {
   suit: ['suit_orders'],
   procurement: ['purchase_orders'],
 };
+const ALL_BUSINESS_TABLES = [
+  'warehouse_sessions',
+  'warehouse_checks',
+  'suit_orders',
+  'purchase_orders',
+];
+
+// Best-effort delete for tables that only exist after a later
+// migration (notifications / edit_requests / codes / ...). Returns
+// the number of rows removed, or null when the table is absent, so
+// the clear response only reports tables that were really purged.
+async function deleteRows(db, sql, params = []) {
+  try {
+    const result = await db.prepare(sql).bind(...params).run();
+    return result && result.meta ? result.meta.changes : 0;
+  } catch {
+    return null;
+  }
+}
 
 async function handleAdminClear(req, env, user) {
   requireAdmin(user);
@@ -2106,10 +2203,7 @@ async function handleAdminClear(req, env, user) {
     throw new HttpError(400, 'invalid_request');
   }
   if (body.confirm !== true) throw new HttpError(400, 'confirm_required');
-  const tables =
-    scope === 'all'
-      ? ['warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders']
-      : CLEAR_SCOPE_TABLES[scope];
+  const tables = scope === 'all' ? ALL_BUSINESS_TABLES : CLEAR_SCOPE_TABLES[scope];
   const now = Date.now();
   const cleared = {};
   const photoKeys = new Set();
@@ -2119,42 +2213,107 @@ async function handleAdminClear(req, env, user) {
     for (const r of rowsRes.results || []) {
       collectPhotoKeys(r.data, photoKeys);
     }
+    // Tombstone every row in scope — count sheets, stock-in and
+    // stock-out history rows, check records, orders, all of them —
+    // and scrub the stored JSON payload. The tombstone keeps only
+    // id / table / deleted / updated_at, which is everything a phone
+    // needs to drop its local copy on the next pull; the business
+    // data itself no longer sits in the database after a clear.
+    // (Scrubbing a purchase order also drops its visible_to list, so
+    // the tombstone is delivered to every procurement viewer,
+    // including anyone the PO was restricted to.)
     const result = await env.DB.prepare(
-      `UPDATE ${table} SET deleted = 1, updated_at = ?, updated_by = ?`,
+      `UPDATE ${table} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?`,
     )
       .bind(now, user.id)
       .run();
     cleared[table] = result && result.meta ? result.meta.changes : 0;
   }
-  // v4: clearing warehouse data ends every low-stock episode, so the
-  // alert state goes with it — otherwise the next push could silently
-  // skip a notification for a code that is still low.
+  const record = (name, count) => {
+    if (count !== null) cleared[name] = count;
+  };
+  // Derived state goes with the data it was derived from:
+  // - low-stock alert episodes and the warehouse code registry are
+  //   warehouse state (a fresh warehouse may re-issue codes, and the
+  //   next push must not silently skip a low-stock notification);
+  // - PO stock-in flags go with a warehouse or procurement clear
+  //   (the stock is gone, or the POs are gone — either way the flags
+  //   no longer describe anything real).
+  // Clearing only the suit scope touches none of these. The low-stock
+  // settings themselves (threshold / recipients) are admin
+  // configuration, not business data, and are kept.
   if (scope === 'all' || scope === 'warehouse') {
-    try {
-      await env.DB.prepare('DELETE FROM low_stock_alerts').run();
-    } catch {
-      // ignore: the clear itself already succeeded
-    }
-  }
-  // v5: the code registry is derived from warehouse sessions, so it
-  // goes with a warehouse clear (a fresh warehouse may re-issue
-  // codes); the PO stock-in flags go with a warehouse or procurement
-  // clear (the stock is gone, or the POs are gone — either way the
-  // flags no longer describe anything real). Clearing only the suit
-  // scope touches neither.
-  if (scope === 'all' || scope === 'warehouse') {
-    try {
-      await env.DB.prepare('DELETE FROM codes').run();
-    } catch {
-      // ignore: the clear itself already succeeded
-    }
+    record('low_stock_alerts', await deleteRows(env.DB, 'DELETE FROM low_stock_alerts'));
+    record('codes', await deleteRows(env.DB, 'DELETE FROM codes'));
   }
   if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
-    try {
-      await env.DB.prepare('DELETE FROM po_stocked_in').run();
-    } catch {
-      // ignore: the clear itself already succeeded
-    }
+    record('po_stocked_in', await deleteRows(env.DB, 'DELETE FROM po_stocked_in'));
+  }
+  // Approval queues for the cleared data: pending or decided, they
+  // describe rows that no longer exist, so they go too. Edit
+  // requests only ever concern warehouse data.
+  if (scope === 'all') {
+    record('delete_requests', await deleteRows(env.DB, 'DELETE FROM delete_requests'));
+  } else {
+    const placeholders = tables.map(() => '?').join(',');
+    record(
+      'delete_requests',
+      await deleteRows(
+        env.DB,
+        `DELETE FROM delete_requests WHERE table_name IN (${placeholders})`,
+        tables,
+      ),
+    );
+  }
+  if (scope === 'all' || scope === 'warehouse') {
+    record('edit_requests', await deleteRows(env.DB, 'DELETE FROM edit_requests'));
+  }
+  // Bell notifications about the cleared data. Delete-request
+  // notifications carry no table column, so they are matched on the
+  // generated body text ("<user> 申请删除<表名>的一行数据...").
+  // po_new notifications belong to procurement even though their
+  // link opens the warehouse domestic-check page, so a warehouse
+  // clear leaves them alone.
+  const notificationSql = {
+    all:
+      "DELETE FROM notifications WHERE type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock')",
+    warehouse:
+      "DELETE FROM notifications WHERE type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
+    suit:
+      "DELETE FROM notifications WHERE link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
+    procurement:
+      "DELETE FROM notifications WHERE type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
+  };
+  record('notifications', await deleteRows(env.DB, notificationSql[scope]));
+  // Operation records (audit log) for the cleared scope go too —
+  // pushes, delete/edit requests and decisions, PO stock-ins and
+  // low-stock settings changes for warehouse data, plus earlier
+  // clear entries for this scope (or for 'all'). Account records
+  // (user_create / user_patch) are not business data and stay. The
+  // one entry written below for THIS clear is kept on purpose: a
+  // destructive admin action must leave a record of who did it and
+  // how much was removed.
+  const auditSql = {
+    all:
+      "DELETE FROM audit_log WHERE table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'clear')",
+    warehouse:
+      "DELETE FROM audit_log WHERE table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
+    suit:
+      "DELETE FROM audit_log WHERE table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
+    procurement:
+      "DELETE FROM audit_log WHERE table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
+  };
+  record('audit_log', await deleteRows(env.DB, auditSql[scope]));
+  // Stamp the clear epoch(s) pull hands to phones (see
+  // readClearEpochs), so local-only records from before the clear
+  // can be dropped on devices too.
+  const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement'] : [scope];
+  for (const epochScope of epochScopes) {
+    await deleteRows(
+      env.DB,
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      ['clear_epoch_' + epochScope, String(now), now],
+    );
   }
   // Best-effort R2 cleanup: failures never fail the clear.
   for (const key of photoKeys) {
@@ -2172,7 +2331,7 @@ async function handleAdminClear(req, env, user) {
     rowId: null,
     detail: scope + ':' + JSON.stringify(cleared),
   });
-  return json({ cleared }, 200, req);
+  return json({ ok: true, scope, cleared_at: now, cleared }, 200, req);
 }
 
 async function handleAdminBackup(req, env, user) {

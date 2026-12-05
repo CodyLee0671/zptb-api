@@ -557,12 +557,27 @@ pull 时过滤：采购单只有在 `visible_to` 包含 `"*"`、或包含请求�
 - `confirm` 必须传 `true`，否则返回 400 `confirm_required`；
   `scope` 非法返回 400 `invalid_request`。
 - 执行效果：把范围内所有行的 `deleted` 置为 1（同时更新
-  `updated_at` / `updated_by`），下次 pull 各设备收到墓碑行、
-  删掉本地行。返回 `{cleared: {<表名>: <行数>}}`（每张表的行数）。
+  `updated_at` / `updated_by`），并把存的 JSON 内容抹成 `{}`——
+  盘点表、入库/出库记录、查货记录、订单全在内。下次 pull 各设备
+  收到墓碑行（只剩 id / 表名 / `deleted` / `updated_at`，足够删
+  本地行），业务数据本身不再留在库里。返回
+  `{ok:true, scope, cleared_at, cleared:{<表名>: <行数>}}`，
+  `cleared` 里除了业务表，还报这次连带清掉的各表行数。
+- **连带清掉相关记录**：范围内业务的删除申请、修改数据申请
+  （仅仓储）、小铃铛通知、操作记录，以及派生状态（低库存提醒
+  状态、货号注册表、采购单已入库标记，按范围）一并清掉，给一个
+  干净的开始。采购和西装范围同理，只清各自相关的。
+- **保留的**：账号（`users` / `sessions` / `auth_codes`）永远不
+  动，账号类操作记录（建号 / 改号）和低库存设置（阈值 / 通知
+  人，属管理员配置）也保留。本次清空本身会记一条操作记录
+  （谁清的、清了多少）——破坏性操作必须留痕，这是清空后操作
+  记录里唯一剩下的一条业务相关记录。
+- **防复活**：已打墓碑的行，旧手机再把本地副本 push 上来会被
+  服务端跳过（响应 `skipped_deleted` 列出），不会复活；同批的
+  新数据照常同步。清空还会按范围记一个清空时间点，pull 响应
+  带 `clear_epochs`，手机可据此删掉清空前没上传过的本地记录。
 - R2 照片尽力清理：服务端从被清空的行里找出 `photos/` 开头的
   key 并删除，失败不影响清空结果（个别孤儿照片可能残留）。
-- **只清业务数据**：永远不动 `users`、`sessions`、`auth_codes`、
-  `delete_requests`、`audit_log`。清空本身会记进操作记录。
 
 ## 操作记录（audit log，操作记录）
 
@@ -813,8 +828,8 @@ CORS：允许
 | `GET /api/users` | 登录 | → `{users:[{id,username,duty,role}]}`，只含未停用账号，按用户名排序；绝不含密码哈希和盐，供采购选采购单可见人、所有人看账号列表用 |
 | `POST /api/auth/code` | 登录 | → `{code, expires_at}`；5 分钟有效，一次性，每人同时只留一个 |
 | `POST /api/auth/exchange` | 无（凭 code） | `{code}` → `{token, user}`；code 用过/过期返回 401 |
-| `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied, renamed_codes}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推；`renamed_codes` 是本次被服务端改号的货（`[{old_code, new_code, item_key}]`，没改号时是 `[]`，见“采购单已入库标记与货号注册表”） |
-| `GET /api/sync/pull?since=<ms>` | 按 view 权限过滤各表，采购单再按 `visible_to` 过滤 | → `{rows:[{table,id,data,updated_at,deleted,updated_by}], server_time}`；含 `deleted=1` 的墓碑行，客户端据此删本地行 |
+| `POST /api/sync/push` | 按行校验（见“权限模型”一节） | `{changes:[{table,id,data,deleted}]}` → `{ok:true, server_time, applied, skipped_deleted, renamed_codes}`；服务端统一打 `updated_at`；超过 50 条自动分块；`deleted=1` 只有 admin 能推；已打墓碑的行被旧手机重推会被跳过并列进 `skipped_deleted:[{table,id}]`，不会复活；`renamed_codes` 是本次被服务端改号的货（`[{old_code, new_code, item_key}]`，没改号时是 `[]`，见“采购单已入库标记与货号注册表”） |
+| `GET /api/sync/pull?since=<ms>` | 按 view 权限过滤各表，采购单再按 `visible_to` 过滤 | → `{rows:[{table,id,data,updated_at,deleted,updated_by}], server_time, clear_epochs}`；含 `deleted=1` 的墓碑行，客户端据此删本地行；`updated_at >= since`（边界行可能重复下发，按 id 合并即可）；`clear_epochs` 是各范围最近一次一键清空的时间点，客户端据此删清空前的本地记录 |
 | `POST /api/photos` | 对应站的 `add`/`create` 或 `edit` 任一 | 请求头 `X-Photo-Site: warehouse\|suit\|procurement`、`X-Photo-Id: <客户端UUID>`，body 是图片字节 → `{key}`；key 形如 `photos/<photoId>/<时间戳>.jpg` |
 | `GET /api/photos/<key>?site=<站名>` | 对应站的 `view` | → 图片字节（`image/jpeg`），没有返回 404 |
 | `POST /api/delete-requests` | 登录（任何用户） | `{table, row_id, reason?}` → `201 {request}`；重复申请 400 `request_pending`，行不存在/已删 404 `row_not_found` |
@@ -829,13 +844,13 @@ CORS：允许
 | `GET /api/admin/users` | admin | → `{users:[{id,username,role,duty,disabled,permissions,created_at}]}`，绝不含密码哈希 |
 | `PATCH /api/admin/users/:id` | admin | `{role?,duty?,permissions?,disabled?,password?}` → `{user}`；改角色不给 permissions 时按新角色重置为默认值；最后一个管理员不能停用/降级，管理员不能停用/降级自己（400 `last_admin` / `cannot_change_self`）；停用会立刻删掉该用户全部会话 |
 | `GET /api/admin/audit-log?limit=100&offset=0` | admin | → `{entries:[...], total}`，最新在前；`limit` 限制在 1–200 |
-| `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{cleared:{<表名>:<行数>}}`；缺 `confirm:true` 返回 400 `confirm_required` |
+| `POST /api/admin/clear` | admin + `admin.clear` | `{scope:'all'\|'warehouse'\|'suit'\|'procurement', confirm:true}` → `{ok:true, scope, cleared_at, cleared:{<表名>:<行数>}}`；业务行打墓碑并抹掉 JSON 内容，相关申请 / 通知 / 操作记录 / 派生状态一并清（见“一键清空”）；缺 `confirm:true` 返回 400 `confirm_required` |
 | `GET /api/admin/backup` | admin | → `{exported_at, tables:{users, warehouse_sessions, warehouse_checks, suit_orders, purchase_orders, delete_requests, edit_requests, audit_log, settings, low_stock_alerts, po_stocked_in, codes}}`；用户不含密码哈希和盐 |
 | `GET /api/notifications?limit=50&offset=0` | 登录 | → `{notifications:[{id,type,title,body,link,created_at,read_at}], unread_count}`，最新在前；只返回自己的通知；`limit` 限制在 1–100 |
 | `POST /api/notifications/read` | 登录 | `{ids:[...]}` 或 `{all:true}` → `{read: <标为已读的条数>}`；只能标自己的通知为已读，别人的 id 传了也标不上 |
 | `GET /api/settings` | 登录 | → `{low_stock_threshold, low_stock_recipients, low_stock_recipients_default}`；没设过时阈值 10，通知人默认老板 + 采购（见“低库存提醒”） |
 | `POST /api/settings` | admin | `{low_stock_threshold?, low_stock_recipients?}`（只传要改的键）→ 改完后的有效设置（和 GET 同形）；阈值须是非负整数（≤1000000），通知人须是已存在的用户 id；改完立即重算低库存 |
-| `POST /api/po-stock-in` | `warehouse.inbound` | `{po_id, session_id?}` → `200 {ok:true, stocked_in_at, stocked_in_by}`；同一张单第二次入库返回 409 `{error:'already_stocked_in', stocked_in_at, stocked_in_by}`（第一次入库的日期和查货人）；`po_id` 为空/不是字符串返回 400 `invalid_request` |
+| `POST /api/po-stock-in` | `warehouse.inbound` | `{po_id, session_id?}` → `200 {ok:true, stocked_in_at, stocked_in_by}`；同一张单第二次入库返回 409 `{error:'already_stocked_in', stocked_in_at, stocked_in_by}`（第一次入库的日期和查货人）；采购单已被删除/清空返回 404 `row_not_found`；`po_id` 为空/不是字符串返回 400 `invalid_request` |
 | `GET /api/po-stock-in` | `warehouse.view` | → `{stocked_in:[{po_id, stocked_in_at, stocked_in_by}]}`，按入库时间排序；供客户端登录后刷新本地已入库标记 |
 
 ## 文件
