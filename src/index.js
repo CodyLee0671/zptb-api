@@ -209,10 +209,10 @@ function defaultPermissions(role) {
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
       bulk: { view: true, create: true, edit: true, approve: true, export: true },
-      // v13 learning site: admins always have access (the learn
-      // handlers also let role admin through regardless of a stored
-      // false, same as the other admin gates).
-      learn: { access: true },
+      // v13 learning site: admins always have access and course
+      // settings (the learn handlers also let role admin through
+      // regardless of a stored false, same as the other admin gates).
+      learn: { access: true, manage: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -230,11 +230,13 @@ function defaultPermissions(role) {
     // stored JSON has no bulk key at all), and new accounts are
     // stored complete, so an omitted bulk section stays off.
     bulk: { view: false, create: false, edit: false, approve: false, export: false },
-    // v13: learning access is opt-in per account (admins tick it in
-    // the hub / POST /api/learn/admin/access). No duty preset grants
-    // it, and accounts stored before v13 have no learn key, which
-    // parses to false here — never auto-completed into access.
-    learn: { access: false },
+    // v13: learning access and course settings are opt-in per
+    // account (admins tick them in the hub / POST
+    // /api/learn/admin/access). No duty preset grants either, and
+    // accounts stored before v13 have no learn key (or no manage
+    // sub-key), which parses to false here — never auto-completed
+    // into access or course settings.
+    learn: { access: false, manage: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -288,6 +290,23 @@ function completePermissions(role, input) {
 }
 function hasPerm(perms, section, key) {
   return !!(perms && perms[section] && perms[section][key] === true);
+}
+// Permission-save payloads: when a learn section is supplied, its
+// known switches must be booleans. normalizePermissions would
+// otherwise silently ignore a malformed learn.manage (e.g. the
+// string "true") and the caller would believe it was saved.
+function validateLearnPermInput(permissions) {
+  if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return;
+  if (permissions.learn === undefined) return;
+  const learn = permissions.learn;
+  if (!learn || typeof learn !== 'object' || Array.isArray(learn)) {
+    throw new HttpError(400, 'invalid_request', 'permissions.learn must be an object');
+  }
+  for (const key of ['access', 'manage']) {
+    if (learn[key] !== undefined && typeof learn[key] !== 'boolean') {
+      throw new HttpError(400, 'invalid_request', `permissions.learn.${key} must be a boolean`);
+    }
+  }
 }
 function parsePermissions(raw, role, duty = '') {
   let parsed = null;
@@ -2003,6 +2022,7 @@ async function handleAdminCreateUser(req, env, user) {
   requireAdminPerm(user, 'users');
   const body = await readJson(req);
   if (body.permissions !== undefined) requireAdminPerm(user, 'permissions');
+  validateLearnPermInput(body.permissions);
   const username = typeof body.username === 'string' ? body.username.trim() : '';
   const password = body.password;
   const role = body.role === 'admin' ? 'admin' : 'staff';
@@ -2054,6 +2074,7 @@ async function handleAdminPatchUser(req, env, user, targetId) {
   requireAdminPerm(user, 'users');
   const body = await readJson(req);
   if (body.permissions !== undefined || body.role !== undefined) requireAdminPerm(user, 'permissions');
+  validateLearnPermInput(body.permissions);
   const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
   if (!target) throw new HttpError(404, 'not_found');
 
@@ -3875,6 +3896,22 @@ function requireLearn(user) {
     throw new HttpError(403, 'forbidden', 'missing permission learn.access');
   }
 }
+// Course settings （课程设置）: admins, or staff holding learn.manage.
+// A learn.manage holder may toggle other accounts' learn.access and
+// assign courses/deadlines, but granting or revoking learn.manage
+// itself stays admin-only (enforced in handleLearnAdminAccess), so
+// course managers cannot mint more course managers.
+function requireLearnManage(user, adminNeedsPermissions = true) {
+  if (user.role === 'admin') {
+    // Writes keep the historical admin.permissions gate; the
+    // read-only overview was open to any admin and stays that way.
+    if (adminNeedsPermissions) requireAdminPerm(user, 'permissions');
+    return;
+  }
+  if (!hasPerm(user.permissions, 'learn', 'manage')) {
+    throw new HttpError(403, 'forbidden', 'missing permission learn.manage');
+  }
+}
 function learnCourseOr404(courseId) {
   const course = LEARN_COURSE_BY_ID[courseId];
   if (!course) throw new HttpError(404, 'not_found', 'unknown course');
@@ -4400,10 +4437,11 @@ async function handleLearnCertificateVerify(req, env, user, certNo) {
   }, 200, req);
 }
 
-// GET /api/learn/admin/overview — every account's learn access,
-// assignments, progress, quiz results and certificates.
+// GET /api/learn/admin/overview — every account's learn access and
+// course-settings flag, assignments, progress, quiz results and
+// certificates. Admins and learn.manage holders.
 async function handleLearnAdminOverview(req, env, user) {
-  requireAdmin(user);
+  requireLearnManage(user, false);
   await checkLearnDeadlines(env.DB);
   const usersRes = await env.DB.prepare(
     'SELECT id, username, role, duty, permissions, disabled, created_at FROM users ORDER BY created_at ASC',
@@ -4449,6 +4487,7 @@ async function handleLearnAdminOverview(req, env, user) {
       duty: pub.duty,
       disabled: pub.disabled,
       learn_access: row.role === 'admin' || hasPerm(pub.permissions, 'learn', 'access'),
+      learn_manage: row.role === 'admin' || hasPerm(pub.permissions, 'learn', 'manage'),
       courses,
       certificates: courses.filter((c) => c.certificate).map((c) => ({
         course_id: c.id, cert_no: c.certificate.cert_no, issued_at: c.certificate.issued_at,
@@ -4464,29 +4503,47 @@ async function handleLearnAdminOverview(req, env, user) {
   }, 200, req);
 }
 
-// POST /api/learn/admin/access {user_id, access} — toggle one
-// account's learn.access, preserving every other permission.
+// POST /api/learn/admin/access {user_id, access?, manage?} — toggle
+// one account's learn.access and/or learn.manage, preserving every
+// other permission. Admins and learn.manage holders may toggle
+// access; only admins may grant or revoke manage itself.
 async function handleLearnAdminAccess(req, env, user) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'permissions');
+  requireLearnManage(user);
   const body = await readJson(req);
-  if (typeof body.user_id !== 'string' || typeof body.access !== 'boolean') {
-    throw new HttpError(400, 'invalid_request', 'user_id and boolean access are required');
+  if (typeof body.user_id !== 'string' ||
+      (body.access !== undefined && typeof body.access !== 'boolean') ||
+      (body.manage !== undefined && typeof body.manage !== 'boolean') ||
+      (body.access === undefined && body.manage === undefined)) {
+    throw new HttpError(400, 'invalid_request', 'user_id and boolean access and/or manage are required');
   }
   const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(body.user_id).first();
   if (!target) throw new HttpError(404, 'not_found', 'unknown user');
   const perms = parsePermissions(target.permissions, target.role, target.duty || '');
-  perms.learn.access = body.access;
+  if (body.manage !== undefined && user.role !== 'admin' &&
+      body.manage !== hasPerm(perms, 'learn', 'manage')) {
+    throw new HttpError(403, 'forbidden', 'only an admin can grant or revoke learn.manage');
+  }
+  const changes = [];
+  if (body.access !== undefined) {
+    perms.learn.access = body.access;
+    changes.push(`learn.access=${body.access}`);
+  }
+  if (body.manage !== undefined) {
+    perms.learn.manage = body.manage;
+    changes.push(`learn.manage=${body.manage}`);
+  }
   await env.DB.prepare('UPDATE users SET permissions = ? WHERE id = ?')
     .bind(JSON.stringify(perms), target.id).run();
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'learn_access_update',
-    tableName: 'users', rowId: target.id, detail: `${target.username} learn.access=${body.access}`,
+    tableName: 'users', rowId: target.id, detail: `${target.username} ${changes.join(' ')}`,
   });
   const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(target.id).first();
+  const updatedPerms = parsePermissions(updated.permissions, updated.role, updated.duty || '');
   return json({
     user: publicUser(updated),
-    learn_access: updated.role === 'admin' || body.access,
+    learn_access: updated.role === 'admin' || hasPerm(updatedPerms, 'learn', 'access'),
+    learn_manage: updated.role === 'admin' || hasPerm(updatedPerms, 'learn', 'manage'),
   }, 200, req);
 }
 
@@ -4494,8 +4551,7 @@ async function handleLearnAdminAccess(req, env, user) {
 // deadline}]} — replaces the user's whole assignment set. Progress
 // and certificates are kept (they are history, not assignment).
 async function handleLearnAdminAssignments(req, env, user) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'permissions');
+  requireLearnManage(user);
   const body = await readJson(req);
   if (typeof body.user_id !== 'string' || !Array.isArray(body.courses)) {
     throw new HttpError(400, 'invalid_request', 'user_id and courses array are required');

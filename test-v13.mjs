@@ -1,5 +1,7 @@
 // Local test harness for zptb-api v13 (learning site / 学习网站）:
-// learn.access permission (admin default on, staff/legacy off),
+// learn.access + learn.manage permissions (admin default both on,
+// staff/legacy both off; manage holders assign courses and toggle
+// access but cannot grant manage),
 // assignments, anti-skip heartbeat + 98% completion, checkpoint
 // questions, 10-question quiz sampling, perfect-score certificate,
 // certificate verification, deadline reminders with dedupe, and
@@ -114,6 +116,11 @@ for (const s of ['warehouse', 'suit', 'procurement']) {
 learnOnlyPerms.bulk = { view: false, create: false, edit: false, approve: false, export: false };
 learnOnlyPerms.learn = { access: true };
 const learnOnly = seedUser('learnonly', 'staff', PW, '', JSON.stringify(learnOnlyPerms));
+// Course manager （课程设置）: staff with learn.access + learn.manage,
+// no admin role. Stored shape predates nothing — both switches set.
+const managerPerms = clone(FULL_STAFF);
+managerPerms.learn = { access: true, manage: true };
+const manager = seedUser('manager', 'staff', PW, '文员A', JSON.stringify(managerPerms));
 
 const r2 = new Map();
 const videoBytes = new Uint8Array(1000).map((_, i) => i % 251);
@@ -179,24 +186,32 @@ const tCody = await login(cody);
 const tLearner = await login(learner);
 const tNoLearn = await login(noLearn);
 const tLearnOnly = await login(learnOnly);
+const tManager = await login(manager);
 
 console.log('== 1. learn permission parsing ==');
 let r = await call('/api/auth/me', { token: tCody });
-check('admin me: learn.access true', r.data.user.permissions.learn.access === true, JSON.stringify(r.data.user.permissions));
+check('admin me: learn.access + learn.manage true',
+  r.data.user.permissions.learn.access === true && r.data.user.permissions.learn.manage === true,
+  JSON.stringify(r.data.user.permissions));
 r = await call('/api/auth/me', { token: tLearner });
-check('legacy staff (no learn key): learn.access false, no parse error',
-  r.status === 200 && r.data.user.permissions.learn.access === false, JSON.stringify(r.data));
+check('legacy staff (no learn key): learn.access/manage false, no parse error',
+  r.status === 200 && r.data.user.permissions.learn.access === false &&
+  r.data.user.permissions.learn.manage === false, JSON.stringify(r.data));
 check('legacy staff bulk duty preset still applies', r.data.user.permissions.bulk.view === true);
 r = await call('/api/auth/me', { token: tLearnOnly });
 const lp = r.data.user.permissions;
-check('learn-only me: learn true, all five site views false',
-  lp.learn.access === true && !lp.warehouse.view && !lp.suit.view &&
+check('learn-only me: learn access true, manage false (missing sub-key), all five site views false',
+  lp.learn.access === true && lp.learn.manage === false && !lp.warehouse.view && !lp.suit.view &&
   !lp.procurement.view && !lp.bulk.view, JSON.stringify(lp));
+r = await call('/api/auth/me', { token: tManager });
+check('manager me: learn.access + learn.manage true, not admin',
+  r.data.user.role === 'staff' && r.data.user.permissions.learn.access === true &&
+  r.data.user.permissions.learn.manage === true, JSON.stringify(r.data.user.permissions));
 r = await call('/api/learn/courses', { token: tNoLearn });
 check('no learn.access: GET courses 403 learn.access',
   r.status === 403 && /learn\.access/.test(r.data.detail || ''), JSON.stringify(r.data));
 r = await call('/api/learn/admin/access', { method: 'POST', token: tLearner, body: { user_id: learner.id, access: true } });
-check('non-admin cannot grant learn access 403', r.status === 403, JSON.stringify(r.data));
+check('non-admin non-manage cannot grant learn access 403', r.status === 403, JSON.stringify(r.data));
 r = await call('/api/learn/admin/access', { method: 'POST', token: tCody, body: { user_id: learner.id, access: true } });
 check('admin grants learner access', r.status === 200 && r.data.learn_access === true &&
   r.data.user.permissions.learn.access === true, JSON.stringify(r.data));
@@ -404,7 +419,7 @@ check('re-pass returns same certificate (one per user/course)',
 
 console.log('== 7. admin overview + assignment replace ==');
 r = await call('/api/learn/admin/overview', { token: tLearner });
-check('non-admin overview 403', r.status === 403, JSON.stringify(r.data));
+check('non-admin non-manage overview 403', r.status === 403, JSON.stringify(r.data));
 r = await call('/api/learn/admin/overview', { token: tCody });
 const learnerRow = r.data.users.find((u) => u.username === 'learner');
 const learnerBulk = learnerRow?.courses.find((c) => c.id === 'bulk');
@@ -432,6 +447,77 @@ check('new near deadline (warehouse, unpassed) alerts once more',
 r = await call('/api/learn/courses', { token: tLearner });
 check('warehouse deadline alert deduped', (await countType(tLearner, 'learn_deadline')) === 2);
 check('passed bulk deadline does not re-alert', (await countType(tCody, 'learn_deadline')) === 2);
+
+console.log('== 8. learn.manage course settings ==');
+// Manager (staff + learn.manage) can read the overview, toggle
+// access and assign courses/deadlines for other people.
+r = await call('/api/learn/admin/overview', { token: tManager });
+const mgrRow = r.data.users?.find((u) => u.username === 'manager');
+check('manager overview 200 with learn_manage flags',
+  r.status === 200 && mgrRow.learn_manage === true && mgrRow.learn_access === true &&
+  r.data.users.find((u) => u.username === 'learner').learn_manage === false &&
+  r.data.users.find((u) => u.username === 'Cody').learn_manage === true,
+  JSON.stringify(r.data).slice(0, 300));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tManager, body: { user_id: noLearn.id, access: true } });
+check('manager can grant learn.access to another account',
+  r.status === 200 && r.data.learn_access === true && r.data.learn_manage === false, JSON.stringify(r.data));
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tManager,
+  body: { user_id: noLearn.id, courses: [{ course_id: 'procurement', deadline: null }] },
+});
+check('manager can assign courses', r.status === 200 && r.data.assignments.length === 1, JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tNoLearn });
+check('manager-assigned course visible to learner',
+  r.status === 200 && r.data.courses.map((c) => c.id).join(',') === 'procurement', JSON.stringify(r.data));
+// ...but manage itself is admin-only to grant or revoke.
+r = await call('/api/learn/admin/access', { method: 'POST', token: tManager, body: { user_id: noLearn.id, manage: true } });
+check('manager cannot grant learn.manage 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tManager, body: { user_id: manager.id, manage: false } });
+check('manager cannot revoke own learn.manage 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tManager, body: { user_id: noLearn.id, access: true, manage: true } });
+check('manager access+manage combined grant still 403 (no partial apply)', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/overview', { token: tManager });
+check('failed manage grant left target manage=false',
+  r.data.users.find((u) => u.username === 'nolearn').learn_manage === false);
+// Plain learner (access, no manage) gets 403 on every admin route.
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tLearner, body: { user_id: learner.id, courses: [] },
+});
+check('non-manage assignments 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tLearner, body: { user_id: learner.id, manage: true } });
+check('non-manage cannot self-grant manage 403', r.status === 403, JSON.stringify(r.data));
+// Malformed manage values are rejected, not silently ignored.
+r = await call('/api/learn/admin/access', { method: 'POST', token: tCody, body: { user_id: noLearn.id, manage: 'yes' } });
+check('admin access with non-boolean manage 400', r.status === 400, JSON.stringify(r.data));
+r = await call(`/api/admin/users/${noLearn.id}`, {
+  method: 'PATCH', token: tCody, body: { permissions: { learn: { manage: 'yes' } } },
+});
+check('permission save with non-boolean learn.manage 400', r.status === 400, JSON.stringify(r.data));
+// Admin grants and revokes manage; effect is immediate.
+r = await call('/api/learn/admin/access', { method: 'POST', token: tCody, body: { user_id: noLearn.id, manage: true } });
+check('admin grants learn.manage (access preserved)',
+  r.status === 200 && r.data.learn_manage === true && r.data.learn_access === true, JSON.stringify(r.data));
+r = await call('/api/learn/admin/overview', { token: tNoLearn });
+check('new manager can read overview', r.status === 200, JSON.stringify(r.data).slice(0, 200));
+r = await call('/api/learn/admin/access', { method: 'POST', token: tCody, body: { user_id: noLearn.id, manage: false } });
+check('admin revokes learn.manage', r.status === 200 && r.data.learn_manage === false, JSON.stringify(r.data));
+r = await call('/api/learn/admin/overview', { token: tNoLearn });
+check('revoked manager overview 403 again', r.status === 403, JSON.stringify(r.data));
+// Permission-save path (account editor) stores learn.manage too.
+r = await call(`/api/admin/users/${manager.id}`, {
+  method: 'PATCH', token: tCody, body: { permissions: { learn: { access: true, manage: false } } },
+});
+check('admin permission save turns manager manage off',
+  r.status === 200 && r.data.user.permissions.learn.manage === false &&
+  r.data.user.permissions.learn.access === true, JSON.stringify(r.data));
+r = await call('/api/learn/admin/overview', { token: tManager });
+check('manager overview 403 after permission-save revoke', r.status === 403, JSON.stringify(r.data));
+r = await call(`/api/admin/users/${manager.id}`, {
+  method: 'PATCH', token: tCody, body: { permissions: { learn: { manage: true } } },
+});
+check('admin permission save restores manage (access kept)',
+  r.status === 200 && r.data.user.permissions.learn.manage === true &&
+  r.data.user.permissions.learn.access === true, JSON.stringify(r.data));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length) console.log('failures:', failures.join(', '));
