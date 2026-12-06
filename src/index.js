@@ -4323,12 +4323,19 @@ async function handleLearnQuizSubmit(req, env, user) {
     throw new HttpError(400, 'invalid_request', 'answers must be an array or object');
   }
   let score = 0;
+  const review = [];
   questionIds.forEach((qid, i) => {
     const q = bank[qid];
     if (!q) return;
     const chosen = Array.isArray(answers) ? answers[i] : answers[qid];
     const order = optionOrders[i] || q.options.map((_, k) => k);
-    if (Number.isInteger(chosen) && order[chosen] === q.answer) score += 1;
+    const correct = Number.isInteger(chosen) && order[chosen] === q.answer;
+    if (correct) score += 1;
+    else review.push({
+      question_zh: q.question_zh, question_en: q.question_en,
+      your_answer: Number.isInteger(chosen) && q.options[order[chosen]] ? q.options[order[chosen]] : null,
+      correct_answer: q.options[q.answer],
+    });
   });
   const total = questionIds.length;
   const passed = score === total;
@@ -4366,7 +4373,7 @@ async function handleLearnQuizSubmit(req, env, user) {
       });
     }
   }
-  return json({ score, total, passed, cert_no: certNo, course_id: course.id }, 200, req);
+  return json({ score, total, passed, cert_no: certNo, course_id: course.id, review }, 200, req);
 }
 
 // GET /api/learn/certificates/:certNo — verify a certificate. Any
