@@ -84,7 +84,10 @@ const SITE_VIEW_PERM = {
 
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes, one-time
-const PBKDF2_ITERATIONS = 600000;
+// Cloudflare Workers caps PBKDF2 at 100,000 iterations — asking for
+// more throws, which broke verification of any 600k hash (found
+// 2026-12-07 when directly-seeded clerk accounts could not log in).
+const PBKDF2_ITERATIONS = 100000;
 const LEGACY_PBKDF2_ITERATIONS = 100000;
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_BATCH_STATEMENTS = 50; // D1 batch limit per call
@@ -194,6 +197,9 @@ function timingSafeEqual(a, b) {
 }
 async function verifyPassword(password, saltB64, hashB64) {
   const iterations = passwordHashIterations(hashB64);
+  // A hash stored above the Workers PBKDF2 cap can never verify here;
+  // fail as a wrong password instead of throwing a 500.
+  if (!Number.isFinite(iterations) || iterations <= 0 || iterations > PBKDF2_ITERATIONS) return false;
   const expected = hashB64.startsWith('pbkdf2-sha256$')
     ? hashB64.slice(hashB64.lastIndexOf('$') + 1)
     : hashB64;

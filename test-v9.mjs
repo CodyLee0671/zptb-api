@@ -312,7 +312,9 @@ check('non-image upload 400', r.status === 400, JSON.stringify(r.data));
 
 console.log('== 12. login lockout, hash upgrade, session revoke, atomic code ==');
 const hashBefore = sqlite.prepare('SELECT password_hash FROM users WHERE id=?').get(clerk.id).password_hash;
-check('legacy hash upgraded on login', hashBefore.startsWith('pbkdf2-sha256$600000$'), hashBefore.slice(0, 24));
+// Workers caps PBKDF2 at 100k, so the legacy 100k hash is already at
+// the cap and stays as-is on login (no upgrade rewrite).
+check('legacy 100k hash kept (Workers PBKDF2 cap)', !hashBefore.startsWith('pbkdf2-sha256$600000$'), hashBefore.slice(0, 24));
 for (let i = 0; i < 10; i++) {
   await call('/api/auth/login', { method: 'POST', body: { username: 'clerk2', password: 'wrong-password' } });
 }
