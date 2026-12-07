@@ -519,6 +519,132 @@ check('admin permission save restores manage (access kept)',
   r.status === 200 && r.data.user.permissions.learn.manage === true &&
   r.data.user.permissions.learn.access === true, JSON.stringify(r.data));
 
+console.log('== 9. procurement video versions (en/zh) ==');
+r2.set('learn/videos/procurement.mp4', videoBytes);
+r2.set('learn/videos/procurement-zh.mp4', videoBytes.slice(0, 500));
+const variantLearner = seedUser('variantlearner', 'staff', PW, '文员',
+  JSON.stringify({ ...clone(FULL_STAFF), learn: { access: true, manage: false } }));
+const tVariant = await login(variantLearner);
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody,
+  body: { user_id: variantLearner.id, courses: [{ course_id: 'procurement', deadline: null }] },
+});
+check('assign procurement for variant tests', r.status === 200, JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tVariant });
+const procCard = r.data.courses.find((c) => c.id === 'procurement');
+check('procurement card lists en 137s + zh 103s versions',
+  !!procCard && procCard.variants.length === 2 &&
+  procCard.variants[0].id === 'en' && procCard.variants[0].duration_seconds === 137 &&
+  procCard.variants[1].id === 'zh' && procCard.variants[1].duration_seconds === 103,
+  JSON.stringify(procCard));
+r = await call('/api/learn/courses/procurement', { token: tVariant });
+check('detail default = English 137s, checkpoint times unscaled',
+  r.status === 200 && r.data.course.variant === 'en' &&
+  r.data.course.duration_seconds === 137 &&
+  r.data.course.checkpoints[0].at_seconds === CHECKPOINTS.procurement[0].at_seconds,
+  JSON.stringify(r.data.course).slice(0, 300));
+r = await call('/api/learn/courses/procurement?variant=zh', { token: tVariant });
+const zhDetail = r.data.course;
+check('detail zh = Chinese 103s, checkpoint times scaled by 103/137',
+  r.status === 200 && zhDetail.variant === 'zh' && zhDetail.duration_seconds === 103 &&
+  zhDetail.checkpoints.every((q, i) =>
+    q.at_seconds === Math.round(CHECKPOINTS.procurement[i].at_seconds * 103 / 137)),
+  JSON.stringify(zhDetail.checkpoints.map((q) => q.at_seconds)));
+r = await call('/api/learn/courses/procurement?variant=fr', { token: tVariant });
+check('unknown version 400', r.status === 400, JSON.stringify(r.data));
+r = await call('/api/learn/courses/bulk?variant=zh', { token: tCody });
+check('single-version course rejects zh 400', r.status === 400, JSON.stringify(r.data));
+// Stream token is bound to its version.
+const zhVt = /[?&]vt=([A-Za-z0-9_-]+)/.exec(zhDetail.video_url)[1];
+const zhVtRow = sqlite.prepare('SELECT * FROM learn_video_tokens WHERE token = ?').get(zhVt);
+check('zh stream token row records variant zh', zhVtRow && zhVtRow.variant === 'zh',
+  JSON.stringify(zhVtRow));
+r = await call(zhDetail.video_url);
+check('zh vt streams the Chinese file (500 bytes)', r.status === 200 && r.bytes.length === 500);
+r = await call(zhDetail.video_url + '&variant=en');
+check('?variant=en cannot switch a zh token to English', r.status === 200 && r.bytes.length === 500);
+r = await call('/api/learn/video/procurement?variant=zh', { token: tVariant });
+check('bearer zh video 500 bytes', r.status === 200 && r.bytes.length === 500);
+r = await call('/api/learn/video/procurement', { token: tVariant });
+check('bearer default video = English 1000 bytes', r.status === 200 && r.bytes.length === 1000);
+// Watch English to 60s (backdating last heartbeat to simulate real time).
+const hbV = (variant, position) => call('/api/learn/progress/heartbeat', {
+  method: 'POST', token: tVariant, body: { course_id: 'procurement', position, variant },
+});
+const backdate = (sec) => sqlite.prepare(
+  'UPDATE learn_progress SET last_heartbeat_at = last_heartbeat_at - ? WHERE user_id = ? AND course_id = ?',
+).run(sec * 1000, variantLearner.id, 'procurement');
+r = await hbV('en', 10);
+for (let pos = 20; pos <= 60; pos += 10) { backdate(10); r = await hbV('en', pos); }
+check('english watched to 60s', r.data.progress.max_position === 60 &&
+  r.data.progress.variant === 'en' && r.data.progress.duration_seconds === 137,
+  JSON.stringify(r.data));
+// Switching version must not unlock unseen Chinese content.
+r = await hbV('zh', 90);
+check('zh jump to 90 after en 60 truncated near 0, corrected',
+  r.data.corrected === true && r.data.progress.max_position <= 5 &&
+  r.data.progress.variant_progress.en === 60 &&
+  r.data.progress.duration_seconds === 103, JSON.stringify(r.data));
+r = await call('/api/learn/courses/procurement?variant=zh', { token: tVariant });
+check('zh detail percent uses zh duration and zh position',
+  r.data.course.progress.percent < 5 && r.data.course.progress.variant_progress.en === 60,
+  JSON.stringify(r.data.course.progress));
+r = await call('/api/learn/courses', { token: tVariant });
+check('course card percent = furthest version (en 60/137)',
+  Math.abs(r.data.courses[0].progress.percent - 43.8) < 0.2,
+  JSON.stringify(r.data.courses[0].progress));
+// Finish the Chinese version: completion is shared, quiz unlocks.
+for (let pos = 10; pos <= 100; pos += 10) { backdate(10); r = await hbV('zh', pos); }
+backdate(10); r = await hbV('zh', 103);
+check('zh watched to end completes the course',
+  r.data.progress.completed === true && r.data.progress.max_position === 103,
+  JSON.stringify(r.data));
+r = await call('/api/learn/courses/procurement', { token: tVariant });
+check('english detail also shows completed (shared record)',
+  r.data.course.progress.completed === true &&
+  r.data.course.progress.variant_progress.en === 60 &&
+  r.data.course.progress.variant_progress.zh === 103,
+  JSON.stringify(r.data.course.progress));
+r = await call('/api/learn/quiz/start', {
+  method: 'POST', token: tVariant, body: { course_id: 'procurement' },
+});
+check('quiz unlocks after zh completion (same course)', r.status === 200 && r.data.total === 10,
+  JSON.stringify(r.data).slice(0, 200));
+// Checkpoint answering accepts the version; bad version rejected.
+const cp0 = CHECKPOINTS.procurement[0];
+r = await call('/api/learn/checkpoint', {
+  method: 'POST', token: tVariant,
+  body: { course_id: 'procurement', question_id: cp0.id, answer_index: cp0.answer, variant: 'zh' },
+});
+check('checkpoint with variant zh graded', r.status === 200 && r.data.correct === true,
+  JSON.stringify(r.data));
+r = await call('/api/learn/checkpoint', {
+  method: 'POST', token: tVariant,
+  body: { course_id: 'procurement', question_id: cp0.id, answer_index: cp0.answer, variant: 'fr' },
+});
+check('checkpoint unknown version 400', r.status === 400, JSON.stringify(r.data));
+// Legacy pre-v14 row: max_position counts as English only.
+const legacyLearner = seedUser('legacylearner', 'staff', PW, '文员',
+  JSON.stringify({ ...clone(FULL_STAFF), learn: { access: true, manage: false } }));
+const tLegacy = await login(legacyLearner);
+await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody,
+  body: { user_id: legacyLearner.id, courses: [{ course_id: 'procurement', deadline: null }] },
+});
+sqlite.prepare(
+  `INSERT INTO learn_progress (user_id, course_id, watched_seconds, max_position, completed_at, last_heartbeat_at)
+   VALUES (?, 'procurement', 100, 100, NULL, ?)`,
+).run(legacyLearner.id, Date.now());
+r = await call('/api/learn/courses/procurement', { token: tLegacy });
+check('legacy row: english max_position preserved at 100',
+  r.data.course.progress.max_position === 100, JSON.stringify(r.data.course.progress));
+r = await call('/api/learn/courses/procurement?variant=zh', { token: tLegacy });
+check('legacy row: zh starts at 0 (no cross-version unlock)',
+  r.data.course.progress.max_position === 0 &&
+  r.data.course.progress.variant_progress.en === 100,
+  JSON.stringify(r.data.course.progress));
+
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length) console.log('failures:', failures.join(', '));
 process.exit(failed ? 1 : 0);

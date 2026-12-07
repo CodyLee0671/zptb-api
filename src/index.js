@@ -536,6 +536,21 @@ async function ensureAuxTables(db) {
       course_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_learn_video_tokens_expires ON learn_video_tokens(expires_at)'),
   ]);
+  // v14: per-variant furthest position (JSON {"en":sec,"zh":sec}) on
+  // learn_progress, and the variant a video stream token was minted
+  // for. Added lazily so deploying code before migrate-v14.sql is safe.
+  try {
+    const pcols = await db.prepare('PRAGMA table_info(learn_progress)').all();
+    const pnames = new Set((pcols.results || []).map((r) => r.name));
+    if (pnames.size && !pnames.has('variant_progress')) {
+      await db.prepare('ALTER TABLE learn_progress ADD COLUMN variant_progress TEXT').run();
+    }
+    const tcols = await db.prepare('PRAGMA table_info(learn_video_tokens)').all();
+    const tnames = new Set((tcols.results || []).map((r) => r.name));
+    if (tnames.size && !tnames.has('variant')) {
+      await db.prepare('ALTER TABLE learn_video_tokens ADD COLUMN variant TEXT').run();
+    }
+  } catch { /* tables are created above; a failure here surfaces on use */ }
   // Structured scope on notifications so clear does not have to match
   // generated body text for new notifications.
   try {
@@ -3710,7 +3725,17 @@ const LEARN_COURSES = [
   { id: 'bulk', title_zh: '大货下单', title_en: 'Bulk Orders', duration_seconds: 210 },
   { id: 'suit', title_zh: '西装定制', title_en: 'Suit Customisation', duration_seconds: 167 },
   { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 218 },
-  { id: 'procurement', title_zh: '采购', title_en: 'Procurement', duration_seconds: 137 },
+  { id: 'procurement', title_zh: '采购', title_en: 'Procurement', duration_seconds: 137,
+    // One course, two video versions (same quiz, same certificate,
+    // one shared progress row). The learner picks a version when
+    // opening the course; each version has its own duration, R2
+    // object and furthest-position record (see variant_progress).
+    variants: [
+      { id: 'en', label_zh: '英文版', label_en: 'English Version',
+        duration_seconds: 137, video_key: 'learn/videos/procurement.mp4' },
+      { id: 'zh', label_zh: '中文版', label_en: 'Chinese Version',
+        duration_seconds: 103, video_key: 'learn/videos/procurement-zh.mp4' },
+    ] },
 ];
 const LEARN_COURSE_BY_ID = Object.fromEntries(LEARN_COURSES.map((c) => [c.id, c]));
 const LEARN_QUIZ_SIZE = 10;
@@ -3939,31 +3964,89 @@ function publicLearnQuestion(q, optionOrder = null) {
     options: order.map((i) => ({ zh: q.options[i].zh, en: q.options[i].en })),
   };
 }
-function publicLearnProgress(course, row) {
+// Video versions of a course. Courses without `variants` have one
+// implicit version ('en', the original video). The default version
+// is the first one, so existing clients that never send a variant
+// keep getting the original English video and duration.
+function learnVariants(course) {
+  if (Array.isArray(course.variants) && course.variants.length) return course.variants;
+  return [{
+    id: 'en', label_zh: '英文版', label_en: 'English Version',
+    duration_seconds: course.duration_seconds,
+    video_key: `learn/videos/${course.id}.mp4`,
+  }];
+}
+function learnVariant(course, variantId) {
+  const variants = learnVariants(course);
+  if (variantId === undefined || variantId === null || variantId === '') return variants[0];
+  const v = variants.find((x) => x.id === variantId);
+  if (!v) throw new HttpError(400, 'invalid_request', `unknown video version ${variantId}`);
+  return v;
+}
+// Furthest accepted position per version. Rows written before v14
+// have no variant_progress: their max_position was recorded against
+// the default (English) video, so it counts as that version's max.
+function learnVariantProgress(course, row) {
+  const out = {};
+  for (const v of learnVariants(course)) out[v.id] = 0;
+  if (row && row.variant_progress) {
+    try {
+      const parsed = JSON.parse(row.variant_progress);
+      if (parsed && typeof parsed === 'object') {
+        for (const v of learnVariants(course)) {
+          const n = Number(parsed[v.id]);
+          if (Number.isFinite(n) && n > 0) out[v.id] = Math.min(n, v.duration_seconds);
+        }
+      }
+    } catch { /* corrupt JSON: fall through to the legacy column */ }
+  }
+  const legacy = row ? Number(row.max_position) || 0 : 0;
+  const dflt = learnVariants(course)[0];
+  if (legacy > out[dflt.id]) out[dflt.id] = Math.min(legacy, dflt.duration_seconds);
+  return out;
+}
+function publicLearnProgress(course, row, variant = null) {
   const watched = row ? Number(row.watched_seconds) || 0 : 0;
-  const maxPosition = row ? Number(row.max_position) || 0 : 0;
+  const byVariant = learnVariantProgress(course, row);
+  const v = variant || learnVariants(course)[0];
+  const maxPosition = byVariant[v.id] || 0;
+  // Course-list percent (no version chosen yet) reflects the furthest
+  // version, so switching versions never makes progress go backwards.
+  const bestPercent = Math.max(...learnVariants(course).map(
+    (x) => (byVariant[x.id] || 0) / x.duration_seconds));
   return {
     course_id: course.id,
+    variant: v.id,
     watched_seconds: Math.round(watched * 10) / 10,
     max_position: Math.round(maxPosition * 10) / 10,
-    duration_seconds: course.duration_seconds,
-    percent: Math.min(100, Math.round((maxPosition / course.duration_seconds) * 1000) / 10),
+    variant_progress: Object.fromEntries(
+      Object.entries(byVariant).map(([k, n]) => [k, Math.round(n * 10) / 10])),
+    duration_seconds: v.duration_seconds,
+    percent: variant
+      ? Math.min(100, Math.round((maxPosition / v.duration_seconds) * 1000) / 10)
+      : Math.min(100, Math.round(bestPercent * 1000) / 10),
     completed: !!(row && row.completed_at),
     completed_at: row ? row.completed_at : null,
     last_heartbeat_at: row ? row.last_heartbeat_at : null,
   };
 }
-function publicLearnCourse(course, assignment, progressRow, certRow) {
+function publicLearnCourse(course, assignment, progressRow, certRow, variant = null) {
+  const v = variant || learnVariants(course)[0];
   return {
     id: course.id,
     course_id: course.id,
     title_zh: course.title_zh,
     title_en: course.title_en,
-    duration_seconds: course.duration_seconds,
-    video_key: `learn/videos/${course.id}.mp4`,
+    duration_seconds: v.duration_seconds,
+    video_key: v.video_key,
+    variant: v.id,
+    variants: learnVariants(course).map((x) => ({
+      id: x.id, label_zh: x.label_zh, label_en: x.label_en,
+      duration_seconds: x.duration_seconds,
+    })),
     assigned: !!assignment,
     deadline: assignment ? assignment.deadline : null,
-    progress: publicLearnProgress(course, progressRow),
+    progress: publicLearnProgress(course, progressRow, variant),
     certificate: certRow
       ? { cert_no: certRow.cert_no, issued_at: certRow.issued_at }
       : null,
@@ -4072,16 +4155,16 @@ async function handleLearnCourses(req, env, user) {
 // Mint a short-lived stream token for one user/course. The token is
 // bound to the course (a bulk token cannot play overview) and expires
 // after LEARN_VIDEO_TOKEN_TTL_MS; expired rows are swept on mint.
-async function mintLearnVideoToken(env, userId, courseId) {
+async function mintLearnVideoToken(env, userId, courseId, variantId = null) {
   await ensureAuxTables(env.DB);
   const now = Date.now();
   const token = bytesToBase64Url(randomBytes(32));
   await env.DB.batch([
     env.DB.prepare('DELETE FROM learn_video_tokens WHERE expires_at <= ?').bind(now),
     env.DB.prepare(
-      `INSERT INTO learn_video_tokens (token, user_id, course_id, expires_at)
-       VALUES (?, ?, ?, ?)`,
-    ).bind(token, userId, courseId, now + LEARN_VIDEO_TOKEN_TTL_MS),
+      `INSERT INTO learn_video_tokens (token, user_id, course_id, expires_at, variant)
+       VALUES (?, ?, ?, ?, ?)`,
+    ).bind(token, userId, courseId, now + LEARN_VIDEO_TOKEN_TTL_MS, variantId),
   ]);
   return token;
 }
@@ -4094,6 +4177,7 @@ async function mintLearnVideoToken(env, userId, courseId) {
 async function handleLearnCourseDetail(req, env, user, courseId) {
   requireLearn(user);
   const course = learnCourseOr404(courseId);
+  const variant = learnVariant(course, new URL(req.url).searchParams.get('variant'));
   const assignment = await requireAssignedOrAdmin(env, user, courseId);
   const rows = await learnUserCourseRows(env.DB, user.id);
   const view = publicLearnCourse(
@@ -4101,12 +4185,17 @@ async function handleLearnCourseDetail(req, env, user, courseId) {
     assignment || rows.assignments[courseId] || null,
     rows.progress[courseId],
     rows.certs[courseId],
+    variant,
   );
+  // Checkpoint at_seconds are authored against the default version;
+  // other versions scale them by duration so each question still
+  // only covers content already shown at that point.
+  const scale = variant.duration_seconds / learnVariants(course)[0].duration_seconds;
   view.checkpoints = (LEARN_CHECKPOINTS[courseId] || []).map((q) => ({
     ...publicLearnQuestion(q),
-    at_seconds: q.at_seconds,
+    at_seconds: Math.round(q.at_seconds * scale),
   }));
-  const vt = await mintLearnVideoToken(env, user.id, course.id);
+  const vt = await mintLearnVideoToken(env, user.id, course.id, variant.id);
   view.video_url = `/api/learn/video/${course.id}?vt=${vt}`;
   return json({ course: view }, 200, req);
 }
@@ -4123,8 +4212,9 @@ async function handleLearnCourseDetail(req, env, user, courseId) {
 async function handleLearnVideo(req, env, user, courseId) {
   requireLearn(user);
   const course = learnCourseOr404(courseId);
+  const variant = learnVariant(course, new URL(req.url).searchParams.get('variant'));
   await requireAssignedOrAdmin(env, user, courseId);
-  return streamLearnVideo(req, env, course);
+  return streamLearnVideo(req, env, course, variant);
 }
 
 // ?vt= path: the token alone authorises streaming its own course
@@ -4139,11 +4229,14 @@ async function handleLearnVideoToken(req, env, courseId, vt) {
     throw new HttpError(403, 'forbidden', 'video link expired; reopen the course');
   }
   const course = learnCourseOr404(courseId);
-  return streamLearnVideo(req, env, course);
+  // The token is bound to the version it was minted for; a ?variant=
+  // on the stream URL cannot switch it to the other video.
+  const variant = learnVariant(course, row.variant || null);
+  return streamLearnVideo(req, env, course, variant);
 }
 
-async function streamLearnVideo(req, env, course) {
-  const key = `learn/videos/${course.id}.mp4`;
+async function streamLearnVideo(req, env, course, variant = null) {
+  const key = (variant || learnVariants(course)[0]).video_key;
   let size = null;
   if (env.PHOTOS.head) {
     const head = await env.PHOTOS.head(key);
@@ -4207,6 +4300,8 @@ async function handleLearnHeartbeat(req, env, user) {
   requireLearn(user);
   const body = await readJson(req);
   const course = learnCourseOr404(typeof body.course_id === 'string' ? body.course_id : '');
+  const variant = learnVariant(course,
+    typeof body.variant === 'string' ? body.variant : null);
   await requireAssignedOrAdmin(env, user, course.id);
   const claimed = Number(body.position);
   if (!Number.isFinite(claimed) || claimed < 0) {
@@ -4216,13 +4311,18 @@ async function handleLearnHeartbeat(req, env, user) {
   const prev = await env.DB.prepare(
     'SELECT * FROM learn_progress WHERE user_id = ? AND course_id = ?',
   ).bind(user.id, course.id).first();
-  const prevMax = prev ? Number(prev.max_position) || 0 : 0;
+  // Anti-skip is per version: the furthest position is tracked
+  // separately for each video version, so watching half the English
+  // version does not unlock the second half of the Chinese one (or
+  // vice versa). watched_seconds and completion stay shared.
+  const byVariant = learnVariantProgress(course, prev);
+  const prevMax = byVariant[variant.id] || 0;
   const prevWatched = prev ? Number(prev.watched_seconds) || 0 : 0;
   const elapsed = prev && prev.last_heartbeat_at
     ? Math.min(LEARN_HEARTBEAT_MAX_CREDIT_SECONDS, Math.max(0, (now - prev.last_heartbeat_at) / 1000))
     : 0;
   const cap = Math.min(
-    course.duration_seconds,
+    variant.duration_seconds,
     prevMax + elapsed + (prev ? LEARN_HEARTBEAT_TOLERANCE_SECONDS : LEARN_POSITION_SLACK_SECONDS),
     prevWatched + elapsed + LEARN_POSITION_SLACK_SECONDS,
   );
@@ -4235,26 +4335,34 @@ async function handleLearnHeartbeat(req, env, user) {
   // Basing this on the claim rather than the accepted position also
   // unfreezes max_position after an over-claim: watched catches up
   // in real time and the slack cap rises with it.
+  // watched_seconds is shared study time across versions, capped at
+  // the longest version so switching never shrinks it.
+  const watchedCap = Math.max(...learnVariants(course).map((x) => x.duration_seconds));
   const watched = prev
-    ? Math.min(course.duration_seconds,
+    ? Math.min(watchedCap,
         prevWatched + (claimed > prevMax ? Math.min(elapsed, claimed - prevMax) : 0))
-    : Math.min(course.duration_seconds, accepted);
+    : Math.min(watchedCap, accepted);
   const completedAt = (prev && prev.completed_at) ||
-    (maxPosition >= course.duration_seconds * LEARN_COMPLETE_RATIO ? now : null);
+    (maxPosition >= variant.duration_seconds * LEARN_COMPLETE_RATIO ? now : null);
+  byVariant[variant.id] = maxPosition;
+  const legacyMax = byVariant[learnVariants(course)[0].id] || 0;
   await env.DB.prepare(
     `INSERT INTO learn_progress
-       (user_id, course_id, watched_seconds, max_position, completed_at, last_heartbeat_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+       (user_id, course_id, watched_seconds, max_position, completed_at, last_heartbeat_at, variant_progress)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id, course_id) DO UPDATE SET
        watched_seconds = excluded.watched_seconds,
        max_position = excluded.max_position,
        completed_at = excluded.completed_at,
-       last_heartbeat_at = excluded.last_heartbeat_at`,
-  ).bind(user.id, course.id, watched, maxPosition, completedAt, now).run();
+       last_heartbeat_at = excluded.last_heartbeat_at,
+       variant_progress = excluded.variant_progress`,
+  ).bind(user.id, course.id, watched, legacyMax, completedAt, now,
+    JSON.stringify(byVariant)).run();
   const progress = publicLearnProgress(course, {
-    watched_seconds: watched, max_position: maxPosition,
+    watched_seconds: watched, max_position: legacyMax,
+    variant_progress: JSON.stringify(byVariant),
     completed_at: completedAt, last_heartbeat_at: now,
-  });
+  }, variant);
   return json({ progress, position: Math.round(accepted * 10) / 10, corrected }, 200, req);
 }
 
@@ -4263,6 +4371,7 @@ async function handleLearnCheckpoint(req, env, user) {
   requireLearn(user);
   const body = await readJson(req);
   const course = learnCourseOr404(typeof body.course_id === 'string' ? body.course_id : '');
+  learnVariant(course, typeof body.variant === 'string' ? body.variant : null);
   await requireAssignedOrAdmin(env, user, course.id);
   const q = (LEARN_CHECKPOINTS[course.id] || []).find((x) => x.id === body.question_id);
   if (!q) throw new HttpError(404, 'not_found', 'unknown checkpoint question');
