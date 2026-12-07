@@ -645,6 +645,57 @@ check('legacy row: zh starts at 0 (no cross-version unlock)',
   JSON.stringify(r.data.course.progress));
 
 
+console.log('== 10. self-service change password + admin reset + immutable username ==');
+const pwUser = seedUser('Pw Clerk', 'staff', PW, '文员',
+  JSON.stringify({ ...clone(FULL_STAFF), learn: { access: true, manage: false } }));
+const tPw1 = await login(pwUser);
+const tPw2 = await login(pwUser); // second device session
+r = await call('/api/auth/change-password', {
+  method: 'POST', token: tPw1,
+  body: { current_password: 'wrong-password', new_password: 'new-password-99' },
+});
+check('wrong current password rejected 401', r.status === 401 && r.data.error === 'invalid_credentials',
+  JSON.stringify(r.data));
+r = await call('/api/auth/change-password', {
+  method: 'POST', token: tPw1,
+  body: { current_password: PW, new_password: 'short' },
+});
+check('short new password rejected 400', r.status === 400 && r.data.error === 'password_too_short',
+  JSON.stringify(r.data));
+r = await call('/api/auth/change-password', {
+  method: 'POST', body: { current_password: PW, new_password: 'new-password-99' },
+});
+check('change password without login 401', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/auth/change-password', {
+  method: 'POST', token: tPw1,
+  body: { current_password: PW, new_password: 'new-password-99' },
+});
+check('change password ok', r.status === 200 && r.data.ok === true, JSON.stringify(r.data));
+r = await call('/api/auth/me', { token: tPw1 });
+check('current session stays logged in after change', r.status === 200, JSON.stringify(r.data));
+r = await call('/api/auth/me', { token: tPw2 });
+check('other session revoked after change', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/auth/login', { method: 'POST', body: { username: 'Pw Clerk', password: PW } });
+check('old password login fails after change', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/auth/login', { method: 'POST', body: { username: 'Pw Clerk', password: 'new-password-99' } });
+check('new password login works (full name with space)', r.status === 200 && !!r.data.token,
+  JSON.stringify(r.data));
+// Admin reset in the hub (PATCH password) + username cannot change.
+r = await call(`/api/admin/users/${pwUser.id}`, {
+  method: 'PATCH', token: tCody, body: { username: 'Renamed Clerk' },
+});
+check('admin rename rejected 400 username_immutable',
+  r.status === 400 && r.data.error === 'username_immutable', JSON.stringify(r.data));
+r = await call(`/api/admin/users/${pwUser.id}`, {
+  method: 'PATCH', token: tCody, body: { username: 'Pw Clerk', password: 'reset-password-77' },
+});
+check('admin reset password ok (same username in payload allowed)',
+  r.status === 200 && r.data.user.username === 'Pw Clerk', JSON.stringify(r.data));
+r = await call('/api/auth/login', { method: 'POST', body: { username: 'Pw Clerk', password: 'new-password-99' } });
+check('pre-reset password login fails', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/auth/login', { method: 'POST', body: { username: 'Pw Clerk', password: 'reset-password-77' } });
+check('reset password login works', r.status === 200 && !!r.data.token, JSON.stringify(r.data));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length) console.log('failures:', failures.join(', '));
 process.exit(failed ? 1 : 0);

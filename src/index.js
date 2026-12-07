@@ -1589,6 +1589,45 @@ async function handleMe(req, env, user) {
   return json({ user: safe }, 200, req);
 }
 
+// Self-service password change (hub + learning site). The username
+// never changes here — accounts keep their name for life; only the
+// password rotates. Other sessions are revoked so a shared initial
+// password stops working everywhere else, while the current session
+// stays logged in.
+async function handleChangePassword(req, env, user) {
+  const body = await readJson(req);
+  const current = body.current_password;
+  const next = body.new_password;
+  if (typeof current !== 'string' || typeof next !== 'string') {
+    throw new HttpError(400, 'invalid_request');
+  }
+  if (next.length < MIN_PASSWORD_LENGTH) {
+    throw new HttpError(400, 'password_too_short', `password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  const rateKey = 'change-password:' + (await sha256Hex(clientIp(req) + '\n' + user.id));
+  await checkRateLimit(env.DB, rateKey, LOGIN_MAX_FAILURES);
+  const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+  if (!row || row.disabled === 1 || !(await verifyPassword(current, row.salt, row.password_hash))) {
+    await recordRateFailure(env.DB, rateKey, LOGIN_MAX_FAILURES);
+    throw new HttpError(401, 'invalid_credentials', 'current password is incorrect');
+  }
+  await clearRateLimit(env.DB, rateKey);
+  const salt = bytesToBase64(randomBytes(16));
+  const passwordHash = await hashPassword(next, salt);
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET salt = ?, password_hash = ? WHERE id = ?')
+      .bind(salt, passwordHash, user.id),
+    env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?')
+      .bind(user.id, user._tokenHash),
+    env.DB.prepare('DELETE FROM auth_codes WHERE user_id = ?').bind(user.id),
+  ]);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'password_change',
+    tableName: 'users', rowId: user.id, detail: user.username,
+  });
+  return json({ ok: true }, 200, req);
+}
+
 // Account picker list. Only users who actually need to pick people
 // (procurement visibility, warehouse management, admins) may read it.
 async function handleListUsers(req, env, user) {
@@ -2092,6 +2131,13 @@ async function handleAdminPatchUser(req, env, user, targetId) {
   validateLearnPermInput(body.permissions);
   const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first();
   if (!target) throw new HttpError(404, 'not_found');
+  // Usernames never change (learning certificates and audit history
+  // carry the name). Reject a rename attempt outright instead of
+  // silently ignoring it, so callers do not believe it was saved.
+  if (body.username !== undefined &&
+      (typeof body.username !== 'string' || body.username.trim() !== target.username)) {
+    throw new HttpError(400, 'username_immutable', 'username cannot be changed');
+  }
 
   const sets = [];
   const params = [];
@@ -4749,6 +4795,9 @@ export default {
       }
       if (path === '/api/auth/me' && method === 'GET') {
         return await handleMe(request, env, user);
+      }
+      if (path === '/api/auth/change-password' && method === 'POST') {
+        return await handleChangePassword(request, env, user);
       }
       if (path === '/api/users' && method === 'GET') {
         return await handleListUsers(request, env, user);
