@@ -505,6 +505,14 @@ async function ensureAuxTables(db) {
       name TEXT NOT NULL, content_type TEXT NOT NULL,
       size INTEGER NOT NULL, created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_file_objects_site ON file_objects(site, created_at)'),
+    // v15 login records: every login attempt (success and failure) so
+    // the admin can see who logged in when, and spot password guessing.
+    db.prepare(`CREATE TABLE IF NOT EXISTS login_logs (
+      id TEXT PRIMARY KEY, user_id TEXT, username TEXT NOT NULL,
+      success INTEGER NOT NULL DEFAULT 0, ip TEXT, device TEXT,
+      user_agent TEXT, created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_login_logs_created ON login_logs(created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_login_logs_username ON login_logs(username, created_at DESC)'),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -571,6 +579,42 @@ async function ensureAuxTables(db) {
 function clientIp(req) {
   return req.headers.get('CF-Connecting-IP') ||
     (req.headers.get('X-Forwarded-For') || '').split(',')[0].trim() || 'unknown';
+}
+// Plain-words device label from the User-Agent, e.g. "手机 · Safari"
+// or "电脑 · Chrome". The raw UA is stored too, but the hub shows
+// only this label.
+function describeDevice(ua) {
+  const u = String(ua || '');
+  if (!u) return '未知设备 Unknown device';
+  let kind = '电脑 Computer';
+  if (/iPad|Tablet/i.test(u)) kind = '平板 Tablet';
+  else if (/iPhone|Android.*Mobile|Mobile/i.test(u)) kind = '手机 Phone';
+  else if (/Android/i.test(u)) kind = '平板 Tablet';
+  let browser = '';
+  if (/MicroMessenger/i.test(u)) browser = '微信 WeChat';
+  else if (/Edg\//i.test(u)) browser = 'Edge';
+  else if (/OPR\/|Opera/i.test(u)) browser = 'Opera';
+  else if (/Firefox\//i.test(u)) browser = 'Firefox';
+  else if (/CriOS|Chrome\//i.test(u)) browser = 'Chrome';
+  else if (/Safari\//i.test(u)) browser = 'Safari';
+  return browser ? `${kind} · ${browser}` : kind;
+}
+// Best-effort like logAudit: a logging failure must never fail (or
+// block) the login itself. Keeps roughly the last 180 days.
+async function recordLoginLog(db, req, { userId, username, success }) {
+  try {
+    await ensureAuxTables(db);
+    const ua = req.headers.get('User-Agent') || '';
+    const now = Date.now();
+    await db.prepare(
+      'INSERT INTO login_logs (id, user_id, username, success, ip, device, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(
+      crypto.randomUUID(), userId ?? null, String(username || '').slice(0, 64),
+      success ? 1 : 0, clientIp(req), describeDevice(ua), ua.slice(0, 300), now,
+    ).run();
+    await db.prepare('DELETE FROM login_logs WHERE created_at < ?')
+      .bind(now - 180 * 24 * 60 * 60 * 1000).run();
+  } catch { /* login must not fail because of the record */ }
 }
 async function checkRateLimit(db, key, maxFailures) {
   await ensureAuxTables(db);
@@ -1555,7 +1599,13 @@ async function handleLogin(req, env) {
   }
   const name = username.trim();
   const rateKey = 'login:' + (await sha256Hex(clientIp(req) + '\n' + name.toLowerCase()));
-  await checkRateLimit(env.DB, rateKey, LOGIN_MAX_FAILURES);
+  try {
+    await checkRateLimit(env.DB, rateKey, LOGIN_MAX_FAILURES);
+  } catch (e) {
+    // Locked-out attempts are still attempts — record them too.
+    await recordLoginLog(env.DB, req, { userId: null, username: name, success: false });
+    throw e;
+  }
   const row = await env.DB.prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
     .bind(name)
     .first();
@@ -1563,6 +1613,9 @@ async function handleLogin(req, env) {
   // never reveal which one failed.
   if (!row || row.disabled === 1 || !(await verifyPassword(password, row.salt, row.password_hash))) {
     await recordRateFailure(env.DB, rateKey, LOGIN_MAX_FAILURES);
+    await recordLoginLog(env.DB, req, {
+      userId: row ? row.id : null, username: name, success: false,
+    });
     throw new HttpError(401, 'invalid_credentials');
   }
   await clearRateLimit(env.DB, rateKey);
@@ -1582,6 +1635,7 @@ async function handleLogin(req, env) {
     ]);
   } catch { /* best effort */ }
   const { token } = await issueSession(env.DB, row.id);
+  await recordLoginLog(env.DB, req, { userId: row.id, username: row.username, success: true });
   return json({ token, user: publicUser(row) }, 200, req);
 }
 
@@ -3408,6 +3462,39 @@ async function handleAdminAuditLog(req, env, user) {
   return json({ entries: res.results || [], total: totalRow ? totalRow.n : 0 }, 200, req);
 }
 
+// Login records for Settings → 登录记录： who logged in when, success
+// or failure, from what device. Admins with admin.users only (same
+// gate as the audit log). Optional ?username= filters to one account.
+async function handleAdminLoginLogs(req, env, user) {
+  requireAdmin(user);
+  requireAdminPerm(user, 'users');
+  await ensureAuxTables(env.DB);
+  const url = new URL(req.url);
+  let limit = Number.parseInt(url.searchParams.get('limit') || '200', 10);
+  if (!Number.isFinite(limit)) limit = 200;
+  limit = Math.min(500, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const filterName = (url.searchParams.get('username') || '').trim();
+  const where = filterName ? 'WHERE username = ? COLLATE NOCASE' : '';
+  const binds = filterName ? [filterName] : [];
+  const res = await env.DB.prepare(
+    `SELECT id, user_id, username, success, ip, device, created_at
+     FROM login_logs ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+  ).bind(...binds, limit, offset).all();
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM login_logs ${where}`,
+  ).bind(...binds).first();
+  const names = await env.DB.prepare(
+    'SELECT DISTINCT username FROM login_logs ORDER BY username ASC',
+  ).all();
+  return json({
+    entries: res.results || [],
+    total: totalRow ? totalRow.n : 0,
+    usernames: (names.results || []).map((r) => r.username),
+  }, 200, req);
+}
+
 const CLEAR_SCOPE_TABLES = {
   warehouse: ['warehouse_sessions', 'warehouse_checks'],
   suit: ['suit_orders'],
@@ -4883,6 +4970,9 @@ export default {
       }
       if (path === '/api/admin/audit-log' && method === 'GET') {
         return await handleAdminAuditLog(request, env, user);
+      }
+      if (path === '/api/admin/login-logs' && method === 'GET') {
+        return await handleAdminLoginLogs(request, env, user);
       }
       if (path === '/api/admin/clear' && method === 'POST') {
         return await handleAdminClear(request, env, user);

@@ -696,6 +696,57 @@ check('pre-reset password login fails', r.status === 401, JSON.stringify(r.data)
 r = await call('/api/auth/login', { method: 'POST', body: { username: 'Pw Clerk', password: 'reset-password-77' } });
 check('reset password login works', r.status === 200 && !!r.data.token, JSON.stringify(r.data));
 
+console.log('== 11. login records ==');
+const logUser = seedUser('Log Clerk', 'staff', PW, '文员',
+  JSON.stringify({ ...clone(FULL_STAFF), learn: { access: true, manage: false } }));
+const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+r = await call('/api/auth/login', {
+  method: 'POST', headers: { 'User-Agent': IPHONE_UA, 'CF-Connecting-IP': '203.0.113.9' },
+  body: { username: 'Log Clerk', password: 'wrong-password' },
+});
+check('failed login still 401', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/auth/login', {
+  method: 'POST', headers: { 'User-Agent': IPHONE_UA, 'CF-Connecting-IP': '203.0.113.9' },
+  body: { username: 'Log Clerk', password: PW },
+});
+check('successful login 200', r.status === 200 && !!r.data.token, JSON.stringify(r.data));
+const tLog = r.data.token;
+r = await call('/api/auth/login', {
+  method: 'POST', body: { username: 'No Such Person', password: 'whatever-123' },
+});
+check('unknown-user login 401', r.status === 401, JSON.stringify(r.data));
+r = await call('/api/admin/login-logs?limit=200', { token: tCody });
+const logEntries = (r.data && r.data.entries) || [];
+const mine = logEntries.filter((e) => e.username === 'Log Clerk');
+check('admin reads login logs 200 with entries+total+usernames',
+  r.status === 200 && logEntries.length > 0 && r.data.total >= logEntries.length &&
+  Array.isArray(r.data.usernames) && r.data.usernames.includes('Log Clerk'),
+  JSON.stringify(r.data).slice(0, 300));
+check('success + failure both recorded for Log Clerk',
+  mine.some((e) => e.success === 1) && mine.some((e) => e.success === 0),
+  JSON.stringify(mine));
+check('record carries time, ip and plain-words device',
+  mine.every((e) => e.created_at > 0 && e.ip === '203.0.113.9' &&
+    /手机/.test(e.device) && /Safari/.test(e.device)),
+  JSON.stringify(mine));
+check('unknown username recorded as typed',
+  logEntries.some((e) => e.username === 'No Such Person' && e.success === 0),
+  JSON.stringify(logEntries.slice(0, 3)));
+check('newest first (created_at descending)',
+  logEntries.every((e, i) => i === 0 || logEntries[i - 1].created_at >= e.created_at));
+check('latest attempt overall is the unknown-user failure',
+  logEntries[0].username === 'No Such Person' && logEntries[0].success === 0,
+  JSON.stringify(logEntries[0]));
+r = await call('/api/admin/login-logs?username=' + encodeURIComponent('log clerk'), { token: tCody });
+check('username filter (case-insensitive) returns only that account',
+  r.status === 200 && r.data.entries.length === mine.length &&
+  r.data.entries.every((e) => e.username === 'Log Clerk'),
+  JSON.stringify(r.data).slice(0, 300));
+r = await call('/api/admin/login-logs', { token: tLog });
+check('non-admin login logs 403', r.status === 403, JSON.stringify(r.data));
+r = await call('/api/admin/login-logs');
+check('no-login login logs 401', r.status === 401, JSON.stringify(r.data));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length) console.log('failures:', failures.join(', '));
 process.exit(failed ? 1 : 0);
