@@ -86,6 +86,14 @@ const auditor = seedUser('auditor', 'staff', PW, '稽核');       // legacy shap
 const boss = seedUser('boss', 'staff', PW, '老板');
 const clerkA = seedUser('clerkA', 'staff', PW, '文员A');
 const clerkB = seedUser('clerkB', 'staff', PW, '文员B');
+// Settings split: 名单设置 only / 扣分标准 only / legacy manage
+// (stored before employees/standards existed) / manage with both
+// sub-switches explicitly off (manage still covers settings).
+const fsaPerms = (fsa) => JSON.stringify({ ...FULL_STAFF, fsa });
+const listOnly = seedUser('listOnly', 'staff', PW, '文员B', fsaPerms({ view: true, deduct: false, manage: false, employees: true, standards: false }));
+const stdOnly = seedUser('stdOnly', 'staff', PW, '文员B', fsaPerms({ view: true, deduct: false, manage: false, employees: false, standards: true }));
+const legacyManage = seedUser('legacyManage', 'staff', PW, '文员B', fsaPerms({ view: true, deduct: false, manage: true }));
+const manageOff = seedUser('manageOff', 'staff', PW, '文员B', fsaPerms({ view: true, deduct: false, manage: true, employees: false, standards: false }));
 
 const r2 = new Map();
 const env = {
@@ -131,16 +139,20 @@ const tAud = await login(auditor);
 const tBoss = await login(boss);
 const tA = await login(clerkA);
 const tB = await login(clerkB);
+const tList = await login(listOnly);
+const tStd = await login(stdOnly);
+const tLegacy = await login(legacyManage);
+const tManageOff = await login(manageOff);
 
 console.log('== 1. fsa permission parsing / duty derivation ==');
 let r = await call('/api/auth/me', { token: tCody });
-check('admin fsa all true', r.data.user.permissions.fsa.view && r.data.user.permissions.fsa.deduct && r.data.user.permissions.fsa.manage);
+check('admin fsa all true', r.data.user.permissions.fsa.view && r.data.user.permissions.fsa.deduct && r.data.user.permissions.fsa.manage && r.data.user.permissions.fsa.employees && r.data.user.permissions.fsa.standards);
 r = await call('/api/auth/me', { token: tAud });
-check('稽核 duty: view+deduct, no manage', r.data.user.permissions.fsa.view === true && r.data.user.permissions.fsa.deduct === true && r.data.user.permissions.fsa.manage === false, JSON.stringify(r.data.user.permissions.fsa));
+check('稽核 duty: view+deduct, no manage/settings', r.data.user.permissions.fsa.view === true && r.data.user.permissions.fsa.deduct === true && r.data.user.permissions.fsa.manage === false && r.data.user.permissions.fsa.employees === false && r.data.user.permissions.fsa.standards === false, JSON.stringify(r.data.user.permissions.fsa));
 r = await call('/api/auth/me', { token: tBoss });
-check('老板 duty: fsa all true', r.data.user.permissions.fsa.view && r.data.user.permissions.fsa.deduct && r.data.user.permissions.fsa.manage);
+check('老板 duty: fsa all true', r.data.user.permissions.fsa.view && r.data.user.permissions.fsa.deduct && r.data.user.permissions.fsa.manage && r.data.user.permissions.fsa.employees && r.data.user.permissions.fsa.standards);
 r = await call('/api/auth/me', { token: tA });
-check('文员A duty: view+manage, no deduct', r.data.user.permissions.fsa.view === true && r.data.user.permissions.fsa.manage === true && r.data.user.permissions.fsa.deduct === false);
+check('文员A duty: view+manage+settings, no deduct', r.data.user.permissions.fsa.view === true && r.data.user.permissions.fsa.manage === true && r.data.user.permissions.fsa.employees === true && r.data.user.permissions.fsa.standards === true && r.data.user.permissions.fsa.deduct === false);
 r = await call('/api/auth/me', { token: tB });
 check('文员B duty: no fsa access', !r.data.user.permissions.fsa.view && !r.data.user.permissions.fsa.deduct && !r.data.user.permissions.fsa.manage);
 r = await call('/api/fsa/bootstrap', { token: tB });
@@ -241,6 +253,38 @@ r = await call('/api/fsa/bootstrap', { token: tAud });
 check('bootstrap employees now 2', r.data.employees.length === 2);
 r = await call('/api/fsa/deductions', { method: 'POST', token: tAud, body: { emp_no: 'E003', seat_no: 'B01', date: '2026-12-12', time: '08:00', rule_id: rulePhone.id, photos: [], note: '' } });
 check('deduct deleted employee 400', r.status === 400 && r.data.error === 'employee_not_found');
+
+console.log('== 10. settings split: 名单设置 vs 扣分标准 ==');
+r = await call('/api/auth/me', { token: tLegacy });
+check('legacy manage (no sub-keys) defaults employees+standards on', r.data.user.permissions.fsa.employees === true && r.data.user.permissions.fsa.standards === true, JSON.stringify(r.data.user.permissions.fsa));
+r = await call('/api/fsa/employees', { method: 'POST', token: tList, body: { employees: [{ emp_no: 'E010', name: 'List Only' }] } });
+check('名单设置 only: can add employee', r.status === 200 && r.data.employees.some((e) => e.emp_no === 'E010'), JSON.stringify(r.data));
+r = await call('/api/fsa/config', { method: 'POST', token: tList, body: { seats: ['A01', 'A02', 'B01', 'C01'] } });
+check('名单设置 only: can save seats', r.status === 200 && r.data.seats.includes('C01'));
+r = await call('/api/fsa/config', { method: 'POST', token: tList, body: { bonus: { full: 95, half: 90, stop: 70 } } });
+check('名单设置 only: cannot save bonus 403 fsa.standards', r.status === 403 && /fsa\.standards/.test(r.data.detail || ''), JSON.stringify(r.data));
+r = await call('/api/fsa/config', { method: 'POST', token: tList, body: { rules: [{ zh: '测试条款', en: 'Test rule', points: 3 }] } });
+check('名单设置 only: cannot save rules 403', r.status === 403);
+r = await call('/api/fsa/employees', { method: 'POST', token: tStd, body: { employees: [{ emp_no: 'E011', name: 'Std Only' }] } });
+check('扣分标准 only: cannot add employee 403 fsa.employees', r.status === 403 && /fsa\.employees/.test(r.data.detail || ''), JSON.stringify(r.data));
+r = await call('/api/fsa/employees/delete', { method: 'POST', token: tStd, body: { emp_no: 'E010' } });
+check('扣分标准 only: cannot delete employee 403', r.status === 403);
+r = await call('/api/fsa/config', { method: 'POST', token: tStd, body: { seats: ['X01'] } });
+check('扣分标准 only: cannot save seats 403', r.status === 403);
+r = await call('/api/fsa/config', { method: 'POST', token: tStd, body: { bonus: { full: 95, half: 90, stop: 70 } } });
+check('扣分标准 only: can save bonus', r.status === 200 && r.data.bonus.full === 95);
+r = await call('/api/fsa/config', { method: 'POST', token: tStd, body: { seats: ['X01'], bonus: { full: 95, half: 90, stop: 70 } } });
+check('mixed patch seats+bonus needs both rights 403', r.status === 403);
+r = await call('/api/fsa/employees/delete', { method: 'POST', token: tList, body: { emp_no: 'E010' } });
+check('名单设置 only: can delete employee', r.status === 200);
+r = await call('/api/fsa/employees', { method: 'POST', token: tLegacy, body: { employees: [{ emp_no: 'E012', name: 'Legacy Manage' }] } });
+check('legacy manage: can add employee (not locked out)', r.status === 200);
+r = await call('/api/fsa/config', { method: 'POST', token: tLegacy, body: { bonus: { full: 95, half: 90, stop: 70 } } });
+check('legacy manage: can save bonus (not locked out)', r.status === 200);
+r = await call('/api/fsa/config', { method: 'POST', token: tManageOff, body: { seats: ['A01'] } });
+check('manage covers settings even with sub-switches off', r.status === 200);
+r = await call('/api/fsa/bootstrap', { token: tList });
+check('bootstrap still fsa.view (listOnly has view)', r.status === 200 && r.data.permissions.employees === true && r.data.permissions.standards === false);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -220,7 +220,7 @@ function defaultPermissions(role) {
       // settings (the learn handlers also let role admin through
       // regardless of a stored false, same as the other admin gates).
       learn: { access: true, manage: true },
-      fsa: { view: true, deduct: true, manage: true },
+      fsa: { view: true, deduct: true, manage: true, employees: true, standards: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -247,7 +247,10 @@ function defaultPermissions(role) {
     learn: { access: false, manage: false },
     // v16 FSA audit: opt-in; duty derivation in parsePermissions
     // covers accounts stored before the fsa key existed.
-    fsa: { view: false, deduct: false, manage: false },
+    // employees = 名单设置 (employee + seat lists), standards =
+    // 扣分标准 (rules/points + bonus tiers); manage (appeals) also
+    // covers both settings writes on the server.
+    fsa: { view: false, deduct: false, manage: false, employees: false, standards: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -276,9 +279,9 @@ const BULK_DUTY_PRESETS = {
 // deducts, the boss does everything, Clerk A manages (appeals and
 // standards) but does not deduct unless an admin ticks it.
 const FSA_DUTY_PRESETS = {
-  '稽核': { view: true, deduct: true, manage: false },
-  '老板': { view: true, deduct: true, manage: true },
-  '文员A': { view: true, deduct: false, manage: true },
+  '稽核': { view: true, deduct: true, manage: false, employees: false, standards: false },
+  '老板': { view: true, deduct: true, manage: true, employees: true, standards: true },
+  '文员A': { view: true, deduct: false, manage: true, employees: true, standards: true },
 };
 
 function normalizePermissions(role, input, base = defaultPermissions(role)) {
@@ -373,6 +376,17 @@ function parsePermissions(raw, role, duty = '') {
   if (!('fsa' in parsed)) {
     const preset = FSA_DUTY_PRESETS[duty];
     if (preset) out.fsa = { ...preset };
+  }
+  // Settings split (名单设置 / 扣分标准）: accounts stored before
+  // employees/standards existed have manage but no sub-keys — they
+  // keep both settings rights (nobody gets locked out).
+  const fsaStored = parsed.fsa;
+  if (out.fsa.manage && (!fsaStored || typeof fsaStored !== 'object')) {
+    out.fsa.employees = true;
+    out.fsa.standards = true;
+  } else if (fsaStored && typeof fsaStored === 'object' && out.fsa.manage) {
+    if (typeof fsaStored.employees !== 'boolean') out.fsa.employees = true;
+    if (typeof fsaStored.standards !== 'boolean') out.fsa.standards = true;
   }
   return out;
 }
@@ -4932,6 +4946,12 @@ function requireFsa(user, key) {
     throw new HttpError(403, 'forbidden', `missing permission fsa.${key}`);
   }
 }
+// Settings writes: the split right OR manage (appeals/full manager).
+function requireFsaSetting(user, key) {
+  if (!hasPerm(user.permissions, 'fsa', key) && !hasPerm(user.permissions, 'fsa', 'manage')) {
+    throw new HttpError(403, 'forbidden', `missing permission fsa.${key}`);
+  }
+}
 function validFsaRules(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > 100) return null;
   const out = [];
@@ -5044,7 +5064,7 @@ async function handleFsaEmployeeLookup(req, env, user) {
 // POST /api/fsa/employees {employees:[{emp_no,name,team}]} — upsert
 // by emp_no (single add/edit and paste-import share this path).
 async function handleFsaUpsertEmployees(req, env, user) {
-  requireFsa(user, 'manage');
+  requireFsaSetting(user, 'employees');
   const body = await readJson(req);
   const list = Array.isArray(body.employees) ? body.employees : [body];
   if (!list.length || list.length > 1000) {
@@ -5077,7 +5097,7 @@ async function handleFsaUpsertEmployees(req, env, user) {
 
 // POST /api/fsa/employees/delete {emp_no} — soft delete (history kept).
 async function handleFsaDeleteEmployee(req, env, user) {
-  requireFsa(user, 'manage');
+  requireFsaSetting(user, 'employees');
   const body = await readJson(req);
   const no = typeof body.emp_no === 'string' ? body.emp_no.trim() : '';
   if (!no) throw new HttpError(400, 'invalid_request', 'emp_no is required');
@@ -5096,8 +5116,14 @@ async function handleGetFsaConfig(req, env, user) {
   return json(await readFsaConfig(env.DB), 200, req);
 }
 async function handlePostFsaConfig(req, env, user) {
-  requireFsa(user, 'manage');
   const body = await readJson(req);
+  // 名单设置 covers seats; 扣分标准 covers rules + bonus tiers.
+  // A patch touching both needs both rights (or manage).
+  if (body.seats !== undefined) requireFsaSetting(user, 'employees');
+  if (body.rules !== undefined || body.bonus !== undefined) requireFsaSetting(user, 'standards');
+  if (body.seats === undefined && body.rules === undefined && body.bonus === undefined) {
+    requireFsa(user, 'manage');
+  }
   const updates = [];
   if (body.rules !== undefined) {
     const rules = validFsaRules(body.rules);
