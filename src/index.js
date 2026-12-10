@@ -20,6 +20,7 @@ const ALLOWED_ORIGINS = new Set([
   'https://zptb-orders.1316668677.workers.dev',
   'https://zptb-hub.1316668677.workers.dev',
   'https://zptb-learn.1316668677.workers.dev',
+  'https://zptb-fsa.1316668677.workers.dev',
 ]);
 
 // Business tables and the permission each operation needs.
@@ -219,6 +220,7 @@ function defaultPermissions(role) {
       // settings (the learn handlers also let role admin through
       // regardless of a stored false, same as the other admin gates).
       learn: { access: true, manage: true },
+      fsa: { view: true, deduct: true, manage: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -243,6 +245,9 @@ function defaultPermissions(role) {
     // sub-key), which parses to false here — never auto-completed
     // into access or course settings.
     learn: { access: false, manage: false },
+    // v16 FSA audit: opt-in; duty derivation in parsePermissions
+    // covers accounts stored before the fsa key existed.
+    fsa: { view: false, deduct: false, manage: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -266,6 +271,16 @@ const BULK_DUTY_PRESETS = {
 
 // Overlay caller-supplied values on a base permission object; unknown
 // keys and non-boolean values are ignored.
+// v16 FSA duty presets, applied ONLY when stored permissions have
+// no fsa key at all (accounts created before v16): the auditor
+// deducts, the boss does everything, Clerk A manages (appeals and
+// standards) but does not deduct unless an admin ticks it.
+const FSA_DUTY_PRESETS = {
+  '稽核': { view: true, deduct: true, manage: false },
+  '老板': { view: true, deduct: true, manage: true },
+  '文员A': { view: true, deduct: false, manage: true },
+};
+
 function normalizePermissions(role, input, base = defaultPermissions(role)) {
   const out = JSON.parse(JSON.stringify(base));
   if (input && typeof input === 'object' && !Array.isArray(input)) {
@@ -354,6 +369,10 @@ function parsePermissions(raw, role, duty = '') {
   if (!('bulk' in parsed)) {
     const preset = BULK_DUTY_PRESETS[duty];
     if (preset) out.bulk = { ...preset };
+  }
+  if (!('fsa' in parsed)) {
+    const preset = FSA_DUTY_PRESETS[duty];
+    if (preset) out.fsa = { ...preset };
   }
   return out;
 }
@@ -513,6 +532,28 @@ async function ensureAuxTables(db) {
       user_agent TEXT, created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_login_logs_created ON login_logs(created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_login_logs_username ON login_logs(username, created_at DESC)'),
+    // v16 FSA audit: factory employees (by employee number) and
+    // point deductions with evidence photo keys. Rules / seats /
+    // bonus tiers live in settings (fsa_rules / fsa_seats / fsa_bonus).
+    db.prepare(`CREATE TABLE IF NOT EXISTS fsa_employees (
+      id TEXT PRIMARY KEY, emp_no TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+      team TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS fsa_deductions (
+      id TEXT PRIMARY KEY, employee_id TEXT, emp_no TEXT NOT NULL,
+      employee_name TEXT NOT NULL DEFAULT '', team TEXT NOT NULL DEFAULT '',
+      seat_no TEXT NOT NULL DEFAULT '', date TEXT NOT NULL, time TEXT NOT NULL,
+      rule_id TEXT NOT NULL DEFAULT '', rule_zh TEXT NOT NULL DEFAULT '',
+      rule_en TEXT NOT NULL DEFAULT '', points INTEGER NOT NULL,
+      photos TEXT NOT NULL DEFAULT '[]', note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active',
+      appeal_status TEXT NOT NULL DEFAULT '',
+      cancel_reason TEXT NOT NULL DEFAULT '',
+      decided_by TEXT, decided_by_name TEXT NOT NULL DEFAULT '', decided_at INTEGER,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_fsa_deductions_date ON fsa_deductions(date, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_fsa_deductions_emp ON fsa_deductions(emp_no, date)'),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -1214,6 +1255,8 @@ const BACKUP_TABLES = [
   ['bulk_edit_requests', 'SELECT * FROM bulk_edit_requests', false],
   ['file_objects', 'SELECT key, site, owner_id, name, content_type, size, created_at FROM file_objects', false],
   ['notifications', 'SELECT * FROM notifications', false],
+  ['fsa_employees', 'SELECT * FROM fsa_employees', false],
+  ['fsa_deductions', 'SELECT * FROM fsa_deductions', false],
   ['learn_assignments', 'SELECT * FROM learn_assignments', false],
   ['learn_progress', 'SELECT * FROM learn_progress', false],
   ['learn_quiz_sessions', 'SELECT * FROM learn_quiz_sessions', false],
@@ -3282,10 +3325,17 @@ function fileExtension(name) {
 
 // POST /api/files {name, content_type, data_base64}
 async function handleFileUpload(req, env, user) {
-  if (!hasPerm(user.permissions, 'bulk', 'create') && !hasPerm(user.permissions, 'bulk', 'edit')) {
+  const body = await readJson(req);
+  // v16: evidence photos for FSA deductions upload with site:'fsa'
+  // and need fsa.deduct; bulk attachments keep the bulk gate.
+  const site = body.site === 'fsa' ? 'fsa' : 'bulk';
+  if (site === 'fsa') {
+    if (!hasPerm(user.permissions, 'fsa', 'deduct')) {
+      throw new HttpError(403, 'forbidden', 'missing permission fsa.deduct');
+    }
+  } else if (!hasPerm(user.permissions, 'bulk', 'create') && !hasPerm(user.permissions, 'bulk', 'edit')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.create or bulk.edit');
   }
-  const body = await readJson(req);
   const name = typeof body.name === 'string' ? sanitizeFileName(body.name) : '';
   if (!name || name === '.' || name === '..') {
     throw new HttpError(400, 'invalid_request', 'invalid file name');
@@ -3323,26 +3373,32 @@ async function handleFileUpload(req, env, user) {
   if (body.size !== undefined && Number(body.size) !== bytes.byteLength) {
     throw new HttpError(400, 'invalid_request', 'size does not match data_base64');
   }
-  const objectKey = `files/bulk/${crypto.randomUUID()}/${name}`;
+  const objectKey = `files/${site}/${crypto.randomUUID()}/${name}`;
   await env.PHOTOS.put(objectKey, bytes, { httpMetadata: { contentType } });
   try {
     await env.DB.prepare(
       'INSERT INTO file_objects (key, site, owner_id, name, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).bind(objectKey, 'bulk', user.id, name, contentType, bytes.byteLength, Date.now()).run();
+    ).bind(objectKey, site, user.id, name, contentType, bytes.byteLength, Date.now()).run();
   } catch (err) {
     try { await env.PHOTOS.delete(objectKey); } catch { /* best effort */ }
     throw err;
   }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'file_upload',
-    tableName: 'bulk_orders', rowId: null, detail: objectKey,
+    tableName: site === 'fsa' ? 'fsa_deductions' : 'bulk_orders', rowId: null, detail: objectKey,
   });
   return json({ key: objectKey, name, content_type: contentType, size: bytes.byteLength }, 201, req);
 }
 
 // GET /api/files/<key>
 async function handleFileDownload(req, env, user) {
-  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+  const isFsaKey = new URL(req.url).pathname.includes('/api/files/files%2Ffsa%2F') ||
+    new URL(req.url).pathname.includes('/api/files/files/fsa/');
+  if (isFsaKey) {
+    if (!hasPerm(user.permissions, 'fsa', 'view')) {
+      throw new HttpError(403, 'forbidden', 'missing permission fsa.view');
+    }
+  } else if (!hasPerm(user.permissions, 'bulk', 'view')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
   const url = new URL(req.url);
@@ -4838,6 +4894,379 @@ async function handleLearnAdminAssignments(req, env, user) {
   return json({ user_id: target.id, assignments: rows }, 200, req);
 }
 
+
+// ---------- FSA audit (v16) ----------
+// Factory Standards Auditor point deductions. Full score 100 per
+// employee per month; rules/seats/bonus tiers are settings-backed
+// config with the defaults below (approved 2026-12-10). Deductions
+// are immediate (no manual sync): the auditor submits from the
+// workshop and the record is on the server at once. Points are
+// always taken from the server-side rule, never from the client.
+const FSA_FULL_SCORE = 100;
+const DEFAULT_FSA_RULES = [
+  { id: 'r-desk-messy', zh: '桌面不整齐 / 衣服乱放', en: 'Messy table / garments left around', points: 2 },
+  { id: 'r-floor-garments', zh: '地上堆衣服', en: 'Garments piled on the floor', points: 2 },
+  { id: 'r-uniform', zh: '工服围裙没穿好 / 头发没扎', en: 'Uniform/apron not worn properly / hair not tied', points: 2 },
+  { id: 'r-desk-end', zh: '下班桌面没整理', en: 'Table not tidied at end of shift', points: 5 },
+  { id: 'r-phone', zh: '上班玩手机', en: 'Using phone during work', points: 5 },
+  { id: 'r-late', zh: '迟到', en: 'Late for work', points: 5 },
+  { id: 'r-no-sign', zh: '自检表没签字（组长）', en: 'Self-check form not signed (team leader)', points: 5 },
+  { id: 'r-eating', zh: '吃饭区域外吃东西 / 饭盒进车间', en: 'Eating outside the eating area / lunch box in workshop', points: 5 },
+  { id: 'r-qc-miss', zh: 'QC查漏，次品流到下一道', en: 'QC missed a defect; it reached the next process', points: 10 },
+  { id: 'r-rework-no-recheck', zh: '返工没复查就放行', en: 'Rework passed on without QC re-check', points: 10 },
+  { id: 'r-machine-hide', zh: '机器问题瞒报 / 自己乱修', en: 'Machine problem hidden / repaired without reporting', points: 10 },
+  { id: 'r-needle', zh: '断针没找回交上', en: 'Broken needle not found and handed in', points: 10 },
+  { id: 'r-quarrel', zh: '吵架', en: 'Quarrelling', points: 10 },
+  { id: 'r-cover-up', zh: '组长包庇', en: 'Team leader covering up', points: 20 },
+  { id: 'r-steal', zh: '偷布料边角料带走', en: 'Taking fabric / offcuts away', points: 20 },
+  { id: 'r-photo-leak', zh: '拍照外发客户款式 / 纸样 / 价格', en: 'Photographing and sending out customer styles / patterns / prices', points: 20 },
+  { id: 'r-drunk', zh: '喝酒来上班', en: 'Coming to work after drinking', points: 20 },
+  { id: 'r-fight', zh: '打架', en: 'Fighting', points: 20 },
+  { id: 'r-outsider', zh: '带外人进车间', en: 'Bringing outsiders into the workshop', points: 20 },
+];
+const DEFAULT_FSA_BONUS = { full: 95, half: 90, stop: 70 };
+const FSA_CONFIG_KEYS = { rules: 'fsa_rules', seats: 'fsa_seats', bonus: 'fsa_bonus' };
+
+function requireFsa(user, key) {
+  if (!hasPerm(user.permissions, 'fsa', key)) {
+    throw new HttpError(403, 'forbidden', `missing permission fsa.${key}`);
+  }
+}
+function validFsaRules(value) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) return null;
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const zh = typeof item.zh === 'string' ? item.zh.trim() : '';
+    const en = typeof item.en === 'string' ? item.en.trim() : '';
+    const points = Number(item.points);
+    if (!zh || zh.length > 80 || en.length > 160) return null;
+    if (!Number.isInteger(points) || points < 0 || points > 100) return null;
+    let id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id || id.length > 64 || seen.has(id)) id = 'r-' + crypto.randomUUID().slice(0, 8);
+    seen.add(id);
+    out.push({ id, zh, en, points });
+  }
+  return out;
+}
+function validFsaSeats(value) {
+  if (!Array.isArray(value) || value.length > 500) return null;
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    const s = item.trim();
+    if (!s || s.length > 20) return null;
+    if (!out.includes(s)) out.push(s);
+  }
+  return out;
+}
+function validFsaBonus(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const full = Number(value.full), half = Number(value.half), stop = Number(value.stop);
+  if (![full, half, stop].every((n) => Number.isFinite(n) && n >= 0 && n <= 100)) return null;
+  if (!(full >= half && half >= stop)) return null;
+  return { full, half, stop };
+}
+async function readFsaConfig(db) {
+  let stored = {};
+  try {
+    const res = await db.prepare('SELECT key, value FROM settings WHERE key IN (?, ?, ?)')
+      .bind(...Object.values(FSA_CONFIG_KEYS)).all();
+    for (const r of res.results || []) stored[r.key] = r.value;
+  } catch { /* settings absent: defaults */ }
+  const parse = (key) => { try { return JSON.parse(stored[key]); } catch { return null; } };
+  return {
+    rules: validFsaRules(parse(FSA_CONFIG_KEYS.rules)) || DEFAULT_FSA_RULES.map((r) => ({ ...r })),
+    seats: validFsaSeats(parse(FSA_CONFIG_KEYS.seats)) || [],
+    bonus: validFsaBonus(parse(FSA_CONFIG_KEYS.bonus)) || { ...DEFAULT_FSA_BONUS },
+    full_score: FSA_FULL_SCORE,
+  };
+}
+function fsaEmployeeOut(r) {
+  return { id: r.id, emp_no: r.emp_no, name: r.name, team: r.team || '', active: r.active !== 0 };
+}
+function fsaDeductionOut(r) {
+  let photos = [];
+  try { const v = JSON.parse(r.photos || '[]'); if (Array.isArray(v)) photos = v.filter((x) => typeof x === 'string'); } catch { photos = []; }
+  return {
+    id: r.id, employee_id: r.employee_id, emp_no: r.emp_no,
+    employee_name: r.employee_name, team: r.team || '', seat_no: r.seat_no,
+    date: r.date, time: r.time, rule_id: r.rule_id, rule_zh: r.rule_zh,
+    rule_en: r.rule_en, points: r.points, photos, note: r.note || '',
+    status: r.status, appeal_status: r.appeal_status || '',
+    cancel_reason: r.cancel_reason || '',
+    decided_by_name: r.decided_by_name || '', decided_at: r.decided_at,
+    created_by_name: r.created_by_name || '', created_at: r.created_at,
+  };
+}
+function fsaMonthOf(dateStr) { return String(dateStr || '').slice(0, 7); }
+async function fsaMonthDeducted(db, empNo, month) {
+  const row = await db.prepare(
+    "SELECT COALESCE(SUM(points),0) AS total, COUNT(*) AS n FROM fsa_deductions WHERE emp_no = ? AND substr(date,1,7) = ? AND status = 'active'",
+  ).bind(empNo, month).first();
+  return { deducted: row ? Number(row.total) || 0 : 0, count: row ? Number(row.n) || 0 : 0 };
+}
+
+// GET /api/fsa/bootstrap — everything the FSA site needs on open.
+async function handleFsaBootstrap(req, env, user) {
+  requireFsa(user, 'view');
+  const config = await readFsaConfig(env.DB);
+  const res = await env.DB.prepare(
+    'SELECT * FROM fsa_employees WHERE active = 1 ORDER BY emp_no ASC',
+  ).all();
+  return json({
+    ...config,
+    employees: (res.results || []).map(fsaEmployeeOut),
+    permissions: user.permissions.fsa,
+  }, 200, req);
+}
+
+// GET /api/fsa/employee?no=..&month=YYYY-MM — lookup + remaining.
+async function handleFsaEmployeeLookup(req, env, user) {
+  requireFsa(user, 'view');
+  const url = new URL(req.url);
+  const no = (url.searchParams.get('no') || '').trim();
+  if (!no) throw new HttpError(400, 'invalid_request', 'no is required');
+  const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '')
+    ? url.searchParams.get('month') : new Date().toISOString().slice(0, 7);
+  const row = await env.DB.prepare('SELECT * FROM fsa_employees WHERE emp_no = ?').bind(no).first();
+  if (!row || row.active === 0) {
+    return json({ found: false, emp_no: no, month }, 200, req);
+  }
+  const { deducted, count } = await fsaMonthDeducted(env.DB, no, month);
+  return json({
+    found: true, employee: fsaEmployeeOut(row), month,
+    deducted, count, remaining: FSA_FULL_SCORE - deducted, full_score: FSA_FULL_SCORE,
+  }, 200, req);
+}
+
+// POST /api/fsa/employees {employees:[{emp_no,name,team}]} — upsert
+// by emp_no (single add/edit and paste-import share this path).
+async function handleFsaUpsertEmployees(req, env, user) {
+  requireFsa(user, 'manage');
+  const body = await readJson(req);
+  const list = Array.isArray(body.employees) ? body.employees : [body];
+  if (!list.length || list.length > 1000) {
+    throw new HttpError(400, 'invalid_request', 'employees must be 1-1000 rows');
+  }
+  const now = Date.now();
+  const stmts = [];
+  for (const item of list) {
+    const empNo = typeof item?.emp_no === 'string' ? item.emp_no.trim() : '';
+    const name = typeof item?.name === 'string' ? item.name.trim() : '';
+    const team = typeof item?.team === 'string' ? item.team.trim().slice(0, 40) : '';
+    if (!empNo || empNo.length > 32 || !name || name.length > 80) {
+      throw new HttpError(400, 'invalid_request', 'each employee needs emp_no (<=32) and name (<=80)');
+    }
+    stmts.push(env.DB.prepare(
+      `INSERT INTO fsa_employees (id, emp_no, name, team, active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(emp_no) DO UPDATE SET name = excluded.name, team = excluded.team,
+         active = 1, updated_at = excluded.updated_at`,
+    ).bind(crypto.randomUUID(), empNo, name, team, now, now));
+  }
+  await runBatches(env.DB, stmts);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'fsa_employees_upsert',
+    tableName: 'fsa_employees', rowId: null, detail: `${list.length} employees`,
+  });
+  const res = await env.DB.prepare('SELECT * FROM fsa_employees WHERE active = 1 ORDER BY emp_no ASC').all();
+  return json({ employees: (res.results || []).map(fsaEmployeeOut) }, 200, req);
+}
+
+// POST /api/fsa/employees/delete {emp_no} — soft delete (history kept).
+async function handleFsaDeleteEmployee(req, env, user) {
+  requireFsa(user, 'manage');
+  const body = await readJson(req);
+  const no = typeof body.emp_no === 'string' ? body.emp_no.trim() : '';
+  if (!no) throw new HttpError(400, 'invalid_request', 'emp_no is required');
+  await env.DB.prepare('UPDATE fsa_employees SET active = 0, updated_at = ? WHERE emp_no = ?')
+    .bind(Date.now(), no).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'fsa_employee_delete',
+    tableName: 'fsa_employees', rowId: no, detail: null,
+  });
+  return json({ ok: true }, 200, req);
+}
+
+// GET/POST /api/fsa/config — rules / seats / bonus tiers.
+async function handleGetFsaConfig(req, env, user) {
+  requireFsa(user, 'view');
+  return json(await readFsaConfig(env.DB), 200, req);
+}
+async function handlePostFsaConfig(req, env, user) {
+  requireFsa(user, 'manage');
+  const body = await readJson(req);
+  const updates = [];
+  if (body.rules !== undefined) {
+    const rules = validFsaRules(body.rules);
+    if (!rules) throw new HttpError(400, 'invalid_request', 'invalid rules');
+    updates.push([FSA_CONFIG_KEYS.rules, rules]);
+  }
+  if (body.seats !== undefined) {
+    const seats = validFsaSeats(body.seats);
+    if (!seats) throw new HttpError(400, 'invalid_request', 'invalid seats');
+    updates.push([FSA_CONFIG_KEYS.seats, seats]);
+  }
+  if (body.bonus !== undefined) {
+    const bonus = validFsaBonus(body.bonus);
+    if (!bonus) throw new HttpError(400, 'invalid_request', 'invalid bonus tiers');
+    updates.push([FSA_CONFIG_KEYS.bonus, bonus]);
+  }
+  if (!updates.length) throw new HttpError(400, 'invalid_request', 'nothing to update');
+  const now = Date.now();
+  await runBatches(env.DB, updates.map(([key, value]) =>
+    env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).bind(key, JSON.stringify(value), now)));
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'fsa_config_update',
+    tableName: 'settings', rowId: null,
+    detail: updates.map(([k]) => k).join(','),
+  });
+  return json(await readFsaConfig(env.DB), 200, req);
+}
+
+// POST /api/fsa/deductions — submit one deduction (immediate).
+async function handleFsaCreateDeduction(req, env, user) {
+  requireFsa(user, 'deduct');
+  const body = await readJson(req);
+  const empNo = typeof body.emp_no === 'string' ? body.emp_no.trim() : '';
+  const seatNo = typeof body.seat_no === 'string' ? body.seat_no.trim().slice(0, 20) : '';
+  const date = typeof body.date === 'string' ? body.date.trim() : '';
+  const time = typeof body.time === 'string' ? body.time.trim() : '';
+  const ruleId = typeof body.rule_id === 'string' ? body.rule_id.trim() : '';
+  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+  if (!empNo) throw new HttpError(400, 'invalid_request', 'emp_no is required');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'invalid_request', 'date must be YYYY-MM-DD');
+  if (!/^\d{2}:\d{2}$/.test(time)) throw new HttpError(400, 'invalid_request', 'time must be HH:MM');
+  const photos = Array.isArray(body.photos) ? body.photos : [];
+  if (photos.length > 20 || !photos.every((k) => typeof k === 'string' && k.startsWith('files/fsa/') && !k.includes('..') && k.length <= 512)) {
+    throw new HttpError(400, 'invalid_request', 'photos must be files/fsa/ keys, at most 20');
+  }
+  const emp = await env.DB.prepare('SELECT * FROM fsa_employees WHERE emp_no = ?').bind(empNo).first();
+  if (!emp || emp.active === 0) {
+    throw new HttpError(400, 'employee_not_found', `employee ${empNo} not found — add them in FSA settings first`);
+  }
+  const config = await readFsaConfig(env.DB);
+  const rule = config.rules.find((r) => r.id === ruleId);
+  if (!rule) throw new HttpError(400, 'invalid_request', 'unknown rule_id');
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO fsa_deductions (id, employee_id, emp_no, employee_name, team, seat_no,
+       date, time, rule_id, rule_zh, rule_en, points, photos, note, status,
+       created_by, created_by_name, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+  ).bind(id, emp.id, empNo, emp.name, emp.team || '', seatNo, date, time,
+    rule.id, rule.zh, rule.en, rule.points, JSON.stringify(photos), note,
+    user.id, user.username, now).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'fsa_deduct',
+    tableName: 'fsa_deductions', rowId: id,
+    detail: `${empNo} ${emp.name} seat ${seatNo} ${rule.zh} -${rule.points}`,
+  });
+  const month = fsaMonthOf(date);
+  const { deducted, count } = await fsaMonthDeducted(env.DB, empNo, month);
+  const row = await env.DB.prepare('SELECT * FROM fsa_deductions WHERE id = ?').bind(id).first();
+  return json({
+    deduction: fsaDeductionOut(row), month, deducted, count,
+    remaining: FSA_FULL_SCORE - deducted, full_score: FSA_FULL_SCORE,
+  }, 201, req);
+}
+
+// GET /api/fsa/deductions?month=&q=&limit=&offset=
+async function handleFsaListDeductions(req, env, user) {
+  requireFsa(user, 'view');
+  const url = new URL(req.url);
+  const month = url.searchParams.get('month') || '';
+  const q = (url.searchParams.get('q') || '').trim();
+  let limit = Number.parseInt(url.searchParams.get('limit') || '200', 10);
+  if (!Number.isFinite(limit)) limit = 200;
+  limit = Math.min(500, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const where = [];
+  const params = [];
+  if (/^\d{4}-\d{2}$/.test(month)) { where.push('substr(date,1,7) = ?'); params.push(month); }
+  if (q) {
+    where.push('(emp_no LIKE ? OR employee_name LIKE ? OR seat_no LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
+  }
+  const sql = `SELECT * FROM fsa_deductions ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY date DESC, time DESC, created_at DESC LIMIT ? OFFSET ?`;
+  const res = await env.DB.prepare(sql).bind(...params, limit, offset).all();
+  return json({ deductions: (res.results || []).map(fsaDeductionOut) }, 200, req);
+}
+
+// POST /api/fsa/deductions/:id/decide {action:'uphold'|'cancel', reason}
+// Appeal handling: cancel refunds the points (status flip), the
+// record stays and is marked cancelled with the reason.
+async function handleFsaDecideDeduction(req, env, user, id) {
+  requireFsa(user, 'manage');
+  const body = await readJson(req);
+  const action = body.action;
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+  if (action !== 'uphold' && action !== 'cancel') {
+    throw new HttpError(400, 'invalid_request', "action must be 'uphold' or 'cancel'");
+  }
+  if (action === 'cancel' && !reason) {
+    throw new HttpError(400, 'invalid_request', 'cancel needs a reason');
+  }
+  const row = await env.DB.prepare('SELECT * FROM fsa_deductions WHERE id = ?').bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found');
+  const now = Date.now();
+  if (action === 'cancel') {
+    await env.DB.prepare(
+      `UPDATE fsa_deductions SET status = 'cancelled', appeal_status = 'cancelled',
+         cancel_reason = ?, decided_by = ?, decided_by_name = ?, decided_at = ? WHERE id = ?`,
+    ).bind(reason, user.id, user.username, now, id).run();
+  } else {
+    await env.DB.prepare(
+      `UPDATE fsa_deductions SET appeal_status = 'upheld',
+         decided_by = ?, decided_by_name = ?, decided_at = ? WHERE id = ?`,
+    ).bind(user.id, user.username, now, id).run();
+  }
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: action === 'cancel' ? 'fsa_deduction_cancel' : 'fsa_deduction_uphold',
+    tableName: 'fsa_deductions', rowId: id, detail: reason || null,
+  });
+  const fresh = await env.DB.prepare('SELECT * FROM fsa_deductions WHERE id = ?').bind(id).first();
+  return json({ deduction: fsaDeductionOut(fresh) }, 200, req);
+}
+
+// GET /api/fsa/ranking?month=YYYY-MM — every active employee with
+// the month's deducted total, remaining score and bonus tier.
+async function handleFsaRanking(req, env, user) {
+  requireFsa(user, 'view');
+  const url = new URL(req.url);
+  const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '')
+    ? url.searchParams.get('month') : new Date().toISOString().slice(0, 7);
+  const config = await readFsaConfig(env.DB);
+  const emps = await env.DB.prepare('SELECT * FROM fsa_employees WHERE active = 1 ORDER BY emp_no ASC').all();
+  const sums = await env.DB.prepare(
+    `SELECT emp_no, COALESCE(SUM(points),0) AS deducted, COUNT(*) AS n
+     FROM fsa_deductions WHERE substr(date,1,7) = ? AND status = 'active' GROUP BY emp_no`,
+  ).bind(month).all();
+  const byNo = {};
+  for (const r of sums.results || []) byNo[r.emp_no] = { deducted: Number(r.deducted) || 0, count: Number(r.n) || 0 };
+  const rows = (emps.results || []).map((e) => {
+    const s = byNo[e.emp_no] || { deducted: 0, count: 0 };
+    const score = FSA_FULL_SCORE - s.deducted;
+    const tier = score >= config.bonus.full ? 'full'
+      : score >= config.bonus.half ? 'half' : 'none';
+    return {
+      emp_no: e.emp_no, name: e.name, team: e.team || '',
+      deducted: s.deducted, count: s.count, score, tier,
+      stop_training: score < config.bonus.stop,
+    };
+  }).sort((a, b) => b.score - a.score || a.emp_no.localeCompare(b.emp_no));
+  return json({ month, bonus: config.bonus, full_score: FSA_FULL_SCORE, rows }, 200, req);
+}
+
 // ---------- router ----------
 
 export default {
@@ -5095,6 +5524,39 @@ export default {
       }
       if (path === '/api/learn/admin/assignments' && method === 'POST') {
         return await handleLearnAdminAssignments(request, env, user);
+      }
+
+      // v16 FSA audit.
+      if (path === '/api/fsa/bootstrap' && method === 'GET') {
+        return await handleFsaBootstrap(request, env, user);
+      }
+      if (path === '/api/fsa/employee' && method === 'GET') {
+        return await handleFsaEmployeeLookup(request, env, user);
+      }
+      if (path === '/api/fsa/employees' && method === 'POST') {
+        return await handleFsaUpsertEmployees(request, env, user);
+      }
+      if (path === '/api/fsa/employees/delete' && method === 'POST') {
+        return await handleFsaDeleteEmployee(request, env, user);
+      }
+      if (path === '/api/fsa/config' && method === 'GET') {
+        return await handleGetFsaConfig(request, env, user);
+      }
+      if (path === '/api/fsa/config' && method === 'POST') {
+        return await handlePostFsaConfig(request, env, user);
+      }
+      if (path === '/api/fsa/deductions' && method === 'POST') {
+        return await handleFsaCreateDeduction(request, env, user);
+      }
+      if (path === '/api/fsa/deductions' && method === 'GET') {
+        return await handleFsaListDeductions(request, env, user);
+      }
+      const fsaDecideMatch = /^\/api\/fsa\/deductions\/([^/]+)\/decide$/.exec(path);
+      if (fsaDecideMatch && method === 'POST') {
+        return await handleFsaDecideDeduction(request, env, user, decodeURIComponent(fsaDecideMatch[1]));
+      }
+      if (path === '/api/fsa/ranking' && method === 'GET') {
+        return await handleFsaRanking(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');
