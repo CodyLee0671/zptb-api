@@ -339,8 +339,8 @@ console.log('== 6. pick-list config ==');
 r = await call('/api/bulk/config', { token: tClerkB });
 check('config defaults', r.status === 200 &&
   eq(r.data.sizes, ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL', '6XL', '均码']) &&
-  eq(r.data.styles, ['T恤', 'Polo', '校服', '军装', '衬衫', '裤子', '裙子', '外套']) &&
-  r.data.colors.length === 12 && r.data.colors.includes('藏青色'), JSON.stringify(r.data));
+  eq(r.data.styles, ['T恤 T-Shirt', 'Polo衫 Polo Shirt', '校服 School Uniform', '军装 Military Uniform', '衬衫 Shirt', '裤子 Trousers', '裙子 Skirt', '外套 Jacket']) &&
+  r.data.colors.length === 12 && r.data.colors.includes('藏青色 Navy'), JSON.stringify(r.data));
 r = await call('/api/bulk/config', { token: tNoBulk });
 check('config GET shared: warehouse/procurement/suit view also allowed', r.status === 200);
 r = await call('/api/bulk/config', { method: 'POST', token: tViewOnly, body: { sizes: ['M'] } });
@@ -348,7 +348,7 @@ check('config POST needs bulk.edit 403', r.status === 403);
 r = await call('/api/bulk/config', { method: 'POST', token: tClerkB, body: { sizes: ['2XS', 'XS', 'S', 'M', 'L', 'XL', '2XL', '均码'] } });
 check('config POST adds 2XS', r.status === 200 && r.data.sizes[0] === '2XS', JSON.stringify(r.data));
 r = await call('/api/bulk/config', { token: tBoss });
-check('config persists for others', r.data.sizes.includes('2XS') && r.data.styles.includes('Polo'));
+check('config persists for others', r.data.sizes.includes('2XS') && r.data.styles.includes('Polo衫 Polo Shirt'));
 for (const badBody of [{ sizes: [] }, { sizes: [''] }, { sizes: ['x'.repeat(41)] }, { sizes: Array(101).fill('M') }, { styles: 'Polo' }, {}]) {
   r = await call('/api/bulk/config', { method: 'POST', token: tClerkB, body: badBody });
   check(`config invalid ${JSON.stringify(badBody).slice(0, 40)} 400`, r.status === 400, JSON.stringify(r.data));

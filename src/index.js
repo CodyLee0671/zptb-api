@@ -120,8 +120,8 @@ const ORDER_STATUS_LABELS = { pending: '待生产', producing: '生产中', deli
 // Colours match the warehouse site's fixed 12.
 const DEFAULT_BULK_CONFIG = {
   sizes: ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL', '5XL', '6XL', '均码'],
-  styles: ['T恤', 'Polo', '校服', '军装', '衬衫', '裤子', '裙子', '外套'],
-  colors: ['白色', '黑色', '红色', '黄色', '蓝色', '绿色', '灰色', '藏青色', '粉色', '橙色', '紫色', '棕色'],
+  styles: ['T恤 T-Shirt', 'Polo衫 Polo Shirt', '校服 School Uniform', '军装 Military Uniform', '衬衫 Shirt', '裤子 Trousers', '裙子 Skirt', '外套 Jacket'],
+  colors: ['白色 White', '黑色 Black', '红色 Red', '黄色 Yellow', '蓝色 Blue', '绿色 Green', '灰色 Grey', '藏青色 Navy', '粉色 Pink', '橙色 Orange', '紫色 Purple', '棕色 Brown'],
 };
 const BULK_CONFIG_KEYS = {
   sizes: 'bulk_sizes',
