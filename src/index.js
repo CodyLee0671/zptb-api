@@ -568,6 +568,24 @@ async function ensureAuxTables(db) {
       created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_fsa_deductions_date ON fsa_deductions(date, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_fsa_deductions_emp ON fsa_deductions(emp_no, date)'),
+    // v17 bulk style library （款式库）: factory styles by style no.
+    // Order items reference style_no; selecting a style pre-fills
+    // name/category/fabric/accessories/default price on the order.
+    db.prepare(`CREATE TABLE IF NOT EXISTS bulk_styles (
+      id TEXT PRIMARY KEY, style_no TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+      fabric TEXT NOT NULL DEFAULT '', accessories TEXT NOT NULL DEFAULT '',
+      customer TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '',
+      remark TEXT NOT NULL DEFAULT '',
+      photo_key TEXT, photo_name TEXT NOT NULL DEFAULT '',
+      photo_type TEXT NOT NULL DEFAULT '',
+      pattern_files TEXT NOT NULL DEFAULT '[]',
+      default_price REAL, currency TEXT NOT NULL DEFAULT 'K',
+      active INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_styles_category ON bulk_styles(category, active)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_styles_active ON bulk_styles(active, style_no)'),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -1271,6 +1289,7 @@ const BACKUP_TABLES = [
   ['notifications', 'SELECT * FROM notifications', false],
   ['fsa_employees', 'SELECT * FROM fsa_employees', false],
   ['fsa_deductions', 'SELECT * FROM fsa_deductions', false],
+  ['bulk_styles', 'SELECT * FROM bulk_styles', false],
   ['learn_assignments', 'SELECT * FROM learn_assignments', false],
   ['learn_progress', 'SELECT * FROM learn_progress', false],
   ['learn_quiz_sessions', 'SELECT * FROM learn_quiz_sessions', false],
@@ -3342,10 +3361,16 @@ async function handleFileUpload(req, env, user) {
   const body = await readJson(req);
   // v16: evidence photos for FSA deductions upload with site:'fsa'
   // and need fsa.deduct; bulk attachments keep the bulk gate.
-  const site = body.site === 'fsa' ? 'fsa' : 'bulk';
+  const site = body.site === 'fsa' ? 'fsa' : (body.site === 'bulk-style' ? 'bulk-style' : 'bulk');
   if (site === 'fsa') {
     if (!hasPerm(user.permissions, 'fsa', 'deduct')) {
       throw new HttpError(403, 'forbidden', 'missing permission fsa.deduct');
+    }
+  } else if (site === 'bulk-style') {
+    // Style-library photos / patterns: only 文员A (bulk.approve) or
+    // admin may add them, same as editing the library itself.
+    if (user.role !== 'admin' && !hasPerm(user.permissions, 'bulk', 'approve')) {
+      throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
     }
   } else if (!hasPerm(user.permissions, 'bulk', 'create') && !hasPerm(user.permissions, 'bulk', 'edit')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.create or bulk.edit');
@@ -3399,7 +3424,7 @@ async function handleFileUpload(req, env, user) {
   }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'file_upload',
-    tableName: site === 'fsa' ? 'fsa_deductions' : 'bulk_orders', rowId: null, detail: objectKey,
+    tableName: site === 'fsa' ? 'fsa_deductions' : (site === 'bulk-style' ? 'bulk_styles' : 'bulk_orders'), rowId: null, detail: objectKey,
   });
   return json({ key: objectKey, name, content_type: contentType, size: bytes.byteLength }, 201, req);
 }
@@ -3440,6 +3465,208 @@ async function handleFileDownload(req, env, user) {
       ...corsHeaders(req),
     },
   });
+}
+
+
+// ---------- bulk orders: style library 款式库 (v17) ----------
+//
+// Factory styles keyed by style_no. Anyone with bulk.view may read
+// (order form auto-fill + pick list); only 文员A (bulk.approve) or
+// admin may create/edit/deactivate — enforced here, not just in UI.
+// Photos/patterns upload via POST /api/files with site 'bulk-style'
+// (same approve gate) and download with bulk.view.
+
+function requireBulkStyleWrite(user) {
+  if (user.role !== 'admin' && !hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
+  }
+}
+function bulkStyleOut(r) {
+  let patterns = [];
+  try {
+    const v = JSON.parse(r.pattern_files || '[]');
+    if (Array.isArray(v)) {
+      patterns = v.filter((f) => f && typeof f.key === 'string')
+        .map((f) => ({ key: f.key, name: f.name || '', content_type: f.content_type || '', size: f.size || 0 }));
+    }
+  } catch { patterns = []; }
+  return {
+    id: r.id, style_no: r.style_no, name: r.name, category: r.category || '',
+    fabric: r.fabric || '', accessories: r.accessories || '',
+    customer: r.customer || '', company: r.company || '', remark: r.remark || '',
+    photo_key: r.photo_key || null, photo_name: r.photo_name || '',
+    photo_type: r.photo_type || '', pattern_files: patterns,
+    default_price: r.default_price == null ? null : Number(r.default_price),
+    currency: r.currency || 'K', active: r.active !== 0,
+    created_by_name: r.created_by_name || '',
+    created_at: r.created_at, updated_at: r.updated_at,
+  };
+}
+function likeEscape(s) { return s.replace(/[\\%_]/g, (m) => '\\' + m); }
+
+// GET /api/bulk/styles?q=&category=&active=1|0|all&limit=&offset=
+async function handleListBulkStyles(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  const url = new URL(req.url);
+  const q = (url.searchParams.get('q') || '').trim();
+  const category = (url.searchParams.get('category') || '').trim();
+  const activeParam = url.searchParams.get('active');
+  let limit = Number.parseInt(url.searchParams.get('limit') || '500', 10);
+  if (!Number.isFinite(limit)) limit = 500;
+  limit = Math.min(1000, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const where = [];
+  const params = [];
+  if (activeParam === '0') where.push('active = 0');
+  else if (activeParam !== 'all') where.push('active = 1');
+  if (category) { where.push('category = ?'); params.push(category); }
+  if (q) {
+    const like = '%' + likeEscape(q) + '%';
+    where.push("(style_no LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' OR customer LIKE ? ESCAPE '\\' OR company LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\')");
+    params.push(like, like, like, like, like);
+  }
+  const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM bulk_styles ${whereSql}`)
+    .bind(...params).first();
+  const res = await env.DB.prepare(
+    `SELECT * FROM bulk_styles ${whereSql} ORDER BY style_no ASC LIMIT ? OFFSET ?`,
+  ).bind(...params, limit, offset).all();
+  const catRes = await env.DB.prepare(
+    "SELECT DISTINCT category FROM bulk_styles WHERE category != '' ORDER BY category ASC",
+  ).all();
+  return json({
+    styles: (res.results || []).map(bulkStyleOut),
+    total: totalRow ? Number(totalRow.n) || 0 : 0,
+    categories: (catRes.results || []).map((r) => r.category),
+    can_write: user.role === 'admin' || hasPerm(user.permissions, 'bulk', 'approve'),
+  }, 200, req);
+}
+
+// GET /api/bulk/styles/lookup?no=60603-2 — exact style-no match
+// (case-insensitive) for order-form auto-fill.
+async function handleLookupBulkStyle(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  const no = (new URL(req.url).searchParams.get('no') || '').trim();
+  if (!no) throw new HttpError(400, 'invalid_request', 'no is required');
+  const row = await env.DB.prepare(
+    'SELECT * FROM bulk_styles WHERE style_no = ? COLLATE NOCASE',
+  ).bind(no).first();
+  if (!row) return json({ found: false, style_no: no }, 200, req);
+  return json({ found: true, style: bulkStyleOut(row) }, 200, req);
+}
+
+const BULK_STYLE_CURRENCIES = new Set(['K', 'USD', 'CNY', 'EUR']);
+function validStyleFileRef(f) {
+  return f && typeof f === 'object' && typeof f.key === 'string' &&
+    f.key.startsWith('files/bulk-style/') && !f.key.includes('..') && f.key.length <= 512;
+}
+
+// POST /api/bulk/styles — upsert by id (edit) or style_no (create /
+// re-activate). 文员A (bulk.approve) or admin only.
+async function handleUpsertBulkStyle(req, env, user) {
+  requireBulkStyleWrite(user);
+  const body = await readJson(req);
+  const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const id = str(body.id, 64);
+  const styleNo = str(body.style_no, 64);
+  const name = str(body.name, 200);
+  if (!styleNo) throw new HttpError(400, 'invalid_request', 'style_no is required');
+  if (!name) throw new HttpError(400, 'invalid_request', 'name is required');
+  const category = str(body.category, 80);
+  const fabric = str(body.fabric, 200);
+  const accessories = str(body.accessories, 500);
+  const customer = str(body.customer, 200);
+  const company = str(body.company, 200);
+  const remark = str(body.remark, 1000);
+  let defaultPrice = null;
+  if (body.default_price !== undefined && body.default_price !== null && body.default_price !== '') {
+    defaultPrice = Number(body.default_price);
+    if (!Number.isFinite(defaultPrice) || defaultPrice < 0 || defaultPrice > 1e9) {
+      throw new HttpError(400, 'invalid_request', 'default_price must be a number >= 0');
+    }
+  }
+  const currency = str(body.currency, 8) || 'K';
+  if (!BULK_STYLE_CURRENCIES.has(currency)) {
+    throw new HttpError(400, 'invalid_request', 'currency must be K, USD, CNY or EUR');
+  }
+  const photoKey = body.photo_key == null || body.photo_key === '' ? null : str(body.photo_key, 512);
+  if (photoKey && !validStyleFileRef({ key: photoKey })) {
+    throw new HttpError(400, 'invalid_request', 'photo_key must be a files/bulk-style/ key');
+  }
+  const photoName = str(body.photo_name, 200);
+  const photoType = str(body.photo_type, 100);
+  const patternsIn = Array.isArray(body.pattern_files) ? body.pattern_files : [];
+  if (patternsIn.length > 20 || !patternsIn.every(validStyleFileRef)) {
+    throw new HttpError(400, 'invalid_request', 'pattern_files must be files/bulk-style/ keys, at most 20');
+  }
+  const patterns = patternsIn.map((f) => ({
+    key: f.key, name: str(f.name, 200),
+    content_type: str(f.content_type, 100), size: Number(f.size) || 0,
+  }));
+  const active = body.active === false || body.active === 0 ? 0 : 1;
+  const now = Date.now();
+
+  let existing = null;
+  if (id) {
+    existing = await env.DB.prepare('SELECT * FROM bulk_styles WHERE id = ?').bind(id).first();
+    if (!existing) throw new HttpError(404, 'not_found', 'style not found');
+    const clash = await env.DB.prepare(
+      'SELECT id FROM bulk_styles WHERE style_no = ? COLLATE NOCASE AND id != ?',
+    ).bind(styleNo, id).first();
+    if (clash) throw new HttpError(409, 'style_no_exists', `style_no ${styleNo} already exists in the style library`);
+  } else {
+    existing = await env.DB.prepare(
+      'SELECT * FROM bulk_styles WHERE style_no = ? COLLATE NOCASE',
+    ).bind(styleNo).first();
+  }
+  const rowId = existing ? existing.id : crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO bulk_styles (id, style_no, name, category, fabric, accessories,
+       customer, company, remark, photo_key, photo_name, photo_type, pattern_files,
+       default_price, currency, active, created_by, created_by_name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET style_no = excluded.style_no, name = excluded.name,
+       category = excluded.category, fabric = excluded.fabric,
+       accessories = excluded.accessories, customer = excluded.customer,
+       company = excluded.company, remark = excluded.remark,
+       photo_key = excluded.photo_key, photo_name = excluded.photo_name,
+       photo_type = excluded.photo_type, pattern_files = excluded.pattern_files,
+       default_price = excluded.default_price, currency = excluded.currency,
+       active = excluded.active, updated_at = excluded.updated_at`,
+  ).bind(rowId, styleNo, name, category, fabric, accessories, customer, company,
+    remark, photoKey, photoName, photoType, JSON.stringify(patterns),
+    defaultPrice, currency, active, user.id, user.username,
+    existing ? existing.created_at : now, now).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: existing ? 'bulk_style_update' : 'bulk_style_create',
+    tableName: 'bulk_styles', rowId,
+    detail: `${styleNo} ${name}${active ? '' : ' (inactive)'}`,
+  });
+  const row = await env.DB.prepare('SELECT * FROM bulk_styles WHERE id = ?').bind(rowId).first();
+  return json({ style: bulkStyleOut(row), created: !existing }, existing ? 200 : 201, req);
+}
+
+// POST /api/bulk/styles/:id/delete — deactivate （停用）; the row and
+// its history stay, order-form lookup still finds it but flags it.
+// Re-activate by saving the style with active:true.
+async function handleDeleteBulkStyle(req, env, user, id) {
+  requireBulkStyleWrite(user);
+  const row = await env.DB.prepare('SELECT * FROM bulk_styles WHERE id = ?').bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found', 'style not found');
+  await env.DB.prepare('UPDATE bulk_styles SET active = 0, updated_at = ? WHERE id = ?')
+    .bind(Date.now(), id).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'bulk_style_deactivate',
+    tableName: 'bulk_styles', rowId: id, detail: `${row.style_no} ${row.name}`,
+  });
+  const fresh = await env.DB.prepare('SELECT * FROM bulk_styles WHERE id = ?').bind(id).first();
+  return json({ ok: true, style: bulkStyleOut(fresh) }, 200, req);
 }
 
 // ---------- bulk orders: pick-list config (v10) ----------
@@ -3662,9 +3889,11 @@ async function handleAdminClear(req, env, user) {
   // objects are deleted after it (same best-effort pattern as photos).
   const fileKeys = new Set();
   if ((scope === 'all' || scope === 'bulk') && has.file_objects) {
-    const fileRes = await env.DB.prepare('SELECT key FROM file_objects').all();
+    // Only bulk-order attachments go; FSA evidence and style-library
+    // photos/patterns (site fsa / bulk-style) survive an order clear.
+    const fileRes = await env.DB.prepare("SELECT key FROM file_objects WHERE site = 'bulk'").all();
     for (const r of fileRes.results || []) if (r.key) fileKeys.add(r.key);
-    add('file_objects', env.DB.prepare('DELETE FROM file_objects'));
+    add('file_objects', env.DB.prepare("DELETE FROM file_objects WHERE site = 'bulk'"));
   }
   if (has.notifications) {
     await ensureAuxTables(env.DB);
@@ -5458,6 +5687,20 @@ export default {
       // the :id pattern below only matches a trailing /status, and
       // 'status-requests' has no such suffix, so order is safe; keep
       // the explicit routes first anyway.
+      // v17 style library. /lookup before /styles/:id/delete.
+      if (path === '/api/bulk/styles' && method === 'GET') {
+        return await handleListBulkStyles(request, env, user);
+      }
+      if (path === '/api/bulk/styles/lookup' && method === 'GET') {
+        return await handleLookupBulkStyle(request, env, user);
+      }
+      if (path === '/api/bulk/styles' && method === 'POST') {
+        return await handleUpsertBulkStyle(request, env, user);
+      }
+      const bulkStyleDeleteMatch = /^\/api\/bulk\/styles\/([^/]+)\/delete$/.exec(path);
+      if (bulkStyleDeleteMatch && method === 'POST') {
+        return await handleDeleteBulkStyle(request, env, user, decodeURIComponent(bulkStyleDeleteMatch[1]));
+      }
       if (path === '/api/bulk/config' && method === 'GET') {
         return await handleGetBulkConfig(request, env, user);
       }
