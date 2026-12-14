@@ -533,6 +533,18 @@ async function ensureAuxTables(db) {
       created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_edit_requests_status_created ON bulk_edit_requests(status, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_edit_requests_order ON bulk_edit_requests(order_id, status)'),
+    // v18: approval queue for deleting a payment record from a bulk
+    // order. Payments themselves live in the order JSON (payments[]);
+    // deleting an uploaded payment needs bulk.approve, so ordinary
+    // clerks file a request here instead of editing the order.
+    db.prepare(`CREATE TABLE IF NOT EXISTS bulk_payment_delete_requests (
+      id TEXT PRIMARY KEY, order_id TEXT NOT NULL, payment_id TEXT NOT NULL,
+      payment_snapshot TEXT NOT NULL DEFAULT '{}', reason TEXT,
+      requested_by TEXT NOT NULL, requested_by_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_payment_delete_status ON bulk_payment_delete_requests(status, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_payment_delete_order ON bulk_payment_delete_requests(order_id, payment_id, status)'),
     db.prepare(`CREATE TABLE IF NOT EXISTS file_objects (
       key TEXT PRIMARY KEY, site TEXT NOT NULL, owner_id TEXT,
       name TEXT NOT NULL, content_type TEXT NOT NULL,
@@ -1290,6 +1302,7 @@ const BACKUP_TABLES = [
   ['fsa_employees', 'SELECT * FROM fsa_employees', false],
   ['fsa_deductions', 'SELECT * FROM fsa_deductions', false],
   ['bulk_styles', 'SELECT * FROM bulk_styles', false],
+  ['bulk_payment_delete_requests', 'SELECT * FROM bulk_payment_delete_requests', false],
   ['learn_assignments', 'SELECT * FROM learn_assignments', false],
   ['learn_progress', 'SELECT * FROM learn_progress', false],
   ['learn_quiz_sessions', 'SELECT * FROM learn_quiz_sessions', false],
@@ -1977,6 +1990,28 @@ async function handlePush(req, env, user) {
         const newStatus = newObj ? newObj.status : undefined;
         if (newStatus !== oldStatus && !hasPerm(user.permissions, 'bulk', 'approve')) {
           throw new HttpError(403, 'forbidden', 'changing order status needs approval (missing permission bulk.approve); use the status request flow');
+        }
+        // Payment records (v18): an uploaded payment cannot be
+        // removed or have its money fields changed by a clerk
+        // without bulk.approve via a sync push — deletion goes
+        // through POST /api/bulk/:id/payments/:paymentId/delete-request.
+        // Adding new payments is fine for bulk.edit.
+        if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+          const oldPayments = Array.isArray(oldObj?.payments) ? oldObj.payments : [];
+          const newPayments = Array.isArray(newObj?.payments) ? newObj.payments : [];
+          const newById = new Map(newPayments.filter((x) => x && x.id).map((x) => [String(x.id), x]));
+          for (const op of oldPayments) {
+            if (!op || !op.id) continue;
+            const np = newById.get(String(op.id));
+            if (!np) {
+              throw new HttpError(403, 'forbidden', 'deleting a payment needs approval (missing permission bulk.approve); use the payment delete request flow');
+            }
+            for (const f of ['amount', 'currency', 'rate', 'converted']) {
+              if (String(op[f] ?? '') !== String(np[f] ?? '')) {
+                throw new HttpError(403, 'forbidden', 'changing a payment amount needs approval (missing permission bulk.approve)');
+              }
+            }
+          }
         }
       }
     }
@@ -3327,6 +3362,188 @@ async function handleDecideBulkEditRequest(req, env, user, requestId, approve) {
   return json({ request: publicBulkEditRequest(updated, orderNo) }, 200, req);
 }
 
+
+// ---------- bulk orders: payment records (v18) ----------
+//
+// Payments live inside the order JSON as payments[]:
+// {id, amount, currency (ZMW/USD/CNY/EUR), rate (to order currency),
+//  converted (in order currency), date, method, received_by,
+//  received_by_name, remark, receipt_key, receipt_name, created_at,
+//  is_deposit}. Adding a payment is a normal order edit synced by
+// the manual one-tap upload. Deleting an UPLOADED payment needs
+// bulk.approve （文员A / 老板 / admin): approvers delete directly
+// here, ordinary clerks file a request and approvers decide.
+// The sync-push guard above stops clerks removing/changing uploaded
+// payments by pushing edited order data.
+
+function paymentSummaryText(pay) {
+  if (!pay || typeof pay !== 'object') return '';
+  const amt = Number(pay.amount);
+  const cur = typeof pay.currency === 'string' ? pay.currency : '';
+  return (Number.isFinite(amt) ? amt : 0) + (cur ? ' ' + cur : '');
+}
+
+function publicPaymentDeleteRequest(row, orderNo) {
+  return {
+    ...row,
+    payment: parseDataObject(row.payment_snapshot) ?? {},
+    order_no: orderNo,
+  };
+}
+
+// POST /api/bulk/:id/payments/:paymentId/delete-request {reason?}
+// Approvers: deletes immediately ({applied:true}). Others: files a
+// pending request ({applied:false, request}) and notifies approvers.
+async function handleCreatePaymentDeleteRequest(req, env, user, orderId, paymentId) {
+  if (!hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
+  }
+  const body = await readJson(req).catch(() => ({}));
+  let reason = null;
+  if (body && body.reason !== undefined && body.reason !== null) {
+    if (typeof body.reason !== 'string' || body.reason.length > 500) {
+      throw new HttpError(400, 'invalid_request', 'reason must be a short string');
+    }
+    reason = body.reason.trim() || null;
+  }
+  await ensureAuxTables(env.DB);
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(orderId).first();
+  if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
+  const data = parseDataObject(row.data);
+  if (!data) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+  const payments = Array.isArray(data.payments) ? data.payments : [];
+  const payment = payments.find((x) => x && String(x.id) === String(paymentId));
+  if (!payment) throw new HttpError(404, 'payment_not_found', 'payment not found on this order (upload the order first)');
+  const orderNo = orderDisplayNo(data, orderId);
+  const now = Date.now();
+  if (hasPerm(user.permissions, 'bulk', 'approve')) {
+    data.payments = payments.filter((x) => !(x && String(x.id) === String(paymentId)));
+    // Keep the legacy deposit field in step when the deposit
+    // payment itself is removed, so old displays stay truthful.
+    if (payment.is_deposit) data.deposit = 0;
+    const result = await env.DB.prepare(
+      'UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0',
+    ).bind(JSON.stringify(data), now, user.id, orderId).run();
+    if (!result?.meta?.changes) throw new HttpError(404, 'row_not_found');
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username, action: 'payment_delete',
+      tableName: 'bulk_orders', rowId: orderId,
+      detail: `${orderNo}: ${paymentSummaryText(payment)} (${paymentId})`,
+    });
+    return json({ ok: true, applied: true, order_id: orderId, payment_id: paymentId }, 200, req);
+  }
+  const pending = await env.DB.prepare(
+    "SELECT id FROM bulk_payment_delete_requests WHERE order_id = ? AND payment_id = ? AND status = 'pending'",
+  ).bind(orderId, String(paymentId)).first();
+  if (pending) throw new HttpError(409, 'request_pending', 'this payment already has a pending delete request');
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    'INSERT INTO bulk_payment_delete_requests (id, order_id, payment_id, payment_snapshot, reason, requested_by, requested_by_name, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+  ).bind(id, orderId, String(paymentId), JSON.stringify(payment), reason,
+    user.id, user.username, 'pending', now).run();
+  const request = await env.DB.prepare('SELECT * FROM bulk_payment_delete_requests WHERE id = ?')
+    .bind(id).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'payment_delete_request',
+    tableName: 'bulk_orders', rowId: orderId,
+    detail: `${orderNo}: ${paymentSummaryText(payment)} (${id})`,
+  });
+  await notifyOrderApprovers(env.DB, {
+    type: 'payment_delete_request',
+    title: '有新的付款删除审批',
+    body: `${user.username} 申请删除大货订单 ${orderNo} 的一笔付款 ${paymentSummaryText(payment)}${reason ? '（' + reason + '）' : ''}，请审批。`,
+  });
+  return json({ ok: true, applied: false, request: publicPaymentDeleteRequest(request, orderNo) }, 201, req);
+}
+
+// GET /api/bulk/payment-delete-requests
+// Approvers see every pending request; everyone else sees their own.
+async function handleListPaymentDeleteRequests(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
+  }
+  await ensureAuxTables(env.DB);
+  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const res = isApprover
+    ? await env.DB.prepare(
+        "SELECT * FROM bulk_payment_delete_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
+      ).all()
+    : await env.DB.prepare(
+        'SELECT * FROM bulk_payment_delete_requests WHERE requested_by = ? ORDER BY created_at DESC LIMIT 500',
+      ).bind(user.id).all();
+  const rows = res.results || [];
+  const orderNos = new Map();
+  const requests = [];
+  for (const r of rows) {
+    if (!orderNos.has(r.order_id)) {
+      const row = await env.DB.prepare('SELECT data FROM bulk_orders WHERE id = ?')
+        .bind(r.order_id).first();
+      orderNos.set(r.order_id, row ? orderDisplayNo(row.data, r.order_id) : r.order_id);
+    }
+    requests.push(publicPaymentDeleteRequest(r, orderNos.get(r.order_id)));
+  }
+  return json({ requests }, 200, req);
+}
+
+// POST /api/bulk/payment-delete-requests/:id/approve|reject
+async function handleDecidePaymentDeleteRequest(req, env, user, requestId, approve) {
+  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
+  }
+  await ensureAuxTables(env.DB);
+  const request = await env.DB.prepare('SELECT * FROM bulk_payment_delete_requests WHERE id = ?')
+    .bind(requestId).first();
+  if (!request) throw new HttpError(404, 'not_found');
+  if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
+  ).bind(request.order_id).first();
+  if (approve && (!row || row.deleted === 1)) throw new HttpError(404, 'row_not_found');
+  const orderNo = row ? orderDisplayNo(row.data, request.order_id) : request.order_id;
+  const payment = parseDataObject(request.payment_snapshot) || {};
+  const stmts = [];
+  if (approve) {
+    const data = parseDataObject(row.data);
+    if (!data) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+    const payments = Array.isArray(data.payments) ? data.payments : [];
+    data.payments = payments.filter((x) => !(x && String(x.id) === String(request.payment_id)));
+    if (payment.is_deposit) data.deposit = 0;
+    const guard = "EXISTS (SELECT 1 FROM bulk_payment_delete_requests WHERE id = ? AND status = 'pending')";
+    stmts.push(env.DB.prepare(
+      `UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0 AND ${guard}`,
+    ).bind(JSON.stringify(data), now, user.id, request.order_id, requestId));
+  }
+  stmts.push(env.DB.prepare(
+    'UPDATE bulk_payment_delete_requests SET status = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = ?',
+  ).bind(approve ? 'approved' : 'rejected', user.id, now, requestId, 'pending'));
+  const results = await runBatches(env.DB, stmts);
+  const decisionResult = results[results.length - 1];
+  if (!decisionResult?.meta?.changes) {
+    throw new HttpError(400, 'not_pending', 'request was already decided');
+  }
+  const updated = await env.DB.prepare('SELECT * FROM bulk_payment_delete_requests WHERE id = ?')
+    .bind(requestId).first();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: approve ? 'payment_delete_approve' : 'payment_delete_reject',
+    tableName: 'bulk_orders', rowId: request.order_id,
+    detail: `${orderNo}: ${paymentSummaryText(payment)} (${requestId})`,
+  });
+  await notifyUser(env.DB, {
+    userId: request.requested_by,
+    type: 'payment_delete_decision',
+    title: approve ? '付款删除申请已通过' : '付款删除申请被驳回',
+    body: approve
+      ? `你申请删除大货订单 ${orderNo} 的一笔付款 ${paymentSummaryText(payment)} 已通过。`
+      : `你申请删除大货订单 ${orderNo} 的一笔付款 ${paymentSummaryText(payment)} 已被驳回。`,
+    link: 'bulk', tableName: 'bulk_orders',
+  });
+  return json({ request: publicPaymentDeleteRequest(updated, orderNo) }, 200, req);
+}
+
 // ---------- bulk orders: generic file upload (v10) ----------
 
 // Attachments and patterns are arbitrary files (renders, logos,
@@ -3846,7 +4063,7 @@ async function handleAdminClear(req, env, user) {
   // exist, so one missing table cannot fail the whole clear.
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'file_objects']) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects']) {
     has[t] = await optional(t);
   }
   const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement', 'bulk'] : [scope];
@@ -3885,6 +4102,9 @@ async function handleAdminClear(req, env, user) {
   if ((scope === 'all' || scope === 'bulk') && has.bulk_edit_requests) {
     add('bulk_edit_requests', env.DB.prepare('DELETE FROM bulk_edit_requests'));
   }
+  if ((scope === 'all' || scope === 'bulk') && has.bulk_payment_delete_requests) {
+    add('bulk_payment_delete_requests', env.DB.prepare('DELETE FROM bulk_payment_delete_requests'));
+  }
   // Order attachment files: registry rows go in the batch, the R2
   // objects are deleted after it (same best-effort pattern as photos).
   const fileKeys = new Set();
@@ -3899,11 +4119,11 @@ async function handleAdminClear(req, env, user) {
     await ensureAuxTables(env.DB);
     const placeholders = tables.map(() => '?').join(',');
     const legacySql = {
-      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision')",
+      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision')",
       warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
       suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
       procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
-      bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
+      bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
     };
     add('notifications', env.DB.prepare(
       `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
@@ -3911,11 +4131,11 @@ async function handleAdminClear(req, env, user) {
   }
   if (has.audit_log) {
     const auditSql = {
-      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'file_upload', 'bulk_config_update', 'clear')",
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update', 'clear')",
       warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
       suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
       procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
-      bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
+      bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
     };
     add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
   }
@@ -5747,6 +5967,24 @@ export default {
       const rejectBulkEditMatch = /^\/api\/bulk\/edit-requests\/([^/]+)\/reject$/.exec(path);
       if (rejectBulkEditMatch && method === 'POST') {
         return await handleDecideBulkEditRequest(request, env, user, decodeURIComponent(rejectBulkEditMatch[1]), false);
+      }
+      // v18 payment delete approval. The fixed
+      // /payment-delete-requests routes are matched before the
+      // /:id/payments/... pattern (different shape, safe either way).
+      if (path === '/api/bulk/payment-delete-requests' && method === 'GET') {
+        return await handleListPaymentDeleteRequests(request, env, user);
+      }
+      const approvePaymentDeleteMatch = /^\/api\/bulk\/payment-delete-requests\/([^/]+)\/approve$/.exec(path);
+      if (approvePaymentDeleteMatch && method === 'POST') {
+        return await handleDecidePaymentDeleteRequest(request, env, user, decodeURIComponent(approvePaymentDeleteMatch[1]), true);
+      }
+      const rejectPaymentDeleteMatch = /^\/api\/bulk\/payment-delete-requests\/([^/]+)\/reject$/.exec(path);
+      if (rejectPaymentDeleteMatch && method === 'POST') {
+        return await handleDecidePaymentDeleteRequest(request, env, user, decodeURIComponent(rejectPaymentDeleteMatch[1]), false);
+      }
+      const paymentDeleteMatch = /^\/api\/bulk\/([^/]+)\/payments\/([^/]+)\/delete-request$/.exec(path);
+      if (paymentDeleteMatch && method === 'POST') {
+        return await handleCreatePaymentDeleteRequest(request, env, user, decodeURIComponent(paymentDeleteMatch[1]), decodeURIComponent(paymentDeleteMatch[2]));
       }
       if (path === '/api/files' && method === 'POST') {
         return await handleFileUpload(request, env, user);
