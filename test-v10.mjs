@@ -96,19 +96,19 @@ const viewOnly = seedUser('viewonly', 'staff', PW, '', perms((p) => {
   p.warehouse = { view: false, add: false, edit: false, check: false, inbound: false, outbound: false, export: false, manage: false };
   p.suit = { view: false, create: false, edit: false, export: false };
   p.procurement = { view: false, create: false, edit: false, export: false };
-  p.bulk = { view: true, create: false, edit: false, approve: false, export: false };
+  p.bulk = { view: true, create: false, edit: false, approve: false, export: false, payment_view: false, payment_add: false };
 }));
 const createOnly = seedUser('createonly', 'staff', PW, '', perms((p) => {
   p.bulk = { view: true, create: true, edit: false, approve: false, export: false };
 }));
 const noBulk = seedUser('nobulk', 'staff', PW, '', perms((p) => {
-  p.bulk = { view: false, create: false, edit: false, approve: false, export: false };
+  p.bulk = { view: false, create: false, edit: false, approve: false, export: false, payment_view: false, payment_add: false };
 }));
 const limitedAdmin = seedUser('limited', 'admin', PW, '', JSON.stringify({
   warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true },
   suit: { view: true, create: true, edit: true, export: true },
   procurement: { view: true, create: true, edit: true, export: true },
-  bulk: { view: true, create: true, edit: true, approve: false, export: true },
+  bulk: { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true },
   admin: { users: true, permissions: true, approveDelete: true, clear: true },
 }));
 
@@ -173,23 +173,23 @@ const tLimited = await login(limitedAdmin);
 console.log('== 1. bulk duty presets + legacy derivation ==');
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 check('文员 derived view+create+edit+export, no approve',
-  eq(await bulkOf(tClerk), { view: true, create: true, edit: true, approve: false, export: true }));
+  eq(await bulkOf(tClerk), { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true }));
 check('文员B derived same as 文员',
-  eq(await bulkOf(tClerkB), { view: true, create: true, edit: true, approve: false, export: true }));
+  eq(await bulkOf(tClerkB), { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true }));
 check('文员A derived with approve',
-  eq(await bulkOf(tClerkA), { view: true, create: true, edit: true, approve: true, export: true }));
-check('老板 derived all five',
-  eq(await bulkOf(tBoss), { view: true, create: true, edit: true, approve: true, export: true }));
+  eq(await bulkOf(tClerkA), { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true }));
+check('老板 derived all true (incl. payment perms)',
+  eq(await bulkOf(tBoss), { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true }));
 check('采购 derived view+create+edit+export',
-  eq(await bulkOf(tCaigou), { view: true, create: true, edit: true, approve: false, export: true }));
+  eq(await bulkOf(tCaigou), { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true }));
 check('程序员 derived view+create+edit+export',
-  eq(await bulkOf(tDev), { view: true, create: true, edit: true, approve: false, export: true }));
+  eq(await bulkOf(tDev), { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true }));
 check('custom duty 设计师 derived all false',
-  eq(await bulkOf(tDesigner), { view: false, create: false, edit: false, approve: false, export: false }));
+  eq(await bulkOf(tDesigner), { view: false, create: false, edit: false, approve: false, export: false, payment_view: false, payment_add: false }));
 check('stored bulk object is authoritative (missing sub-keys false)',
-  eq(await bulkOf(tExplicit), { view: true, create: false, edit: false, approve: false, export: false }));
-check('admin all five true',
-  eq(await bulkOf(tCody), { view: true, create: true, edit: true, approve: true, export: true }));
+  eq(await bulkOf(tExplicit), { view: true, create: false, edit: false, approve: false, export: false, payment_view: false, payment_add: false }));
+check('admin all true (incl. payment perms)',
+  eq(await bulkOf(tCody), { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true }));
 check('limited admin explicit approve:false wins',
   (await bulkOf(tLimited)).approve === false);
 
@@ -377,7 +377,7 @@ check('deleted order tombstone scrubbed', ord4 && ord4.deleted === 1 && eq(ord4.
 // Create account with explicit bulk, then patch approve on.
 r = await call('/api/admin/users', { method: 'POST', token: tCody, body: {
   username: 'newclerk', password: 'new-password-10', role: 'staff', duty: '文员B',
-  permissions: { bulk: { view: true, create: true, edit: true, approve: false, export: true } },
+  permissions: { bulk: { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true } },
 } });
 check('admin creates account with bulk permissions 201', r.status === 201 && r.data.user.permissions.bulk.create === true, JSON.stringify(r.data));
 const newClerkId = r.data.user.id;

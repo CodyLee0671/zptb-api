@@ -215,7 +215,7 @@ function defaultPermissions(role) {
       warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true },
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
-      bulk: { view: true, create: true, edit: true, approve: true, export: true },
+      bulk: { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true },
       // v13 learning site: admins always have access and course
       // settings (the learn handlers also let role admin through
       // regardless of a stored false, same as the other admin gates).
@@ -237,7 +237,7 @@ function defaultPermissions(role) {
     // before v10 is derived from duty in parsePermissions (their
     // stored JSON has no bulk key at all), and new accounts are
     // stored complete, so an omitted bulk section stays off.
-    bulk: { view: false, create: false, edit: false, approve: false, export: false },
+    bulk: { view: false, create: false, edit: false, approve: false, export: false, payment_view: false, payment_add: false },
     // v13: learning access and course settings are opt-in per
     // account (admins tick them in the hub / POST
     // /api/learn/admin/access). No duty preset grants either, and
@@ -264,12 +264,12 @@ function defaultPermissions(role) {
 // bulk.export is a front-end print/export gate; the server only
 // stores the value and never enforces it.
 const BULK_DUTY_PRESETS = {
-  '文员': { view: true, create: true, edit: true, approve: false, export: true },
-  '文员A': { view: true, create: true, edit: true, approve: true, export: true },
-  '文员B': { view: true, create: true, edit: true, approve: false, export: true },
-  '采购': { view: true, create: true, edit: true, approve: false, export: true },
-  '老板': { view: true, create: true, edit: true, approve: true, export: true },
-  '程序员': { view: true, create: true, edit: true, approve: false, export: true },
+  '文员': { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true },
+  '文员A': { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true },
+  '文员B': { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true },
+  '采购': { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true },
+  '老板': { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true },
+  '程序员': { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true },
 };
 
 // Overlay caller-supplied values on a base permission object; unknown
@@ -349,7 +349,9 @@ function parsePermissions(raw, role, duty = '') {
     // Missing admin keys default to allowed (existing admins are not
     // locked out), but an explicitly stored false now wins, so a
     // limited admin really is limited.
-    return normalizePermissions('admin', parsed, defaultPermissions('admin'));
+    const adminOut = normalizePermissions('admin', parsed, defaultPermissions('admin'));
+    if (!adminOut.bulk.payment_view) adminOut.bulk.payment_add = false;
+    return adminOut;
   }
   if (Object.keys(parsed).length === 0) return blankPermissions();
   // Stored staff permissions are authoritative: missing keys are
@@ -372,6 +374,24 @@ function parsePermissions(raw, role, duty = '') {
   if (!('bulk' in parsed)) {
     const preset = BULK_DUTY_PRESETS[duty];
     if (preset) out.bulk = { ...preset };
+  }
+  // v19 payment permissions （查看收款 / 收款）: accounts stored
+  // before these keys existed must not be locked out — anyone who
+  // could already edit orders (or approve) keeps seeing and adding
+  // payments until an admin explicitly turns the switches off in
+  // the hub (which then stores explicit booleans). New accounts are
+  // stored complete with both false unless ticked (money is
+  // sensitive; the hub duty presets only grant them to 老板/文员A).
+  const bulkStored = parsed.bulk;
+  if (bulkStored && typeof bulkStored === 'object' && !Array.isArray(bulkStored)) {
+    const derived = out.bulk.approve || out.bulk.edit;
+    if (typeof bulkStored.payment_view !== 'boolean') {
+      out.bulk.payment_view = bulkStored.payment_add === true ? true : derived;
+    }
+    if (typeof bulkStored.payment_add !== 'boolean') {
+      out.bulk.payment_add = out.bulk.payment_view ? derived : false;
+    }
+    if (!out.bulk.payment_view) out.bulk.payment_add = false;
   }
   if (!('fsa' in parsed)) {
     const preset = FSA_DUTY_PRESETS[duty];
@@ -1874,6 +1894,44 @@ function requiredPushPerms(change, existing) {
   return [exists ? ['procurement', 'edit'] : ['procurement', 'create']];
 }
 
+// Canonical JSON (sorted keys) for comparing order data.
+function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort()
+      .filter((k) => v[k] !== undefined)
+      .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v ?? null);
+}
+// True when new order data differs from old only in payments /
+// deposit (and client-local bookkeeping fields).
+function isPaymentOnlyChange(oldData, newData) {
+  const a = parseDataObject(oldData);
+  const b = parseDataObject(newData);
+  if (!a || !b) return false;
+  const strip = (o) => {
+    const c = { ...o };
+    delete c.payments; delete c.deposit; delete c.payments_hidden;
+    delete c._dirty; delete c.updated_at;
+    return c;
+  };
+  return canonicalJson(strip(a)) === canonicalJson(strip(b));
+}
+// Remove payment detail from an order object for a user without
+// bulk.payment_view: payments[] and the deposit amount both reveal
+// how much was paid. payments_hidden marks the strip so clients
+// know the absence is a permission, not missing data; push merges
+// the server values back (see handlePush).
+function stripPaymentsForView(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const c = { ...obj };
+  delete c.payments;
+  if ('deposit' in c) c.deposit = 0;
+  c.payments_hidden = true;
+  return c;
+}
+
 async function handlePush(req, env, user) {
   const body = await readJson(req);
   const changes = body.changes;
@@ -1963,6 +2021,16 @@ async function handlePush(req, env, user) {
     } else {
       for (const perm of requiredPushPerms(c, existing)) {
         if (!hasPerm(user.permissions, perm[0], perm[1])) {
+          // v19: a 收款 (payment_add) holder without bulk.edit (the
+          // boss preset) may still push an existing order when the
+          // ONLY change is payments/deposit — adding a payment must
+          // not require full order-edit rights, and nothing else in
+          // the order may change under this exception.
+          if (perm[0] === 'bulk' && perm[1] === 'edit' && existing &&
+              hasPerm(user.permissions, 'bulk', 'payment_add') &&
+              isPaymentOnlyChange(existing.data, c.data)) {
+            continue;
+          }
           throw new HttpError(403, 'forbidden', `missing permission ${perm[0]}.${perm[1]}`);
         }
       }
@@ -1974,6 +2042,51 @@ async function handlePush(req, env, user) {
         // see cannot be overwritten or have its audience changed.
         if (existing && !canSeePurchaseOrder(user, existing.data)) {
           throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
+        }
+      }
+      if (c.table === 'bulk_orders') {
+        // v19 payment permissions: 查看收款 (payment_view) gates
+        // seeing paid/owing + payment records; 收款 (payment_add)
+        // gates adding a payment (incl. the deposit first payment).
+        const canViewPay = hasPerm(user.permissions, 'bulk', 'payment_view');
+        const canAddPay = hasPerm(user.permissions, 'bulk', 'payment_add');
+        const newObj0 = parseDataObject(c.data);
+        if (!existing) {
+          const pays = Array.isArray(newObj0?.payments) ? newObj0.payments : [];
+          if ((pays.length > 0 || Number(newObj0?.deposit) > 0) && !canAddPay) {
+            throw new HttpError(403, 'forbidden', 'adding a payment needs permission bulk.payment_add （收款）');
+          }
+          if (newObj0 && 'payments_hidden' in newObj0) {
+            delete newObj0.payments_hidden;
+            c.data = newObj0;
+            c._serialized = JSON.stringify(newObj0);
+          }
+        } else if (newObj0) {
+          const oldObj0 = parseDataObject(existing.data);
+          if (!canViewPay && oldObj0) {
+            // Client never received the payments (pull strips them):
+            // merge the server's payments/deposit back so this push
+            // cannot wipe them, whatever the client sent.
+            if (Array.isArray(oldObj0.payments)) newObj0.payments = oldObj0.payments;
+            else delete newObj0.payments;
+            if ('deposit' in oldObj0) newObj0.deposit = oldObj0.deposit;
+            delete newObj0.payments_hidden;
+            c.data = newObj0;
+            c._serialized = JSON.stringify(newObj0);
+          } else {
+            delete newObj0.payments_hidden;
+            c.data = newObj0;
+            c._serialized = JSON.stringify(newObj0);
+            if (!canAddPay) {
+              const oldIds = new Set((Array.isArray(oldObj0?.payments) ? oldObj0.payments : [])
+                .filter((x) => x && x.id).map((x) => String(x.id)));
+              const added = (Array.isArray(newObj0.payments) ? newObj0.payments : [])
+                .some((x) => x && x.id && !oldIds.has(String(x.id)));
+              if (added || Number(newObj0.deposit || 0) !== Number(oldObj0?.deposit || 0)) {
+                throw new HttpError(403, 'forbidden', 'adding a payment needs permission bulk.payment_add （收款）');
+              }
+            }
+          }
         }
       }
       if (c.table === 'bulk_orders' && existing) {
@@ -2134,6 +2247,11 @@ async function handlePull(req, env, user) {
       let data = r.data;
       try { data = JSON.parse(r.data); } catch { /* keep raw string */ }
       if (table === 'purchase_orders' && !canSeePurchaseOrder(user, data, r.deleted === 1)) continue;
+      if (table === 'bulk_orders' && r.deleted !== 1 &&
+          !hasPerm(user.permissions, 'bulk', 'payment_view') &&
+          data && typeof data === 'object' && !Array.isArray(data)) {
+        data = stripPaymentsForView(data);
+      }
       rows.push({ table, id: r.id, data, updated_at: r.updated_at, deleted: r.deleted, updated_by: r.updated_by });
     }
   }
@@ -3204,11 +3322,13 @@ const BULK_EDIT_PROTECTED_FIELDS = [
 ];
 const MAX_CHANGES_SUMMARY_LENGTH = 2000;
 
-function publicBulkEditRequest(row, orderNo) {
+function publicBulkEditRequest(row, orderNo, hidePayments = false) {
+  const oldData = parseDataObject(row.old_data) ?? {};
+  const newData = parseDataObject(row.new_data) ?? {};
   return {
     ...row,
-    old_data: parseDataObject(row.old_data) ?? {},
-    new_data: parseDataObject(row.new_data) ?? {},
+    old_data: hidePayments ? stripPaymentsForView(oldData) : oldData,
+    new_data: hidePayments ? stripPaymentsForView(newData) : newData,
     order_no: orderNo,
   };
 }
@@ -3231,10 +3351,6 @@ async function handleCreateBulkEditRequest(req, env, user, orderId) {
     }
     changesSummary = body.changes_summary.trim() || null;
   }
-  const serialized = JSON.stringify(newData);
-  if (enc.encode(serialized).length > MAX_CHANGE_DATA_BYTES) {
-    throw new HttpError(400, 'invalid_request', 'new_data too large');
-  }
   await ensureAuxTables(env.DB);
   const row = await env.DB.prepare(
     'SELECT id, data, deleted FROM bulk_orders WHERE id = ?',
@@ -3242,6 +3358,32 @@ async function handleCreateBulkEditRequest(req, env, user, orderId) {
   if (!row || row.deleted === 1) throw new HttpError(404, 'row_not_found');
   const current = parseDataObject(row.data);
   if (!current) throw new HttpError(400, 'invalid_request', 'order data is not an object');
+  // v19: a requester without 查看收款 never received payments[]
+  // (pull strips it), so their proposed data must not wipe the
+  // server's payments/deposit when approved — merge them back.
+  // Without 收款 they also may not add a payment or change the
+  // deposit through an edit request.
+  if (!hasPerm(user.permissions, 'bulk', 'payment_view')) {
+    if (Array.isArray(current.payments)) newData.payments = current.payments;
+    else delete newData.payments;
+    if ('deposit' in current) newData.deposit = current.deposit;
+    delete newData.payments_hidden;
+  } else if (!hasPerm(user.permissions, 'bulk', 'payment_add')) {
+    const curIds = new Set((Array.isArray(current.payments) ? current.payments : [])
+      .filter((x) => x && x.id).map((x) => String(x.id)));
+    const added = (Array.isArray(newData.payments) ? newData.payments : [])
+      .some((x) => x && x.id && !curIds.has(String(x.id)));
+    if (added || Number(newData.deposit || 0) !== Number(current.deposit || 0)) {
+      throw new HttpError(403, 'forbidden', 'adding a payment needs permission bulk.payment_add （收款）');
+    }
+    delete newData.payments_hidden;
+  } else {
+    delete newData.payments_hidden;
+  }
+  const serialized = JSON.stringify(newData);
+  if (enc.encode(serialized).length > MAX_CHANGE_DATA_BYTES) {
+    throw new HttpError(400, 'invalid_request', 'new_data too large');
+  }
   const orderNo = orderDisplayNo(current, orderId);
   const pending = await env.DB.prepare(
     "SELECT id FROM bulk_edit_requests WHERE order_id = ? AND status = 'pending'",
@@ -3265,7 +3407,8 @@ async function handleCreateBulkEditRequest(req, env, user, orderId) {
     title: '有新的订单修改审批',
     body: `${user.username} 申请修改大货订单 ${orderNo} 的数据${changesSummary ? '（' + changesSummary + '）' : ''}，请审批。`,
   });
-  return json({ request: publicBulkEditRequest(request, orderNo) }, 201, req);
+  return json({ request: publicBulkEditRequest(request, orderNo,
+    !hasPerm(user.permissions, 'bulk', 'approve') && !hasPerm(user.permissions, 'bulk', 'payment_view')) }, 201, req);
 }
 
 // GET /api/bulk/edit-requests
@@ -3295,7 +3438,8 @@ async function handleListBulkEditRequests(req, env, user) {
         ? orderDisplayNo(row.data, r.order_id)
         : orderDisplayNo(r.old_data, r.order_id));
     }
-    requests.push(publicBulkEditRequest(r, orderNos.get(r.order_id)));
+    requests.push(publicBulkEditRequest(r, orderNos.get(r.order_id),
+      !isApprover && !hasPerm(user.permissions, 'bulk', 'payment_view')));
   }
   return json({ requests }, 200, req);
 }
@@ -3325,6 +3469,15 @@ async function handleDecideBulkEditRequest(req, env, user, requestId, approve) {
     const proposed = parseDataObject(request.new_data);
     if (!proposed) throw new HttpError(400, 'invalid_request', 'new_data is not an object');
     const merged = { ...proposed };
+    delete merged.payments_hidden;
+    // Payments added after the edit was requested must survive the
+    // approval: union by id (proposed version wins for ids it has).
+    if (Array.isArray(current.payments) && current.payments.length) {
+      const proposedPays = Array.isArray(proposed.payments) ? proposed.payments : [];
+      const proposedIds = new Set(proposedPays.filter((x) => x && x.id).map((x) => String(x.id)));
+      merged.payments = proposedPays.concat(
+        current.payments.filter((x) => x && x.id && !proposedIds.has(String(x.id))));
+    }
     for (const field of BULK_EDIT_PROTECTED_FIELDS) {
       if (field in current) merged[field] = current[field];
       else delete merged[field];
@@ -3398,6 +3551,10 @@ async function handleCreatePaymentDeleteRequest(req, env, user, orderId, payment
   if (!hasPerm(user.permissions, 'bulk', 'edit')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
   }
+  if (!hasPerm(user.permissions, 'bulk', 'payment_view') &&
+      !hasPerm(user.permissions, 'bulk', 'approve')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.payment_view （查看收款）');
+  }
   const body = await readJson(req).catch(() => ({}));
   let reason = null;
   if (body && body.reason !== undefined && body.reason !== null) {
@@ -3466,6 +3623,9 @@ async function handleListPaymentDeleteRequests(req, env, user) {
   }
   await ensureAuxTables(env.DB);
   const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  if (!isApprover && !hasPerm(user.permissions, 'bulk', 'payment_view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.payment_view （查看收款）');
+  }
   const res = isApprover
     ? await env.DB.prepare(
         "SELECT * FROM bulk_payment_delete_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
