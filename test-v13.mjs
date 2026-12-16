@@ -177,7 +177,7 @@ for (const cid of ['overview', 'bulk', 'suit', 'warehouse', 'procurement']) {
   check(`${cid}: 20 quiz questions`, BANK[cid].length === 20);
   check(`${cid}: 6 checkpoints`, CHECKPOINTS[cid].length === 6);
 }
-const DUR = { overview: 348, bulk: 286, suit: 167, warehouse: 218, procurement: 137 };
+const DUR = { overview: 348, bulk: 286, suit: 212, warehouse: 275, procurement: 137 };
 check('checkpoint at_seconds within 10%-80% of duration (authored vs original segment)',
   Object.entries(CHECKPOINTS).every(([cid, qs]) =>
     qs.every((q) => q.at_seconds >= DUR[cid] * 0.1 && q.at_seconds <= DUR[cid] * 0.8)));

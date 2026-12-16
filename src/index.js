@@ -4577,8 +4577,8 @@ async function handleMarkNotificationsRead(req, env, user) {
 const LEARN_COURSES = [
   { id: 'overview', title_zh: '总介绍', title_en: 'Overview', duration_seconds: 348 },
   { id: 'bulk', title_zh: '大货下单', title_en: 'Bulk Orders', duration_seconds: 286 },
-  { id: 'suit', title_zh: '西装定制', title_en: 'Suit Customisation', duration_seconds: 167 },
-  { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 218 },
+  { id: 'suit', title_zh: '西装定制', title_en: 'Suit Customisation', duration_seconds: 212 },
+  { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 275 },
   { id: 'procurement', title_zh: '采购', title_en: 'Procurement', duration_seconds: 137,
     // One course, two video versions (same quiz, same certificate,
     // one shared progress row). The learner picks a version when
