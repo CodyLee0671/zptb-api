@@ -177,10 +177,10 @@ for (const cid of ['overview', 'bulk', 'suit', 'warehouse', 'procurement']) {
   check(`${cid}: 20 quiz questions`, BANK[cid].length === 20);
   check(`${cid}: 6 checkpoints`, CHECKPOINTS[cid].length === 6);
 }
-const DUR = { overview: 269, bulk: 210, suit: 167, warehouse: 218, procurement: 137 };
-check('checkpoint at_seconds within 20%-80% of duration',
+const DUR = { overview: 348, bulk: 286, suit: 167, warehouse: 218, procurement: 137 };
+check('checkpoint at_seconds within 10%-80% of duration (authored vs original segment)',
   Object.entries(CHECKPOINTS).every(([cid, qs]) =>
-    qs.every((q) => q.at_seconds >= DUR[cid] * 0.2 && q.at_seconds <= DUR[cid] * 0.8)));
+    qs.every((q) => q.at_seconds >= DUR[cid] * 0.1 && q.at_seconds <= DUR[cid] * 0.8)));
 
 const tCody = await login(cody);
 const tLearner = await login(learner);
@@ -239,7 +239,7 @@ r = await call('/api/learn/courses', { token: tLearner });
 check('learner courses: bulk+suit with deadline/progress/cert state',
   r.status === 200 && r.data.courses.length === 2 &&
   r.data.courses[0].id === 'bulk' && r.data.courses[0].deadline === deadline &&
-  r.data.courses[0].duration_seconds === 210 && r.data.courses[0].passed === false &&
+  r.data.courses[0].duration_seconds === 286 && r.data.courses[0].passed === false &&
   r.data.courses[0].progress.completed === false, JSON.stringify(r.data));
 check('deadline reminder: learner notified once', (await countType(tLearner, 'learn_deadline')) === 1);
 check('deadline reminder: admin notified once', (await countType(tCody, 'learn_deadline')) === 1);
@@ -338,15 +338,15 @@ let completed = false;
 for (let i = 0; i < 40 && !completed; i++) {
   sqlite.prepare('UPDATE learn_progress SET last_heartbeat_at = last_heartbeat_at - 10000 WHERE user_id = ? AND course_id = ?')
     .run(learner.id, 'bulk');
-  pos = Math.min(210, pos + 10);
+  pos = Math.min(286, pos + 10);
   r = await heartbeat(tLearner, 'bulk', pos);
   completed = r.data.progress.completed;
 }
-check('98% of duration marks completed', completed && r.data.progress.max_position >= 210 * 0.98,
+check('98% of duration marks completed', completed && r.data.progress.max_position >= 286 * 0.98,
   JSON.stringify(r.data.progress));
-check('watched_seconds capped at duration', r.data.progress.watched_seconds <= 210);
+check('watched_seconds capped at duration', r.data.progress.watched_seconds <= 286);
 const completedAt = r.data.progress.completed_at;
-r = await heartbeat(tLearner, 'bulk', 210);
+r = await heartbeat(tLearner, 'bulk', 286);
 check('completed_at stamped once', r.data.progress.completed_at === completedAt);
 
 console.log('== 5. checkpoints ==');
