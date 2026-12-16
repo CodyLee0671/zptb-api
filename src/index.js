@@ -624,6 +624,7 @@ async function ensureAuxTables(db) {
       photo_type TEXT NOT NULL DEFAULT '',
       pattern_files TEXT NOT NULL DEFAULT '[]',
       default_price REAL, currency TEXT NOT NULL DEFAULT 'K',
+      fabric_per_piece REAL,
       active INTEGER NOT NULL DEFAULT 1,
       created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
@@ -695,6 +696,16 @@ async function ensureAuxTables(db) {
       await db.prepare('ALTER TABLE notifications ADD COLUMN table_name TEXT').run();
     }
   } catch { /* older DB without notifications: notify stays best-effort */ }
+  // v21: optional per-piece fabric usage (metres) on the style
+  // library, for the read-only fabric estimate on the order form.
+  // Nullable and optional: old rows and old clients are unaffected.
+  try {
+    const scols = await db.prepare('PRAGMA table_info(bulk_styles)').all();
+    const snames = new Set((scols.results || []).map((r) => r.name));
+    if (snames.size && !snames.has('fabric_per_piece')) {
+      await db.prepare('ALTER TABLE bulk_styles ADD COLUMN fabric_per_piece REAL').run();
+    }
+  } catch { /* style library stays usable without the estimate column */ }
   auxReady.add(db);
 }
 function clientIp(req) {
@@ -3890,6 +3901,7 @@ function bulkStyleOut(r) {
     photo_key: r.photo_key || null, photo_name: r.photo_name || '',
     photo_type: r.photo_type || '', pattern_files: patterns,
     default_price: r.default_price == null ? null : Number(r.default_price),
+    fabric_per_piece: r.fabric_per_piece == null ? null : Number(r.fabric_per_piece),
     currency: r.currency || 'K', active: r.active !== 0,
     created_by_name: r.created_by_name || '',
     created_at: r.created_at, updated_at: r.updated_at,
@@ -3983,6 +3995,13 @@ async function handleUpsertBulkStyle(req, env, user) {
       throw new HttpError(400, 'invalid_request', 'default_price must be a number >= 0');
     }
   }
+  let fabricPerPiece = null;
+  if (body.fabric_per_piece !== undefined && body.fabric_per_piece !== null && body.fabric_per_piece !== '') {
+    fabricPerPiece = Number(body.fabric_per_piece);
+    if (!Number.isFinite(fabricPerPiece) || fabricPerPiece < 0 || fabricPerPiece > 1000) {
+      throw new HttpError(400, 'invalid_request', 'fabric_per_piece must be a number >= 0 (metres per piece)');
+    }
+  }
   const currency = str(body.currency, 8) || 'K';
   if (!BULK_STYLE_CURRENCIES.has(currency)) {
     throw new HttpError(400, 'invalid_request', 'currency must be K, USD, CNY or EUR');
@@ -4021,8 +4040,8 @@ async function handleUpsertBulkStyle(req, env, user) {
   await env.DB.prepare(
     `INSERT INTO bulk_styles (id, style_no, name, category, fabric, accessories,
        customer, company, remark, photo_key, photo_name, photo_type, pattern_files,
-       default_price, currency, active, created_by, created_by_name, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       default_price, currency, fabric_per_piece, active, created_by, created_by_name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET style_no = excluded.style_no, name = excluded.name,
        category = excluded.category, fabric = excluded.fabric,
        accessories = excluded.accessories, customer = excluded.customer,
@@ -4030,10 +4049,11 @@ async function handleUpsertBulkStyle(req, env, user) {
        photo_key = excluded.photo_key, photo_name = excluded.photo_name,
        photo_type = excluded.photo_type, pattern_files = excluded.pattern_files,
        default_price = excluded.default_price, currency = excluded.currency,
+       fabric_per_piece = excluded.fabric_per_piece,
        active = excluded.active, updated_at = excluded.updated_at`,
   ).bind(rowId, styleNo, name, category, fabric, accessories, customer, company,
     remark, photoKey, photoName, photoType, JSON.stringify(patterns),
-    defaultPrice, currency, active, user.id, user.username,
+    defaultPrice, currency, fabricPerPiece, active, user.id, user.username,
     existing ? existing.created_at : now, now).run();
   await logAudit(env.DB, {
     userId: user.id, username: user.username,
@@ -5938,6 +5958,7 @@ Rules:
 - You cannot change, create or delete any data. If asked to, explain where in the site the user does it themselves.
 - Data facts, when provided after "FACTS FROM THE SYSTEM", are the only source for numbers, orders, stock, money and scores. Answer only from those facts; never invent or estimate figures. If the facts say the user has no permission for something, say so plainly and do not guess the values. If no facts are provided for a data question, say you could not find that data and suggest checking the site page directly.
 - Money, payment and arrears details are sensitive: only discuss them when they appear in the provided facts.
+- Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势） are answered from the same FACTS. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
 WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress, 稽核分数排行榜 FSA leaderboard, then site cards （大货下单 Bulk Orders, 西装定制 Suit, 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings). Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (account management, per-person permission switches incl. 查看收款/收款 and AI助手）, 审批 Approvals (delete/edit/order-edit approvals), 基础资料 (sizes/styles/colours, 低库存设置 low-stock settings, FSA 稽核设置）, 数据 Data （操作记录 audit log, 登录记录 login records, backup, clear). Only uploaded data is visible to others.
@@ -5979,122 +6000,422 @@ return `${summary.order_no} | customer ${cust} | delivery ${summary.delivery_dat
 
 // Deterministic, permission-checked fact retrieval. Returns a compact
 // text block, or '' when the question matches no data intent.
+// v21 analysis intents (delivery risk / quote reference / abnormal
+// orders / stale stock / replenishment / FSA trend) are computed
+// here from real rows only; the model just phrases them. Read-only:
+// nothing in this section writes business data, and estimates are
+// labelled as estimates in the facts so the model repeats that.
+function aiItemQty(it) {
+  const sizes = it && it.sizes && typeof it.sizes === 'object' ? it.sizes : {};
+  let qty = 0;
+  for (const k of Object.keys(sizes)) qty += Number(sizes[k]) || 0;
+  return qty;
+}
+function aiOrderQty(o) {
+  return (Array.isArray(o.items) ? o.items : []).reduce((s, it) => s + aiItemQty(it), 0);
+}
+function aiDaysFrom(today, dateStr) {
+  const a = Date.parse(today + 'T00:00:00Z');
+  const b = Date.parse(String(dateStr || '') + 'T00:00:00Z');
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.round((b - a) / 86400000);
+}
+function aiCanSeePay(user) {
+  return user.role === 'admin' ||
+    hasPerm(user.permissions, 'bulk', 'payment_view') ||
+    hasPerm(user.permissions, 'bulk', 'approve');
+}
+// Last movement + recent outbound per warehouse code, from the same
+// session replay collectLatestStock uses. A count sheet is not a
+// movement; stockin/stockout sessions are.
+async function aiWarehouseMovement(db) {
+  const res = await db
+    .prepare('SELECT data, updated_at FROM warehouse_sessions WHERE deleted = 0')
+    .all();
+  const rows = [];
+  for (const r of res.results || []) {
+    const data = parseDataObject(r.data);
+    if (data && Array.isArray(data.items)) {
+      rows.push({ data, at: sessionEventTime(data, r.updated_at), updated_at: r.updated_at });
+    }
+  }
+  rows.sort((a, b) => a.at - b.at || a.updated_at - b.updated_at);
+  const now = Date.now();
+  const byCode = new Map();
+  for (const { data, at } of rows) {
+    const src = data.source || '';
+    for (const item of data.items) {
+      if (!item || typeof item !== 'object') continue;
+      const code = normalizeWarehouseCode(item.code);
+      if (!code) continue;
+      const qty = item.value === '' || item.value == null ? NaN : Number(item.value);
+      let m = byCode.get(code);
+      if (!m) {
+        m = { code, name: '', unit: '', lastSeenAt: 0, lastMoveAt: 0, out30: 0, out90: 0, gsm: '', width: '' };
+        byCode.set(code, m);
+      }
+      if (typeof item.name === 'string' && item.name) m.name = item.name;
+      if (typeof item.unit === 'string' && item.unit) m.unit = item.unit;
+      if (item.gsm) m.gsm = item.gsm;
+      if (item.width) m.width = item.width;
+      if (at > m.lastSeenAt) m.lastSeenAt = at;
+      if ((src === 'stockin' || src === 'stockout') && at > m.lastMoveAt) m.lastMoveAt = at;
+      if (src === 'stockout' && Number.isFinite(qty)) {
+        if (now - at <= 30 * 86400000) m.out30 += qty;
+        if (now - at <= 90 * 86400000) m.out90 += qty;
+      }
+    }
+  }
+  return byCode;
+}
+
 async function aiDataContext(db, user, question) {
-const q = String(question || '').toLowerCase();
-const has = (...words) => words.some((w) => q.includes(w));
-const isHowTo = has('怎么', '如何', '怎样', 'how do', 'how to', 'how can');
-const wantArrears = has('欠款', '还欠', '欠多少', '未付清', 'arrears', 'owe', 'owed', 'unpaid', 'outstanding balance');
-const wantDue = has('逾期', '快到期', '到期', 'overdue', 'due soon', 'due this', 'due in');
-const wantOrders = has('未交货', '没交货', 'undelivered', '哪些订单', '订单列表', 'which orders', 'open orders', 'pending orders');
-const wantStock = has('库存', '还剩多少', '低库存', 'stock', 'inventory', 'low stock');
-const wantFsa = has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
-if (isHowTo &&!wantArrears &&!wantDue &&!wantOrders &&!wantStock &&!wantFsa) return '';
-if (!wantArrears &&!wantDue &&!wantOrders &&!wantStock &&!wantFsa) return '';
-const parts = [];
-const today = new Date().toISOString().slice(0, 10);
+  const q = String(question || '').toLowerCase();
+  const has = (...words) => words.some((w) => q.includes(w));
+  const isHowTo = has('怎么', '如何', '怎样', 'how do', 'how to', 'how can');
+  const wantArrears = has('欠款', '还欠', '欠多少', '未付清', 'arrears', 'owe', 'owed', 'unpaid', 'outstanding balance');
+  const wantRisk = has('交货风险', 'delivery risk');
+  const wantDue = wantRisk || has('逾期', '快到期', '到期', 'overdue', 'due soon', 'due this', 'due in');
+  const wantOrders = has('未交货', '没交货', 'undelivered', '哪些订单', '订单列表', 'which orders', 'open orders', 'pending orders');
+  const wantQuote = has('报价参考', '报价', 'quote reference', 'price reference', '单价参考', '历史单价');
+  const wantAnomaly = has('异常订单', '异常', 'abnormal order', 'unusual order');
+  const wantStale = has('呆滞', '放了很久', '没动过', 'slow-moving', 'slow moving', 'dead stock', 'stale stock');
+  const wantReplenish = has('补货', '快用完', 'replenish', 'restock', 'running out');
+  const wantStock = wantStale || wantReplenish ||
+    has('库存', '还剩多少', '低库存', 'stock', 'inventory', 'low stock');
+  const wantFsaTrend = has('扣分趋势', '哪类问题', '哪个组', 'deduction trend', 'fsa trend');
+  const wantFsa = wantFsaTrend ||
+    has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
+  const anyIntent = wantArrears || wantDue || wantOrders || wantQuote ||
+    wantAnomaly || wantStock || wantFsa;
+  if (!anyIntent) return '';
+  if (isHowTo && !wantRisk && !wantQuote && !wantAnomaly && !wantStale &&
+      !wantReplenish && !wantFsaTrend && !wantArrears && !wantDue &&
+      !wantOrders && !wantStock && !wantFsa) return '';
+  const parts = [];
+  const today = new Date().toISOString().slice(0, 10);
 
-if (wantArrears || wantDue || wantOrders) {
-if (!hasPerm(user.permissions, 'bulk', 'view') && user.role!== 'admin') {
-parts.push('The user has NO permission to view bulk orders. Do not give any order or money figures.');
-} else {
-const orders = await aiLoadBulkOrders(db);
-const undelivered = orders.filter(({ o}) => o.status!== 'delivered');
-if (wantOrders || wantDue) {
-const sorted = undelivered.slice().sort((a, b) =>
-String(a.summary.delivery_date || '9999').localeCompare(String(b.summary.delivery_date || '9999')));
-let list = sorted;
-let label = `Undelivered bulk orders: ${undelivered.length} in total (today ${today}).`;
-if (wantDue) {
-const limit = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-list = sorted.filter(({ summary}) => summary.delivery_date && summary.delivery_date <= limit);
-label = `Undelivered bulk orders overdue or due within 7 days (today ${today}): ${list.length}.`;
-}
-parts.push(label + (list.length
-? '\n' + list.slice(0, 30).map(aiOrderLine).join('\n') +
-(list.length > 30? `\n...and ${list.length - 30} more not listed.`: '')
-: ' None.'));
-}
-if (wantArrears) {
-const canSeePay = user.role === 'admin' ||
-hasPerm(user.permissions, 'bulk', 'payment_view') ||
-hasPerm(user.permissions, 'bulk', 'approve');
-if (!canSeePay) {
-parts.push('The user has NO permission to view payments/arrears （查看收款）. Do not give any money figures; tell them to ask someone with payment permission.');
-} else {
-const owing = [];
-for (const { o, summary} of orders) {
-const owed = Math.round((aiOrderTotal(o) - aiPaidTotal(o)) * 100) / 100;
-if (owed > 0.005) owing.push({ summary, owed});
-}
-owing.sort((a, b) => b.owed - a.owed);
-parts.push(`Orders with money still owed: ${owing.length}.` + (owing.length
-? '\n' + owing.slice(0, 30).map(({ summary, owed}) =>
-`${aiOrderLine({ summary})} | still owed ${owed} ${summary.currency || 'K'}`).join('\n') +
-(owing.length > 30? `\n...and ${owing.length - 30} more not listed.`: '')
-: ' None.'));
-}
-}
-}
-}
+  if (wantArrears || wantDue || wantOrders || wantQuote || wantAnomaly) {
+    if (!hasPerm(user.permissions, 'bulk', 'view') && user.role !== 'admin') {
+      parts.push('The user has NO permission to view bulk orders. Do not give any order or money figures.');
+    } else {
+      const orders = await aiLoadBulkOrders(db);
+      const undelivered = orders.filter(({ o }) => o.status !== 'delivered');
+      if (wantOrders || wantDue) {
+        const sorted = undelivered.slice().sort((a, b) =>
+          String(a.summary.delivery_date || '9999').localeCompare(String(b.summary.delivery_date || '9999')));
+        let list = sorted;
+        let label = `Undelivered bulk orders: ${undelivered.length} in total (today ${today}).`;
+        if (wantRisk) {
+          const overdue = sorted.filter(({ summary }) => {
+            const d = aiDaysFrom(today, summary.delivery_date);
+            return d !== null && d < 0;
+          });
+          const in3 = sorted.filter(({ summary }) => {
+            const d = aiDaysFrom(today, summary.delivery_date);
+            return d !== null && d >= 0 && d <= 3;
+          });
+          const in7 = sorted.filter(({ summary }) => {
+            const d = aiDaysFrom(today, summary.delivery_date);
+            return d !== null && d > 3 && d <= 7;
+          });
+          const noDate = sorted.filter(({ summary }) => !summary.delivery_date);
+          const fmt = (arr) => arr.slice(0, 20).map(({ summary }) => {
+            const d = aiDaysFrom(today, summary.delivery_date);
+            return aiOrderLine({ summary }) + (d === null ? '' :
+              d < 0 ? ` | OVERDUE by ${-d} day(s)` : ` | due in ${d} day(s)`);
+          }).join('\n');
+          parts.push(
+            `Delivery risk analysis (today ${today}, undelivered ${undelivered.length}): ` +
+            `overdue ${overdue.length}, due within 3 days ${in3.length}, due in 4-7 days ${in7.length}, ` +
+            `no delivery date ${noDate.length}.` +
+            (overdue.length ? '\nOVERDUE (most urgent first):\n' + fmt(overdue) : '') +
+            (in3.length ? '\nDUE WITHIN 3 DAYS:\n' + fmt(in3) : '') +
+            (in7.length ? '\nDUE IN 4-7 DAYS:\n' + fmt(in7) : '') +
+            (!overdue.length && !in3.length && !in7.length
+              ? '\nNothing overdue or due within 7 days.' : ''));
+        } else if (wantDue) {
+          const limit = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+          list = sorted.filter(({ summary }) => summary.delivery_date && summary.delivery_date <= limit);
+          label = `Undelivered bulk orders overdue or due within 7 days (today ${today}): ${list.length}.`;
+          parts.push(label + (list.length
+            ? '\n' + list.slice(0, 30).map(aiOrderLine).join('\n') +
+              (list.length > 30 ? `\n...and ${list.length - 30} more not listed.` : '')
+            : ' None.'));
+        } else {
+          parts.push(label + (list.length
+            ? '\n' + list.slice(0, 30).map(aiOrderLine).join('\n') +
+              (list.length > 30 ? `\n...and ${list.length - 30} more not listed.` : '')
+            : ' None.'));
+        }
+      }
+      if (wantQuote) {
+        if (!aiCanSeePay(user)) {
+          parts.push('The user has NO permission to view prices/payments （查看收款）. Do not give any price figures; tell them to ask someone with payment permission.');
+        } else {
+          // Historical unit prices grouped by category and by style no,
+          // per currency. If the question names a category/style/style-no
+          // present in the data, narrow to it; otherwise summarise all.
+          const groups = new Map();
+          for (const { o } of orders) {
+            const cur = o.currency || 'K';
+            for (const it of Array.isArray(o.items) ? o.items : []) {
+              const price = Number(it && it.unit_price) || 0;
+              if (!(price > 0)) continue;
+              const keys = [];
+              if (it.category) keys.push('category:' + String(it.category).trim());
+              if (it.style_no) keys.push('style_no:' + String(it.style_no).trim());
+              if (it.style) keys.push('style:' + String(it.style).trim());
+              for (const k of keys) {
+                const gk = k + '|' + cur;
+                let g = groups.get(gk);
+                if (!g) { g = { key: k, cur, prices: [], qty: 0 }; groups.set(gk, g); }
+                g.prices.push(price);
+                g.qty += aiItemQty(it);
+              }
+            }
+          }
+          const all = [...groups.values()].filter((g) => g.prices.length);
+          const named = all.filter((g) => {
+            const name = g.key.split(':').slice(1).join(':').toLowerCase();
+            return name.length >= 2 && q.includes(name);
+          });
+          const picked = (named.length ? named : all)
+            .sort((a, b) => b.prices.length - a.prices.length).slice(0, 20);
+          const line = (g) => {
+            const ps = g.prices.slice().sort((a, b) => a - b);
+            const avg = ps.reduce((s, x) => s + x, 0) / ps.length;
+            return `${g.key} | ${g.prices.length} order line(s), ${g.qty} pcs | unit price min ${ps[0]} / avg ${Math.round(avg * 100) / 100} / max ${ps[ps.length - 1]} ${g.cur}`;
+          };
+          parts.push('Quote reference from historical bulk order unit prices (reference only, ' +
+            'the human decides the final quote):' +
+            (picked.length ? '\n' + picked.map(line).join('\n')
+              : '\nNo historical unit prices found.'));
+        }
+      }
+      if (wantAnomaly) {
+        const canPay = aiCanSeePay(user);
+        const qtys = orders.map(({ o }) => aiOrderQty(o)).filter((n) => n > 0)
+          .sort((a, b) => a - b);
+        const median = qtys.length ? qtys[Math.floor(qtys.length / 2)] : 0;
+        const bigThreshold = Math.max(2000, median * 5);
+        const flagged = [];
+        for (const entry of orders) {
+          const { o, summary } = entry;
+          const reasons = [];
+          const d = aiDaysFrom(today, summary.delivery_date);
+          if (o.status !== 'delivered' && d !== null && d < 0) {
+            reasons.push(`overdue by ${-d} day(s), not delivered`);
+          }
+          if (o.status !== 'delivered' && !summary.delivery_date) {
+            reasons.push('no delivery date filled');
+          }
+          const qty = aiOrderQty(o);
+          if (qty >= bigThreshold && qty > 0) {
+            reasons.push(`very large quantity ${qty} pcs (typical order ~${median} pcs)`);
+          }
+          if (canPay) {
+            const total = aiOrderTotal(o);
+            const paid = aiPaidTotal(o);
+            if (total > 0 && o.status !== 'delivered' && paid / total < 0.1) {
+              reasons.push(`low deposit/paid ratio ${Math.round((paid / total) * 100)}% ` +
+                `(paid ${Math.round(paid * 100) / 100} of ${Math.round(total * 100) / 100} ${summary.currency || 'K'})`);
+            }
+          }
+          if (reasons.length) flagged.push({ summary, reasons });
+        }
+        parts.push(`Abnormal-order check (today ${today}): ${flagged.length} order(s) flagged ` +
+          `by fixed rules (overdue undelivered / no delivery date / qty >= ${bigThreshold} pcs` +
+          (canPay ? ' / paid under 10% of total' : '; money rules skipped, no payment permission') + ').' +
+          (flagged.length
+            ? '\n' + flagged.slice(0, 20).map(({ summary, reasons }) =>
+                aiOrderLine({ summary }) + ' | ' + reasons.join('; ')).join('\n') +
+              (flagged.length > 20 ? `\n...and ${flagged.length - 20} more not listed.` : '')
+            : ' None flagged.'));
+      }
+      if (wantArrears) {
+        if (!aiCanSeePay(user)) {
+          parts.push('The user has NO permission to view payments/arrears （查看收款）. Do not give any money figures; tell them to ask someone with payment permission.');
+        } else {
+          const owing = [];
+          for (const { o, summary } of orders) {
+            const owed = Math.round((aiOrderTotal(o) - aiPaidTotal(o)) * 100) / 100;
+            if (owed > 0.005) owing.push({ summary, owed });
+          }
+          owing.sort((a, b) => b.owed - a.owed);
+          parts.push(`Orders with money still owed: ${owing.length}.` + (owing.length
+            ? '\n' + owing.slice(0, 30).map(({ summary, owed }) =>
+                `${aiOrderLine({ summary })} | still owed ${owed} ${summary.currency || 'K'}`).join('\n') +
+              (owing.length > 30 ? `\n...and ${owing.length - 30} more not listed.` : '')
+            : ' None.'));
+        }
+      }
+    }
+  }
 
-if (wantStock) {
-if (!hasPerm(user.permissions, 'warehouse', 'view') && user.role!== 'admin') {
-parts.push('The user has NO permission to view warehouse stock. Do not give any stock figures.');
-} else {
-const stock = await collectLatestStock(db);
-const thresholds = await collectItemThresholds(db);
-const settings = await getLowStockSettings(db);
-const entries = [...stock.entries()].map(([code, info]) => ({ code,...info}));
-// Keyword: latin/digit tokens and Chinese runs left after
-// removing the stock question words themselves.
-const cleaned = q.replace(/库存|还剩多少|还剩|低库存|多少|查询|查一下|查|stock|inventory|low|how much|how many|left|remaining/g, ' ');
-const tokens = cleaned.split(/[\s,，。？?！!、:：;；/\\|()（）[\]"']+/).filter((t) => t.length >= 2);
-let matched = tokens.length
-? entries.filter((e) => tokens.some((t) =>
-e.code.toLowerCase().includes(t) || (e.name || '').toLowerCase().includes(t)))
-: [];
-const low = entries.filter((e) =>
-e.qty <= (thresholds.has(e.code)? thresholds.get(e.code): settings.threshold));
-if (matched.length) {
-parts.push('Matching warehouse stock:\n' + matched.slice(0, 30)
-.map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n'));
-} else if (tokens.length &&!has('低库存', 'low stock')) {
-parts.push('No warehouse stock item matched the keyword in the question.');
-}
-if (has('低库存', 'low stock') ||!matched.length) {
-parts.push(`Low-stock items (at/below threshold): ${low.length}.` + (low.length
-? '\n' + low.slice(0, 30).map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n')
-: ' None.'));
-}
-}
-}
+  if (wantStock) {
+    if (!hasPerm(user.permissions, 'warehouse', 'view') && user.role !== 'admin') {
+      parts.push('The user has NO permission to view warehouse stock. Do not give any stock figures.');
+    } else {
+      const stock = await collectLatestStock(db);
+      const thresholds = await collectItemThresholds(db);
+      const settings = await getLowStockSettings(db);
+      const entries = [...stock.entries()].map(([code, info]) => ({ code, ...info }));
+      if (wantStale || wantReplenish) {
+        const movement = await aiWarehouseMovement(db);
+        const now = Date.now();
+        const enriched = entries.map((e) => {
+          const m = movement.get(e.code) || {};
+          const lastAt = m.lastMoveAt || m.lastSeenAt || 0;
+          return {
+            ...e,
+            name: e.name || m.name || '',
+            unit: e.unit || m.unit || '',
+            idleDays: lastAt ? Math.floor((now - lastAt) / 86400000) : null,
+            out30: m.out30 || 0,
+            out90: m.out90 || 0,
+          };
+        });
+        if (wantStale) {
+          const stale = enriched
+            .filter((e) => e.qty > 0 && e.idleDays !== null && e.idleDays >= 60)
+            .sort((a, b) => b.idleDays - a.idleDays);
+          parts.push('Slow-moving stock (qty > 0 and no stock-in/out movement for 60+ days): ' +
+            stale.length + '.' + (stale.length
+              ? '\n' + stale.slice(0, 20).map((e) =>
+                  `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | no movement for ${e.idleDays} day(s)`).join('\n')
+              : ' None.'));
+        }
+        if (wantReplenish) {
+          const rows = [];
+          for (const e of enriched) {
+            const threshold = thresholds.has(e.code) ? thresholds.get(e.code) : settings.threshold;
+            const dailyOut = e.out90 / 90;
+            const coverDays = dailyOut > 0 ? Math.floor(e.qty / dailyOut) : null;
+            const low = e.qty <= threshold;
+            if (!low && !(coverDays !== null && coverDays < 30)) continue;
+            const suggest = dailyOut > 0
+              ? Math.max(0, Math.ceil(dailyOut * 30 - e.qty))
+              : null;
+            rows.push({ ...e, threshold, coverDays, suggest });
+          }
+          rows.sort((a, b) => (a.coverDays === null ? 9999 : a.coverDays) -
+            (b.coverDays === null ? 9999 : b.coverDays));
+          parts.push('Replenishment check (low stock, or under 30 days of stock at the ' +
+            'last-90-days outbound rate; suggested qty is an estimate for ~30 days, ' +
+            'the human decides): ' + rows.length + ' item(s).' + (rows.length
+              ? '\n' + rows.slice(0, 20).map((e) =>
+                  `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | threshold ${e.threshold} | ` +
+                  `outbound last 90d ${e.out90}` +
+                  (e.coverDays !== null ? ` | ~${e.coverDays} day(s) of stock left` : ' | no recent outbound') +
+                  (e.suggest !== null && e.suggest > 0 ? ` | suggested restock ~${e.suggest} ${e.unit} (estimate)` : '')
+                ).join('\n')
+              : ' None.'));
+        }
+      }
+      // Plain stock lookup / low stock (original behaviour), skipped
+      // when the question was purely stale/replenishment analysis.
+      if (!wantStale && !wantReplenish) {
+        const cleaned = q.replace(/库存|还剩多少|还剩|低库存|多少|查询|查一下|查|stock|inventory|low|how much|how many|left|remaining/g, ' ');
+        const tokens = cleaned.split(/[\s,，。？?！!、:：;；/\\|()（）[\]"']+/).filter((t) => t.length >= 2);
+        let matched = tokens.length
+          ? entries.filter((e) => tokens.some((t) =>
+              e.code.toLowerCase().includes(t) || (e.name || '').toLowerCase().includes(t)))
+          : [];
+        const low = entries.filter((e) =>
+          e.qty <= (thresholds.has(e.code) ? thresholds.get(e.code) : settings.threshold));
+        if (matched.length) {
+          parts.push('Matching warehouse stock:\n' + matched.slice(0, 30)
+            .map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n'));
+        } else if (tokens.length && !has('低库存', 'low stock')) {
+          parts.push('No warehouse stock item matched the keyword in the question.');
+        }
+        if (has('低库存', 'low stock') || !matched.length) {
+          parts.push(`Low-stock items (at/below threshold): ${low.length}.` + (low.length
+            ? '\n' + low.slice(0, 30).map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n')
+            : ' None.'));
+        }
+      }
+    }
+  }
 
-if (wantFsa) {
-if (!hasPerm(user.permissions, 'fsa', 'view') && user.role!== 'admin') {
-parts.push('The user has NO permission to view FSA data. Do not give any scores or names.');
-} else {
-const month = today.slice(0, 7);
-const emps = await db.prepare('SELECT * FROM fsa_employees WHERE active = 1').all();
-const sums = await db.prepare(
-`SELECT emp_no, COALESCE(SUM(points),0) AS deducted, COUNT(*) AS n
-FROM fsa_deductions WHERE substr(date,1,7) =? AND status = 'active' GROUP BY emp_no`,
-).bind(month).all();
-const byNo = {};
-for (const r of sums.results || []) byNo[r.emp_no] = { deducted: Number(r.deducted) || 0, count: Number(r.n) || 0};
-const rows = (emps.results || []).map((e) => {
-const s = byNo[e.emp_no] || { deducted: 0, count: 0};
-return { emp_no: e.emp_no, name: e.name, team: e.team || '',...s, score: FSA_FULL_SCORE - s.deducted};
-}).sort((a, b) => b.score - a.score || String(a.emp_no).localeCompare(String(b.emp_no)));
-const line = (r) => `${r.emp_no} ${r.name}${r.team? ' (' + r.team + ')': ''} | score ${r.score}/100 | deducted ${r.deducted} pts in ${r.count} deduction(s)`;
-const deductedRows = rows.filter((r) => r.count > 0);
-parts.push(`FSA ranking for ${month}: ${rows.length} active employees, ${deductedRows.length} with deductions this month.` +
-(rows.length? '\nTop scores:\n' + rows.slice(0, 5).map(line).join('\n'): '') +
-(deductedRows.length
-? '\nLowest scores (most deducted):\n' + rows.slice(-10).reverse().filter((r) => r.count > 0).map(line).join('\n')
-: '\nNobody has been deducted this month; everyone is on 100.'));
-}
-}
-return parts.join('\n\n');
+  if (wantFsa) {
+    if (!hasPerm(user.permissions, 'fsa', 'view') && user.role !== 'admin') {
+      parts.push('The user has NO permission to view FSA data. Do not give any scores or names.');
+    } else {
+      const month = today.slice(0, 7);
+      const emps = await db.prepare('SELECT * FROM fsa_employees WHERE active = 1').all();
+      const sums = await db.prepare(
+        `SELECT emp_no, COALESCE(SUM(points),0) AS deducted, COUNT(*) AS n
+         FROM fsa_deductions WHERE substr(date,1,7) = ? AND status = 'active' GROUP BY emp_no`,
+      ).bind(month).all();
+      const byNo = {};
+      for (const r of sums.results || []) byNo[r.emp_no] = { deducted: Number(r.deducted) || 0, count: Number(r.n) || 0 };
+      const rows = (emps.results || []).map((e) => {
+        const s = byNo[e.emp_no] || { deducted: 0, count: 0 };
+        return { emp_no: e.emp_no, name: e.name, team: e.team || '', ...s, score: FSA_FULL_SCORE - s.deducted };
+      }).sort((a, b) => b.score - a.score || String(a.emp_no).localeCompare(String(b.emp_no)));
+      const line = (r) => `${r.emp_no} ${r.name}${r.team ? ' (' + r.team + ')' : ''} | score ${r.score}/100 | deducted ${r.deducted} pts in ${r.count} deduction(s)`;
+      const deductedRows = rows.filter((r) => r.count > 0);
+      if (!wantFsaTrend) {
+        parts.push(`FSA ranking for ${month}: ${rows.length} active employees, ${deductedRows.length} with deductions this month.` +
+          (rows.length ? '\nTop scores:\n' + rows.slice(0, 5).map(line).join('\n') : '') +
+          (deductedRows.length
+            ? '\nLowest scores (most deducted):\n' + rows.slice(-10).reverse().filter((r) => r.count > 0).map(line).join('\n')
+            : '\nNobody has been deducted this month; everyone is on 100.'));
+      } else {
+        const prevDate = new Date(Date.UTC(
+          Number(month.slice(0, 4)), Number(month.slice(5, 7)) - 2, 1));
+        const prevMonth = prevDate.toISOString().slice(0, 7);
+        const byRule = await db.prepare(
+          `SELECT rule_zh, rule_en, COUNT(*) AS n, COALESCE(SUM(points),0) AS pts
+           FROM fsa_deductions WHERE substr(date,1,7) = ? AND status = 'active'
+           GROUP BY rule_zh, rule_en ORDER BY pts DESC`,
+        ).bind(month).all();
+        const byTeam = await db.prepare(
+          `SELECT team, COUNT(*) AS n, COALESCE(SUM(points),0) AS pts
+           FROM fsa_deductions WHERE substr(date,1,7) = ? AND status = 'active'
+           GROUP BY team ORDER BY pts DESC`,
+        ).bind(month).all();
+        const totals = await db.prepare(
+          `SELECT substr(date,1,7) AS m, COUNT(*) AS n, COALESCE(SUM(points),0) AS pts
+           FROM fsa_deductions WHERE substr(date,1,7) IN (?, ?) AND status = 'active'
+           GROUP BY m`,
+        ).bind(month, prevMonth).all();
+        const totByMonth = {};
+        for (const r of totals.results || []) totByMonth[r.m] = r;
+        // Repeatedly low: deducted in both this and last month.
+        const prevSums = await db.prepare(
+          `SELECT emp_no, COALESCE(SUM(points),0) AS deducted
+           FROM fsa_deductions WHERE substr(date,1,7) = ? AND status = 'active' GROUP BY emp_no`,
+        ).bind(prevMonth).all();
+        const prevByNo = {};
+        for (const r of prevSums.results || []) prevByNo[r.emp_no] = Number(r.deducted) || 0;
+        const repeatLow = rows
+          .filter((r) => r.deducted >= 10 && (prevByNo[r.emp_no] || 0) >= 10)
+          .sort((a, b) => (b.deducted + (prevByNo[b.emp_no] || 0)) -
+            (a.deducted + (prevByNo[a.emp_no] || 0)));
+        const cur = totByMonth[month] || { n: 0, pts: 0 };
+        const prev = totByMonth[prevMonth] || { n: 0, pts: 0 };
+        parts.push(
+          `FSA deduction trend: this month ${month} ${cur.n} deduction(s), ${cur.pts} pts; ` +
+          `last month ${prevMonth} ${prev.n} deduction(s), ${prev.pts} pts.` +
+          ((byRule.results || []).length
+            ? '\nBy clause this month (most points first):\n' + byRule.results.slice(0, 10)
+                .map((r) => `${r.rule_zh || r.rule_en} | ${r.n} time(s) | ${r.pts} pts`).join('\n')
+            : '\nNo deductions this month.') +
+          ((byTeam.results || []).length
+            ? '\nBy team this month:\n' + byTeam.results.slice(0, 10)
+                .map((r) => `${r.team || '(no team)'} | ${r.n} deduction(s) | ${r.pts} pts`).join('\n')
+            : '') +
+          (repeatLow.length
+            ? '\nDeducted 10+ pts in BOTH months (watch list):\n' + repeatLow.slice(0, 10)
+                .map((r) => `${r.emp_no} ${r.name}${r.team ? ' (' + r.team + ')' : ''} | this month -${r.deducted}, last month -${prevByNo[r.emp_no]}`).join('\n')
+            : '\nNobody was deducted 10+ pts in both months.'));
+      }
+    }
+  }
+  return parts.join('\n\n');
 }
 
 // POST /api/ai/chat {messages:[{role,content}], site} -> {reply}
