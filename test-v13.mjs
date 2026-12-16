@@ -173,11 +173,11 @@ function check(name, cond, extra = '') {
 }
 
 console.log('== 0. question bank shape ==');
-for (const cid of ['overview', 'bulk', 'suit', 'warehouse', 'procurement']) {
+for (const cid of ['overview', 'bulk', 'suit', 'warehouse', 'procurement', 'fsa']) {
   check(`${cid}: 20 quiz questions`, BANK[cid].length === 20);
   check(`${cid}: 6 checkpoints`, CHECKPOINTS[cid].length === 6);
 }
-const DUR = { overview: 348, bulk: 286, suit: 212, warehouse: 275, procurement: 137 };
+const DUR = { overview: 348, bulk: 286, suit: 212, warehouse: 275, procurement: 137, fsa: 173 };
 check('checkpoint at_seconds within 10%-80% of duration (authored vs original segment)',
   Object.entries(CHECKPOINTS).every(([cid, qs]) =>
     qs.every((q) => q.at_seconds >= DUR[cid] * 0.1 && q.at_seconds <= DUR[cid] * 0.8)));
@@ -427,7 +427,7 @@ check('overview: learner access/attempts/best/cert',
   r.status === 200 && learnerRow.learn_access === true &&
   learnerBulk.attempts === 3 && learnerBulk.best_score === 10 &&
   learnerBulk.certificate.cert_no === certNo, JSON.stringify(learnerRow).slice(0, 400));
-check('overview lists all 5 courses catalogue', r.data.courses.length === 5);
+check('overview lists all 6 courses catalogue', r.data.courses.length === 6 && r.data.courses.some((c) => c.id === 'fsa'));
 const noLearnRow = r.data.users.find((u) => u.username === 'nolearn');
 check('overview: nolearn access false', noLearnRow.learn_access === false);
 // Replace assignments: drop suit, keep bulk (same deadline), add
@@ -746,6 +746,44 @@ r = await call('/api/admin/login-logs', { token: tLog });
 check('non-admin login logs 403', r.status === 403, JSON.stringify(r.data));
 r = await call('/api/admin/login-logs');
 check('no-login login logs 401', r.status === 401, JSON.stringify(r.data));
+
+console.log('== 11. fsa course (sixth course) ==');
+r2.set('learn/videos/fsa.mp4', videoBytes);
+r = await call('/api/learn/admin/assignments', {
+  method: 'POST', token: tCody,
+  body: { user_id: learner.id, courses: [{ course_id: 'fsa', deadline: null }] },
+});
+check('admin assigns fsa', r.status === 200 && r.data.assignments.length === 1, JSON.stringify(r.data));
+r = await call('/api/learn/courses', { token: tLearner });
+const fsaCard = r.data.courses.find((c) => c.id === 'fsa');
+check('fsa card: title + 173s duration',
+  !!fsaCard && fsaCard.title_zh === 'FSA稽核' && fsaCard.title_en === 'FSA Audit' &&
+  fsaCard.duration_seconds === 173, JSON.stringify(fsaCard));
+r = await call('/api/learn/courses/fsa', { token: tLearner });
+check('fsa detail: 6 checkpoints, bilingual, no answers',
+  r.status === 200 && r.data.course.checkpoints.length === 6 &&
+  r.data.course.checkpoints.every((q) => q.at_seconds > 0 && q.question_zh && q.question_en &&
+    !('answer' in q)), JSON.stringify(r.data).slice(0, 300));
+sqlite.prepare(
+  `INSERT INTO learn_progress (user_id, course_id, watched_seconds, max_position, completed_at, last_heartbeat_at)
+   VALUES (?, 'fsa', 173, 173, ?, ?) ON CONFLICT(user_id, course_id) DO UPDATE SET completed_at = excluded.completed_at`
+).run(learner.id, Date.now(), Date.now());
+quiz = await startQuiz(tLearner, 'fsa');
+check('fsa quiz samples 10 of 20, unique, no answers',
+  quiz.questions.length === 10 && new Set(quiz.questions.map((q) => q.id)).size === 10 &&
+  quiz.questions.every((q) => q.id.startsWith('fsa-q')) &&
+  !JSON.stringify(quiz).includes('"answer"'));
+r = await call('/api/learn/quiz/submit', {
+  method: 'POST', token: tLearner,
+  body: { session_id: quiz.session_id, answers: answerAll(quiz, 'fsa') },
+});
+check('fsa perfect score passes and issues certificate',
+  r.status === 200 && r.data.score === 10 && r.data.passed === true &&
+  /^ZPTB-LEARN-\d{8}-[A-Z0-9]{6}$/.test(r.data.cert_no || ''), JSON.stringify(r.data));
+r = await call(`/api/learn/certificates/${r.data.cert_no}`, { token: tLearner });
+check('fsa certificate verifies with FSA title',
+  r.status === 200 && r.data.valid === true && r.data.course_id === 'fsa' &&
+  r.data.course_title_zh === 'FSA稽核', JSON.stringify(r.data));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failures.length) console.log('failures:', failures.join(', '));
