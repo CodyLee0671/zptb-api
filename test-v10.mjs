@@ -251,7 +251,7 @@ r = await call('/api/bulk/status-requests', { token: tNoBulk });
 check('no bulk.view cannot list requests 403', r.status === 403);
 // Non-approver cannot decide.
 r = await call(`/api/bulk/status-requests/${reqId}/approve`, { method: 'POST', token: tClerkB });
-check('clerkB cannot approve own request 403', r.status === 403 && /bulk\.approve/.test(r.data.detail || ''), JSON.stringify(r.data));
+check('clerkB cannot approve own request 403', r.status === 403 && /approve\.bulk_edit/.test(r.data.detail || ''), JSON.stringify(r.data));
 // Approve by 文员A.
 r = await call(`/api/bulk/status-requests/${reqId}/approve`, { method: 'POST', token: tClerkA });
 check('文员A approves', r.status === 200 && r.data.request.status === 'approved', JSON.stringify(r.data));
@@ -287,7 +287,7 @@ check('approve with deleted order 404', r.status === 404, JSON.stringify(r.data)
 
 console.log('== 4. push status bypass blocked ==');
 r = await push(tClerkB, [{ table: 'bulk_orders', id: 'ord-1', data: orderData('BO-001', 'delivered') }]);
-check('clerk push status change 403 with detail', r.status === 403 && /bulk\.approve/.test(r.data.detail || ''), JSON.stringify(r.data));
+check('clerk push status change 403 with detail', r.status === 403 && /approve\.bulk_edit/.test(r.data.detail || ''), JSON.stringify(r.data));
 const noStatus = orderData('BO-001'); delete noStatus.status;
 r = await push(tClerkB, [{ table: 'bulk_orders', id: 'ord-1', data: noStatus }]);
 check('clerk push dropping status field 403', r.status === 403, JSON.stringify(r.data));

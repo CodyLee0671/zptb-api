@@ -201,7 +201,7 @@ check('approver lists pending payment delete requests',
 r = await call('/api/bulk/payment-delete-requests', { token: tB });
 check('requester lists own requests', r.status === 200 && r.data.requests.length === 1);
 r = await call(`/api/bulk/payment-delete-requests/${req1}/approve`, { method: 'POST', token: tB, body: {} });
-check('clerkB cannot approve own request 403', r.status === 403 && /bulk\.approve/.test(r.data.detail || ''), JSON.stringify(r.data));
+check('clerkB cannot approve own request 403', r.status === 403 && /approve\.payment_delete/.test(r.data.detail || ''), JSON.stringify(r.data));
 r = await call(`/api/bulk/payment-delete-requests/${req1}/reject`, { method: 'POST', token: tA, body: {} });
 check('clerkA rejects 200', r.status === 200 && r.data.request.status === 'rejected', JSON.stringify(r.data));
 check('payment kept after reject', orderRow('ord-pay-1').obj.payments.length === 2);

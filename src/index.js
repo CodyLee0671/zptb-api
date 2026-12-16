@@ -222,6 +222,8 @@ function defaultPermissions(role) {
       learn: { access: true, manage: true },
       fsa: { view: true, deduct: true, manage: true, employees: true, standards: true },
       ai: { chat: true },
+      // v22 approval permissions: five approval types, per person.
+      approve: { delete: true, edit: true, bulk_edit: true, bulk_delete: true, payment_delete: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -255,6 +257,9 @@ function defaultPermissions(role) {
     // v20 AI assistant: opt-in; duty derivation in parsePermissions
     // (老板/文员A) covers accounts stored before the ai key existed.
     ai: { chat: false },
+    // v22: approval switches are opt-in; derivation for accounts
+    // stored before this key existed is in parsePermissions.
+    approve: { delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -355,6 +360,8 @@ function parsePermissions(raw, role, duty = '') {
     // limited admin really is limited.
     const adminOut = normalizePermissions('admin', parsed, defaultPermissions('admin'));
     if (!adminOut.bulk.payment_view) adminOut.bulk.payment_add = false;
+    // v22: admins always hold every approval permission.
+    for (const k of Object.keys(adminOut.approve)) adminOut.approve[k] = true;
     return adminOut;
   }
   if (Object.keys(parsed).length === 0) return blankPermissions();
@@ -411,6 +418,20 @@ function parsePermissions(raw, role, duty = '') {
   // Settings split (名单设置 / 扣分标准）: accounts stored before
   // employees/standards existed have manage but no sub-keys — they
   // keep both settings rights (nobody gets locked out).
+  // v22 approval permissions （审批权限）: accounts stored before the
+  // approve key existed must not be locked out — 老板 / 文员A and
+  // anyone already holding bulk.approve default all five switches
+  // on (their previous approval rights), everyone else off. An
+  // explicitly stored boolean always wins, so an admin can turn a
+  // single approval type off for a bulk.approve holder in the hub.
+  const approveDerived = out.bulk.approve === true || duty === '老板' || duty === '文员A';
+  const approveStored = parsed.approve;
+  for (const k of Object.keys(out.approve)) {
+    if (!approveStored || typeof approveStored !== 'object' ||
+        typeof approveStored[k] !== 'boolean') {
+      out.approve[k] = approveDerived;
+    }
+  }
   const fsaStored = parsed.fsa;
   if (out.fsa.manage && (!fsaStored || typeof fsaStored !== 'object')) {
     out.fsa.employees = true;
@@ -848,6 +869,24 @@ function requireAdmin(user) {
 function requireAdminPerm(user, key) {
   if (user.role !== 'admin' || !hasPerm(user.permissions, 'admin', key)) {
     throw new HttpError(403, 'forbidden', `missing permission admin.${key}`);
+  }
+}
+
+// v22 approval permissions: approve.delete （删除审批）,
+// approve.edit （仓储修改审批）, approve.bulk_edit （订单修改审批，
+// including order-status approval), approve.bulk_delete （大货删除
+// 审批）, approve.payment_delete （付款删除审批）. Admins always pass.
+const APPROVE_LABELS = {
+  delete: '删除审批', edit: '修改审批', bulk_edit: '订单修改审批',
+  bulk_delete: '大货删除审批', payment_delete: '付款删除审批',
+};
+function hasApprove(user, key) {
+  return user.role === 'admin' || hasPerm(user.permissions, 'approve', key);
+}
+function requireApprove(user, key) {
+  if (!hasApprove(user, key)) {
+    throw new HttpError(403, 'forbidden',
+      `missing permission approve.${key} (${APPROVE_LABELS[key] || key})`);
   }
 }
 
@@ -2128,15 +2167,15 @@ async function handlePush(req, env, user) {
         const oldStatus = oldObj && ORDER_STATUSES.includes(oldObj.status) ? oldObj.status : 'pending';
         const newObj = parseDataObject(c.data);
         const newStatus = newObj ? newObj.status : undefined;
-        if (newStatus !== oldStatus && !hasPerm(user.permissions, 'bulk', 'approve')) {
-          throw new HttpError(403, 'forbidden', 'changing order status needs approval (missing permission bulk.approve); use the status request flow');
+        if (newStatus !== oldStatus && !hasApprove(user, 'bulk_edit')) {
+          throw new HttpError(403, 'forbidden', 'changing order status needs approval (missing permission approve.bulk_edit 订单修改审批); use the status request flow');
         }
         // Payment records (v18): an uploaded payment cannot be
         // removed or have its money fields changed by a clerk
         // without bulk.approve via a sync push — deletion goes
         // through POST /api/bulk/:id/payments/:paymentId/delete-request.
         // Adding new payments is fine for bulk.edit.
-        if (!hasPerm(user.permissions, 'bulk', 'approve')) {
+        if (!hasApprove(user, 'payment_delete')) {
           const oldPayments = Array.isArray(oldObj?.payments) ? oldObj.payments : [];
           const newPayments = Array.isArray(newObj?.payments) ? newObj.payments : [];
           const newById = new Map(newPayments.filter((x) => x && x.id).map((x) => [String(x.id), x]));
@@ -2144,11 +2183,11 @@ async function handlePush(req, env, user) {
             if (!op || !op.id) continue;
             const np = newById.get(String(op.id));
             if (!np) {
-              throw new HttpError(403, 'forbidden', 'deleting a payment needs approval (missing permission bulk.approve); use the payment delete request flow');
+              throw new HttpError(403, 'forbidden', 'deleting a payment needs approval (missing permission approve.payment_delete 付款删除审批); use the payment delete request flow');
             }
             for (const f of ['amount', 'currency', 'rate', 'converted']) {
               if (String(op[f] ?? '') !== String(np[f] ?? '')) {
-                throw new HttpError(403, 'forbidden', 'changing a payment amount needs approval (missing permission bulk.approve)');
+                throw new HttpError(403, 'forbidden', 'changing a payment amount needs approval (missing permission approve.payment_delete 付款删除审批)');
               }
             }
           }
@@ -2722,19 +2761,18 @@ async function handleDeleteRequestCreate(req, env, user) {
     type: 'delete_request', title: '有新的删除申请', body: notifyBody,
     link: 'admin-delete-requests', tableName: table,
   });
-  if (table === 'bulk_orders') {
-    await notifyOrderApprovers(env.DB, {
-      type: 'delete_request', title: '有新的删除申请', body: notifyBody,
-      link: 'admin-delete-requests', tableName: 'bulk_orders',
-      excludeIds: adminIds,
-    });
-  }
+  // v22: holders of the matching approval switch get the bell too
+  // （大货删除审批 for bulk orders, 删除审批 for everything else).
+  await notifyApprovers(env.DB, table === 'bulk_orders' ? 'bulk_delete' : 'delete', {
+    type: 'delete_request', title: '有新的删除申请', body: notifyBody,
+    link: 'admin-delete-requests', tableName: table,
+    excludeIds: adminIds,
+  });
   return json({ request }, 201, req);
 }
 
 async function handleAdminListDeleteRequests(req, env, user) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+  requireApprove(user, 'delete');
   const res = await env.DB.prepare(
     "SELECT * FROM delete_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 500",
   ).all();
@@ -2779,7 +2817,7 @@ async function handleListBulkDeleteRequests(req, env, user) {
   if (!hasPerm(user.permissions, 'bulk', 'view')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
-  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const isApprover = hasApprove(user, 'bulk_delete');
   const res = isApprover
     ? await env.DB.prepare(
         "SELECT * FROM delete_requests WHERE table_name = 'bulk_orders' AND status = 'pending' ORDER BY created_at DESC LIMIT 500",
@@ -2884,15 +2922,13 @@ async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = f
 }
 
 async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+  requireApprove(user, 'delete');
   const { updated } = await decideDeleteRequest(env, user, requestId, true);
   return json({ request: updated }, 200, req);
 }
 
 async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+  requireApprove(user, 'delete');
   const { updated } = await decideDeleteRequest(env, user, requestId, false);
   return json({ request: updated }, 200, req);
 }
@@ -2901,9 +2937,7 @@ async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
 // Any bulk.approve holder （老板 / 文员A / admin) may decide a
 // bulk-order delete request; other tables are 404 here.
 async function handleDecideBulkDeleteRequest(req, env, user, requestId, approve) {
-  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
-  }
+  requireApprove(user, 'bulk_delete');
   const { updated, orderSummary } = await decideDeleteRequest(
     env, user, requestId, approve, { bulkOnly: true });
   return json({ request: publicBulkDeleteRequest(updated, orderSummary) }, 200, req);
@@ -3034,11 +3068,16 @@ async function handleEditRequestCreate(req, env, user) {
   const notifyBody = reason
     ? `${user.username} 申请修改货号 ${code} 的数据，原因：${reason}`
     : `${user.username} 申请修改货号 ${code} 的数据`;
-  await notifyAdmins(env.DB, {
+  const editAdminIds = await notifyAdmins(env.DB, {
     type: 'edit_request',
     title: '有新的修改申请',
     body: notifyBody,
     link: 'admin-edit-requests', tableName: 'warehouse_sessions',
+  });
+  await notifyApprovers(env.DB, 'edit', {
+    type: 'edit_request', title: '有新的修改申请', body: notifyBody,
+    link: 'admin-edit-requests', tableName: 'warehouse_sessions',
+    excludeIds: editAdminIds,
   });
   return json({ request: publicEditRequest(request) }, 201, req);
 }
@@ -3048,10 +3087,9 @@ async function handleEditRequestCreate(req, env, user) {
 // the warehouse manage view); a plain clerk tracks their own request
 // from the create response.
 async function handleListEditRequests(req, env, user) {
-  if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'manage')) {
-    throw new HttpError(403, 'forbidden', 'missing permission warehouse.manage');
+  if (!hasApprove(user, 'edit') && !hasPerm(user.permissions, 'warehouse', 'manage')) {
+    throw new HttpError(403, 'forbidden', 'missing permission approve.edit （修改审批）');
   }
-  if (user.role === 'admin') requireAdminPerm(user, 'approveDelete');
   const res = await env.DB.prepare(
     "SELECT * FROM edit_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 500",
   ).all();
@@ -3059,8 +3097,7 @@ async function handleListEditRequests(req, env, user) {
 }
 
 async function handleAdminApproveEditRequest(req, env, user, requestId) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+  requireApprove(user, 'edit');
   const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
     .bind(requestId)
     .first();
@@ -3119,8 +3156,7 @@ async function handleAdminApproveEditRequest(req, env, user, requestId) {
 }
 
 async function handleAdminRejectEditRequest(req, env, user, requestId) {
-  requireAdmin(user);
-  requireAdminPerm(user, 'approveDelete');
+  requireApprove(user, 'edit');
   const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
     .bind(requestId)
     .first();
@@ -3170,7 +3206,7 @@ function orderStatusOf(data) {
 // Everyone who may approve a status change: enabled users whose
 // effective permissions carry bulk.approve (boss preset, a senior
 // clerk ticked per-account, and admins unless explicitly limited).
-async function notifyOrderApprovers(db, {
+async function notifyApprovers(db, approveKey, {
   type, title, body, link = 'bulk', tableName = 'bulk_orders', excludeIds = [],
 }) {
   const excluded = new Set(excludeIds);
@@ -3180,7 +3216,8 @@ async function notifyOrderApprovers(db, {
       .all();
     for (const r of res.results || []) {
       if (excluded.has(r.id)) continue;
-      if (hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'bulk', 'approve')) {
+      if (r.role === 'admin' ||
+          hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'approve', approveKey)) {
         await notifyUser(db, { userId: r.id, type, title, body, link, tableName });
       }
     }
@@ -3214,7 +3251,7 @@ async function handleOrderStatusChange(req, env, user, orderId) {
     return json({ ok: true, applied: true, status: toStatus, order_id: orderId }, 200, req);
   }
   const now = Date.now();
-  if (hasPerm(user.permissions, 'bulk', 'approve')) {
+  if (hasApprove(user, 'bulk_edit')) {
     data.status = toStatus;
     const result = await env.DB.prepare(
       'UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0',
@@ -3242,7 +3279,7 @@ async function handleOrderStatusChange(req, env, user, orderId) {
     tableName: 'bulk_orders', rowId: orderId,
     detail: `${orderNo}: ${fromStatus} -> ${toStatus} (${id})`,
   });
-  await notifyOrderApprovers(env.DB, {
+  await notifyApprovers(env.DB, 'bulk_edit', {
     type: 'order_status_request',
     title: '有新的订单状态审批',
     body: `${user.username} 申请把大货订单 ${orderNo} 改为「${ORDER_STATUS_LABELS[toStatus]}」，请审批。`,
@@ -3257,7 +3294,7 @@ async function handleListOrderStatusRequests(req, env, user) {
   if (!hasPerm(user.permissions, 'bulk', 'view')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
-  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const isApprover = hasApprove(user, 'bulk_edit');
   const res = isApprover
     ? await env.DB.prepare(
         "SELECT * FROM order_status_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
@@ -3280,9 +3317,7 @@ async function handleListOrderStatusRequests(req, env, user) {
 }
 
 async function handleDecideOrderStatusRequest(req, env, user, requestId, approve) {
-  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
-  }
+  requireApprove(user, 'bulk_edit');
   const request = await env.DB.prepare('SELECT * FROM order_status_requests WHERE id = ?')
     .bind(requestId).first();
   if (!request) throw new HttpError(404, 'not_found');
@@ -3429,13 +3464,13 @@ async function handleCreateBulkEditRequest(req, env, user, orderId) {
     tableName: 'bulk_orders', rowId: orderId,
     detail: `${orderNo}${changesSummary ? ': ' + changesSummary : ''} (${id})`,
   });
-  await notifyOrderApprovers(env.DB, {
+  await notifyApprovers(env.DB, 'bulk_edit', {
     type: 'order_edit_request',
     title: '有新的订单修改审批',
     body: `${user.username} 申请修改大货订单 ${orderNo} 的数据${changesSummary ? '（' + changesSummary + '）' : ''}，请审批。`,
   });
   return json({ request: publicBulkEditRequest(request, orderNo,
-    !hasPerm(user.permissions, 'bulk', 'approve') && !hasPerm(user.permissions, 'bulk', 'payment_view')) }, 201, req);
+    !hasApprove(user, 'bulk_edit') && !hasPerm(user.permissions, 'bulk', 'payment_view')) }, 201, req);
 }
 
 // GET /api/bulk/edit-requests
@@ -3446,7 +3481,7 @@ async function handleListBulkEditRequests(req, env, user) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
   await ensureAuxTables(env.DB);
-  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const isApprover = hasApprove(user, 'bulk_edit');
   const res = isApprover
     ? await env.DB.prepare(
         "SELECT * FROM bulk_edit_requests WHERE status = 'pending' ORDER BY created_at DESC LIMIT 500",
@@ -3473,9 +3508,7 @@ async function handleListBulkEditRequests(req, env, user) {
 
 // POST /api/bulk/edit-requests/:id/approve|reject
 async function handleDecideBulkEditRequest(req, env, user, requestId, approve) {
-  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
-  }
+  requireApprove(user, 'bulk_edit');
   await ensureAuxTables(env.DB);
   const request = await env.DB.prepare('SELECT * FROM bulk_edit_requests WHERE id = ?')
     .bind(requestId).first();
@@ -3579,7 +3612,7 @@ async function handleCreatePaymentDeleteRequest(req, env, user, orderId, payment
     throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
   }
   if (!hasPerm(user.permissions, 'bulk', 'payment_view') &&
-      !hasPerm(user.permissions, 'bulk', 'approve')) {
+      !hasApprove(user, 'payment_delete')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.payment_view （查看收款）');
   }
   const body = await readJson(req).catch(() => ({}));
@@ -3602,7 +3635,7 @@ async function handleCreatePaymentDeleteRequest(req, env, user, orderId, payment
   if (!payment) throw new HttpError(404, 'payment_not_found', 'payment not found on this order (upload the order first)');
   const orderNo = orderDisplayNo(data, orderId);
   const now = Date.now();
-  if (hasPerm(user.permissions, 'bulk', 'approve')) {
+  if (hasApprove(user, 'payment_delete')) {
     data.payments = payments.filter((x) => !(x && String(x.id) === String(paymentId)));
     // Keep the legacy deposit field in step when the deposit
     // payment itself is removed, so old displays stay truthful.
@@ -3634,7 +3667,7 @@ async function handleCreatePaymentDeleteRequest(req, env, user, orderId, payment
     tableName: 'bulk_orders', rowId: orderId,
     detail: `${orderNo}: ${paymentSummaryText(payment)} (${id})`,
   });
-  await notifyOrderApprovers(env.DB, {
+  await notifyApprovers(env.DB, 'payment_delete', {
     type: 'payment_delete_request',
     title: '有新的付款删除审批',
     body: `${user.username} 申请删除大货订单 ${orderNo} 的一笔付款 ${paymentSummaryText(payment)}${reason ? '（' + reason + '）' : ''}，请审批。`,
@@ -3649,7 +3682,7 @@ async function handleListPaymentDeleteRequests(req, env, user) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
   await ensureAuxTables(env.DB);
-  const isApprover = hasPerm(user.permissions, 'bulk', 'approve');
+  const isApprover = hasApprove(user, 'payment_delete');
   if (!isApprover && !hasPerm(user.permissions, 'bulk', 'payment_view')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.payment_view （查看收款）');
   }
@@ -3676,9 +3709,7 @@ async function handleListPaymentDeleteRequests(req, env, user) {
 
 // POST /api/bulk/payment-delete-requests/:id/approve|reject
 async function handleDecidePaymentDeleteRequest(req, env, user, requestId, approve) {
-  if (!hasPerm(user.permissions, 'bulk', 'approve')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.approve');
-  }
+  requireApprove(user, 'payment_delete');
   await ensureAuxTables(env.DB);
   const request = await env.DB.prepare('SELECT * FROM bulk_payment_delete_requests WHERE id = ?')
     .bind(requestId).first();

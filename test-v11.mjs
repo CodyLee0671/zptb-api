@@ -224,7 +224,7 @@ check('no bulk.view cannot list edit requests 403', r.status === 403);
 
 console.log('== 3. approve applies data, protected fields preserved ==');
 r = await call(`/api/bulk/edit-requests/${reqId}/approve`, { method: 'POST', token: tClerkB });
-check('clerkB cannot approve own edit request 403', r.status === 403 && /bulk\.approve/.test(r.data.detail || ''), JSON.stringify(r.data));
+check('clerkB cannot approve own edit request 403', r.status === 403 && /approve\.bulk_edit/.test(r.data.detail || ''), JSON.stringify(r.data));
 r = await call(`/api/bulk/edit-requests/${reqId}/reject`, { method: 'POST', token: tClerk });
 check('non-approver clerk cannot reject 403', r.status === 403, JSON.stringify(r.data));
 r = await call(`/api/bulk/edit-requests/${reqId}/approve`, { method: 'POST', token: tBoss });
