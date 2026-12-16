@@ -221,6 +221,7 @@ function defaultPermissions(role) {
       // regardless of a stored false, same as the other admin gates).
       learn: { access: true, manage: true },
       fsa: { view: true, deduct: true, manage: true, employees: true, standards: true },
+      ai: { chat: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -251,6 +252,9 @@ function defaultPermissions(role) {
     // 扣分标准 (rules/points + bonus tiers); manage (appeals) also
     // covers both settings writes on the server.
     fsa: { view: false, deduct: false, manage: false, employees: false, standards: false },
+    // v20 AI assistant: opt-in; duty derivation in parsePermissions
+    // (老板/文员A) covers accounts stored before the ai key existed.
+    ai: { chat: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -396,6 +400,13 @@ function parsePermissions(raw, role, duty = '') {
   if (!('fsa' in parsed)) {
     const preset = FSA_DUTY_PRESETS[duty];
     if (preset) out.fsa = { ...preset };
+  }
+  // v20 AI assistant: accounts stored before the ai key existed get
+  // chat access only for 老板/文员A (admins handled above); everyone
+  // else stays off until an admin ticks AI助手 in the hub, which
+  // stores an explicit ai object and ends this derivation.
+  if (!('ai' in parsed) && (duty === '老板' || duty === '文员A')) {
+    out.ai = { chat: true };
   }
   // Settings split (名单设置 / 扣分标准）: accounts stored before
   // employees/standards existed have manage but no sub-keys — they
@@ -618,6 +629,11 @@ async function ensureAuxTables(db) {
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_styles_category ON bulk_styles(category, active)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_styles_active ON bulk_styles(active, style_no)'),
+    // v20 AI assistant daily usage counter (rate limit, no content).
+    db.prepare(`CREATE TABLE IF NOT EXISTS ai_usage (
+      user_id TEXT NOT NULL, day TEXT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, day))`),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -5902,6 +5918,253 @@ async function handleFsaRanking(req, env, user) {
   return json({ month, bonus: config.bonus, full_score: FSA_FULL_SCORE, rows }, 200, req);
 }
 
+// ---------- AI assistant (v20) ----------
+// Floating chat on the six work sites. Two jobs only: (1) explain how
+// to use the sites, (2) answer read-only data questions from facts
+// retrieved server-side (permission-checked) and injected into the
+// prompt. The model never writes data and is told never to invent
+// numbers. Provider: Cloudflare Workers AI free tier via the [ai]
+// binding in wrangler.toml; swapping provider later only touches
+// handleAiChat's model call.
+const AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+const AI_DAILY_LIMIT = 60;
+const AI_SITES = ['hub', 'bulk', 'suit', 'warehouse', 'procurement', 'fsa'];
+
+const AI_SYSTEM_PROMPT = `You are the ZPTB AI assistant inside the factory's internal work system. You help staff use the six sites and answer read-only questions about factory data.
+Rules:
+- Answer in the language the user asked in: Chinese question -> Chinese answer; English question -> English answer.
+- Keep answers short and step-by-step. Use the exact bilingual button names below.
+- Only describe features listed here. If you are unsure or the feature is not listed, say you are not sure and suggest asking the admin （管理员）. Never invent features, buttons, prices or numbers.
+- You cannot change, create or delete any data. If asked to, explain where in the site the user does it themselves.
+- Data facts, when provided after "FACTS FROM THE SYSTEM", are the only source for numbers, orders, stock, money and scores. Answer only from those facts; never invent or estimate figures. If the facts say the user has no permission for something, say so plainly and do not guess the values. If no facts are provided for a data question, say you could not find that data and suggest checking the site page directly.
+- Money, payment and arrears details are sensitive: only discuss them when they appear in the provided facts.
+
+How the sites work:
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress, 稽核分数排行榜 FSA leaderboard, then site cards （大货下单 Bulk Orders, 西装定制 Suit, 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings). Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (account management, per-person permission switches incl. 查看收款/收款 and AI助手）, 审批 Approvals (delete/edit/order-edit approvals), 基础资料 (sizes/styles/colours, 低库存设置 low-stock settings, FSA 稽核设置）, 数据 Data （操作记录 audit log, 登录记录 login records, backup, clear). Only uploaded data is visible to others.
+BULK ORDERS 大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
+SUIT 西装定制： 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
+WAREHOUSE 仓储系统： 入库 Inbound/count sheets, 查货 Check: check China goods line by line against the procurement PO (tick/cross quantities) before one-click stock-in — domestic goods cannot be stocked directly without checking. 货物查询 Goods Lookup: search current stock by code/name; low-stock items show first in red with 库存不足 tag. 出库 Outbound: record stock-out with quantity and remark (needs outbound permission); stock deducts on outbound. Manual one-click upload like bulk; refresh and upload buttons are on the same row. Editing uploaded records needs approval; item codes cannot be changed.
+PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
+FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
+General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it (suit history and FSA deductions submit automatically). If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
+
+function aiOrderTotal(o) {
+return (Array.isArray(o.items)? o.items: []).reduce((sum, it) => {
+if (!it || typeof it!== 'object') return sum;
+let qty = 0;
+const sizes = it.sizes && typeof it.sizes === 'object'? it.sizes: {};
+for (const k of Object.keys(sizes)) qty += Number(sizes[k]) || 0;
+return sum + qty * (Number(it.unit_price) || 0);
+}, 0);
+}
+function aiPaidTotal(o) {
+if (Array.isArray(o.payments)) {
+return o.payments.reduce((s, p) => s + (p && typeof p === 'object'? Number(p.converted) || 0: 0), 0);
+}
+return Number(o.deposit) || 0; // legacy: deposit is the first payment
+}
+async function aiLoadBulkOrders(db) {
+const res = await db.prepare('SELECT id, data FROM bulk_orders WHERE deleted = 0').all();
+const orders = [];
+for (const r of res.results || []) {
+const o = parseDataObject(r.data);
+if (o) orders.push({ id: r.id, o, summary: bulkOrderSummary(r.data, r.id)});
+}
+return orders;
+}
+function aiOrderLine({ summary}) {
+const cust = [summary.customer_name, summary.company].filter(Boolean).join(' / ') || '-';
+return `${summary.order_no} | customer ${cust} | delivery ${summary.delivery_date || '-'} | status ${summary.status || 'pending'}`;
+}
+
+// Deterministic, permission-checked fact retrieval. Returns a compact
+// text block, or '' when the question matches no data intent.
+async function aiDataContext(db, user, question) {
+const q = String(question || '').toLowerCase();
+const has = (...words) => words.some((w) => q.includes(w));
+const isHowTo = has('怎么', '如何', '怎样', 'how do', 'how to', 'how can');
+const wantArrears = has('欠款', '还欠', '欠多少', '未付清', 'arrears', 'owe', 'owed', 'unpaid', 'outstanding balance');
+const wantDue = has('逾期', '快到期', '到期', 'overdue', 'due soon', 'due this', 'due in');
+const wantOrders = has('未交货', '没交货', 'undelivered', '哪些订单', '订单列表', 'which orders', 'open orders', 'pending orders');
+const wantStock = has('库存', '还剩多少', '低库存', 'stock', 'inventory', 'low stock');
+const wantFsa = has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
+if (isHowTo &&!wantArrears &&!wantDue &&!wantOrders &&!wantStock &&!wantFsa) return '';
+if (!wantArrears &&!wantDue &&!wantOrders &&!wantStock &&!wantFsa) return '';
+const parts = [];
+const today = new Date().toISOString().slice(0, 10);
+
+if (wantArrears || wantDue || wantOrders) {
+if (!hasPerm(user.permissions, 'bulk', 'view') && user.role!== 'admin') {
+parts.push('The user has NO permission to view bulk orders. Do not give any order or money figures.');
+} else {
+const orders = await aiLoadBulkOrders(db);
+const undelivered = orders.filter(({ o}) => o.status!== 'delivered');
+if (wantOrders || wantDue) {
+const sorted = undelivered.slice().sort((a, b) =>
+String(a.summary.delivery_date || '9999').localeCompare(String(b.summary.delivery_date || '9999')));
+let list = sorted;
+let label = `Undelivered bulk orders: ${undelivered.length} in total (today ${today}).`;
+if (wantDue) {
+const limit = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+list = sorted.filter(({ summary}) => summary.delivery_date && summary.delivery_date <= limit);
+label = `Undelivered bulk orders overdue or due within 7 days (today ${today}): ${list.length}.`;
+}
+parts.push(label + (list.length
+? '\n' + list.slice(0, 30).map(aiOrderLine).join('\n') +
+(list.length > 30? `\n...and ${list.length - 30} more not listed.`: '')
+: ' None.'));
+}
+if (wantArrears) {
+const canSeePay = user.role === 'admin' ||
+hasPerm(user.permissions, 'bulk', 'payment_view') ||
+hasPerm(user.permissions, 'bulk', 'approve');
+if (!canSeePay) {
+parts.push('The user has NO permission to view payments/arrears （查看收款）. Do not give any money figures; tell them to ask someone with payment permission.');
+} else {
+const owing = [];
+for (const { o, summary} of orders) {
+const owed = Math.round((aiOrderTotal(o) - aiPaidTotal(o)) * 100) / 100;
+if (owed > 0.005) owing.push({ summary, owed});
+}
+owing.sort((a, b) => b.owed - a.owed);
+parts.push(`Orders with money still owed: ${owing.length}.` + (owing.length
+? '\n' + owing.slice(0, 30).map(({ summary, owed}) =>
+`${aiOrderLine({ summary})} | still owed ${owed} ${summary.currency || 'K'}`).join('\n') +
+(owing.length > 30? `\n...and ${owing.length - 30} more not listed.`: '')
+: ' None.'));
+}
+}
+}
+}
+
+if (wantStock) {
+if (!hasPerm(user.permissions, 'warehouse', 'view') && user.role!== 'admin') {
+parts.push('The user has NO permission to view warehouse stock. Do not give any stock figures.');
+} else {
+const stock = await collectLatestStock(db);
+const thresholds = await collectItemThresholds(db);
+const settings = await getLowStockSettings(db);
+const entries = [...stock.entries()].map(([code, info]) => ({ code,...info}));
+// Keyword: latin/digit tokens and Chinese runs left after
+// removing the stock question words themselves.
+const cleaned = q.replace(/库存|还剩多少|还剩|低库存|多少|查询|查一下|查|stock|inventory|low|how much|how many|left|remaining/g, ' ');
+const tokens = cleaned.split(/[\s,，。？?！!、:：;；/\\|()（）[\]"']+/).filter((t) => t.length >= 2);
+let matched = tokens.length
+? entries.filter((e) => tokens.some((t) =>
+e.code.toLowerCase().includes(t) || (e.name || '').toLowerCase().includes(t)))
+: [];
+const low = entries.filter((e) =>
+e.qty <= (thresholds.has(e.code)? thresholds.get(e.code): settings.threshold));
+if (matched.length) {
+parts.push('Matching warehouse stock:\n' + matched.slice(0, 30)
+.map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n'));
+} else if (tokens.length &&!has('低库存', 'low stock')) {
+parts.push('No warehouse stock item matched the keyword in the question.');
+}
+if (has('低库存', 'low stock') ||!matched.length) {
+parts.push(`Low-stock items (at/below threshold): ${low.length}.` + (low.length
+? '\n' + low.slice(0, 30).map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n')
+: ' None.'));
+}
+}
+}
+
+if (wantFsa) {
+if (!hasPerm(user.permissions, 'fsa', 'view') && user.role!== 'admin') {
+parts.push('The user has NO permission to view FSA data. Do not give any scores or names.');
+} else {
+const month = today.slice(0, 7);
+const emps = await db.prepare('SELECT * FROM fsa_employees WHERE active = 1').all();
+const sums = await db.prepare(
+`SELECT emp_no, COALESCE(SUM(points),0) AS deducted, COUNT(*) AS n
+FROM fsa_deductions WHERE substr(date,1,7) =? AND status = 'active' GROUP BY emp_no`,
+).bind(month).all();
+const byNo = {};
+for (const r of sums.results || []) byNo[r.emp_no] = { deducted: Number(r.deducted) || 0, count: Number(r.n) || 0};
+const rows = (emps.results || []).map((e) => {
+const s = byNo[e.emp_no] || { deducted: 0, count: 0};
+return { emp_no: e.emp_no, name: e.name, team: e.team || '',...s, score: FSA_FULL_SCORE - s.deducted};
+}).sort((a, b) => b.score - a.score || String(a.emp_no).localeCompare(String(b.emp_no)));
+const line = (r) => `${r.emp_no} ${r.name}${r.team? ' (' + r.team + ')': ''} | score ${r.score}/100 | deducted ${r.deducted} pts in ${r.count} deduction(s)`;
+const deductedRows = rows.filter((r) => r.count > 0);
+parts.push(`FSA ranking for ${month}: ${rows.length} active employees, ${deductedRows.length} with deductions this month.` +
+(rows.length? '\nTop scores:\n' + rows.slice(0, 5).map(line).join('\n'): '') +
+(deductedRows.length
+? '\nLowest scores (most deducted):\n' + rows.slice(-10).reverse().filter((r) => r.count > 0).map(line).join('\n')
+: '\nNobody has been deducted this month; everyone is on 100.'));
+}
+}
+return parts.join('\n\n');
+}
+
+// POST /api/ai/chat {messages:[{role,content}], site} -> {reply}
+async function handleAiChat(req, env, user) {
+if (user.role!== 'admin' &&!hasPerm(user.permissions, 'ai', 'chat')) {
+throw new HttpError(403, 'forbidden', 'missing permission ai.chat (AI助手 AI Assistant)');
+}
+const body = await readJson(req);
+const site = AI_SITES.includes(body.site)? body.site: 'hub';
+const raw = Array.isArray(body.messages)? body.messages: null;
+if (!raw ||!raw.length || raw.length > 20) {
+throw new HttpError(400, 'invalid_request', 'messages must be 1-20 items');
+}
+const messages = [];
+for (const m of raw) {
+if (!m || typeof m!== 'object' || !['user', 'assistant'].includes(m.role) ||
+typeof m.content!== 'string' ||!m.content.trim() || m.content.length > 2000) {
+throw new HttpError(400, 'invalid_request', 'each message needs role user/assistant and content up to 2000 chars');
+}
+messages.push({ role: m.role, content: m.content});
+}
+if (messages[messages.length - 1].role!== 'user') {
+throw new HttpError(400, 'invalid_request', 'last message must be from the user');
+}
+if (!env.AI || typeof env.AI.run!== 'function') {
+throw new HttpError(503, 'ai_unavailable',
+'AI助手暂时不可用，请联系管理员。AI assistant is not available right now, please contact the admin.');
+}
+// Per-user daily rate limit (protects the free Workers AI quota).
+const day = new Date().toISOString().slice(0, 10);
+const usage = await env.DB.prepare('SELECT count FROM ai_usage WHERE user_id =? AND day =?')
+.bind(user.id, day).first();
+if (usage && Number(usage.count) >= AI_DAILY_LIMIT) {
+throw new HttpError(429, 'ai_rate_limited',
+`今天的 AI 提问次数已用完（每天 ${AI_DAILY_LIMIT} 次），明天再来。Daily AI limit reached (${AI_DAILY_LIMIT}/day), please try tomorrow.`);
+}
+await env.DB.prepare(
+`INSERT INTO ai_usage (user_id, day, count, updated_at) VALUES (?,?, 1,?)
+ON CONFLICT(user_id, day) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at`,
+).bind(user.id, day, Date.now()).run();
+
+const question = messages[messages.length - 1].content;
+let facts = '';
+try { facts = await aiDataContext(env.DB, user, question);} catch { facts = '';}
+const system = AI_SYSTEM_PROMPT +
+`\nThe user is currently on the "${site}" site. Today is ${day}.` +
+(facts? `\n\nFACTS FROM THE SYSTEM (answer data questions only from these):\n${facts}`: '');
+let reply = '';
+try {
+const out = await env.AI.run(AI_MODEL, {
+messages: [{ role: 'system', content: system},...messages],
+max_tokens: 800,
+});
+reply = typeof out === 'string'? out: (out && typeof out.response === 'string'? out.response: '');
+} catch {
+throw new HttpError(503, 'ai_unavailable',
+'AI助手暂时不可用，请稍后再试。AI assistant is temporarily unavailable, please try again later.');
+}
+if (!reply.trim()) {
+throw new HttpError(503, 'ai_unavailable',
+'AI助手暂时不可用，请稍后再试。AI assistant is temporarily unavailable, please try again later.');
+}
+await logAudit(env.DB, {
+userId: user.id, username: user.username, action: 'ai_chat',
+tableName: null, rowId: null,
+detail: `site=${site} qlen=${question.length} facts=${facts? 'yes': 'no'}`,
+});
+return json({ reply: reply.trim()}, 200, req);
+}
+
 // ---------- router ----------
 
 export default {
@@ -6224,6 +6487,10 @@ export default {
       }
       if (path === '/api/fsa/ranking' && method === 'GET') {
         return await handleFsaRanking(request, env, user);
+      }
+
+      if (path === '/api/ai/chat' && method === 'POST') {
+        return await handleAiChat(request, env, user);
       }
 
       throw new HttpError(404, 'not_found');
