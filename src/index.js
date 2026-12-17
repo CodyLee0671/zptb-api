@@ -665,6 +665,10 @@ async function ensureAuxTables(db) {
       endpoint TEXT NOT NULL UNIQUE, keys_json TEXT NOT NULL,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)'),
+    // v24 per-account push preferences by category (bell unaffected).
+    db.prepare(`CREATE TABLE IF NOT EXISTS notification_prefs (
+      user_id TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}',
+      updated_at INTEGER NOT NULL)`),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -1172,6 +1176,49 @@ async function handlePushUnsubscribe(req, env, user) {
   return json({ ok: true, removed: r?.meta?.changes || 0 }, 200, req);
 }
 
+
+// v24 notification categories for push preferences. Bell rows are
+// always kept; preferences only decide whether the phone pops.
+const NOTIFICATION_CATEGORIES = ['approval', 'low_stock', 'procurement', 'learn', 'other'];
+function notificationCategory(type) {
+  const s = String(type || '');
+  if (s.endsWith('_request') || s.endsWith('_decision')) return 'approval';
+  if (s === 'low_stock') return 'low_stock';
+  if (s === 'po_new') return 'procurement';
+  if (s === 'learn_deadline') return 'learn';
+  return 'other';
+}
+async function getNotificationPrefs(db, userId) {
+  const prefs = {};
+  for (const c of NOTIFICATION_CATEGORIES) prefs[c] = true;
+  try {
+    await ensureAuxTables(db);
+    const row = await db.prepare('SELECT prefs_json FROM notification_prefs WHERE user_id = ?').bind(userId).first();
+    if (row) {
+      const saved = JSON.parse(row.prefs_json || '{}');
+      for (const c of NOTIFICATION_CATEGORIES) if (saved[c] === false) prefs[c] = false;
+    }
+  } catch { /* default all on */ }
+  return prefs;
+}
+async function handleGetNotificationPrefs(req, env, user) {
+  return json({ ok: true, preferences: await getNotificationPrefs(env.DB, user.id), categories: NOTIFICATION_CATEGORIES }, 200, req);
+}
+async function handlePostNotificationPrefs(req, env, user) {
+  const body = await readJson(req);
+  const input = body && typeof body === 'object' ? (body.preferences || body) : {};
+  const prefs = await getNotificationPrefs(env.DB, user.id);
+  for (const c of NOTIFICATION_CATEGORIES) {
+    if (typeof input[c] === 'boolean') prefs[c] = input[c];
+  }
+  await ensureAuxTables(env.DB);
+  await env.DB.prepare(
+    `INSERT INTO notification_prefs (user_id, prefs_json, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at`,
+  ).bind(user.id, JSON.stringify(prefs), Date.now()).run();
+  return json({ ok: true, preferences: prefs }, 200, req);
+}
+
 // Send a test push to the caller's own devices so they can confirm
 // the phone actually receives it after enabling notifications.
 async function handlePushTest(req, env, user) {
@@ -1232,6 +1279,9 @@ async function notifyUser(db, { userId, type, title, body, link, tableName = nul
     }
   }
   if (inserted) {
+    // v24: respect per-account category preferences (bell stays).
+    const prefs = await getNotificationPrefs(db, userId);
+    if (prefs[notificationCategory(type)] === false) return true;
     // v23: also pop it on the user's subscribed phones. Best-effort
     // (pushToUser never throws) and after the bell row exists, so a
     // push problem can never lose the notification itself.
@@ -6978,6 +7028,12 @@ export default {
       }
       if (path === '/api/push/unsubscribe' && method === 'POST') {
         return await handlePushUnsubscribe(request, env, user);
+      }
+      if (path === '/api/push/preferences' && method === 'GET') {
+        return await handleGetNotificationPrefs(request, env, user);
+      }
+      if (path === '/api/push/preferences' && method === 'POST') {
+        return await handlePostNotificationPrefs(request, env, user);
       }
       if (path === '/api/push/test' && method === 'POST') {
         return await handlePushTest(request, env, user);
