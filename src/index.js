@@ -656,6 +656,15 @@ async function ensureAuxTables(db) {
       user_id TEXT NOT NULL, day TEXT NOT NULL,
       count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, day))`),
+    // v23 Web Push subscriptions: one row per browser/device
+    // endpoint, owned by the account that subscribed on it. The
+    // endpoint is unique, so re-subscribing the same device under a
+    // different account moves the row to that account.
+    db.prepare(`CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+      endpoint TEXT NOT NULL UNIQUE, keys_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)'),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -924,6 +933,257 @@ async function logAudit(db, { userId, username, action, tableName, rowId, detail
   }
 }
 
+// ---------- Web Push (v23) ----------
+//
+// Standard Web Push (RFC 8030 / 8291 / 8292): VAPID-signed,
+// aes128gcm-encrypted payloads sent to each subscribed browser's
+// push endpoint, so approvals / low stock / deadlines also pop up
+// on the phone, not only in the bell. The hub and learning sites
+// register a service worker and subscribe after login; one
+// subscription belongs to the account, so it covers every site.
+//
+// The VAPID key pair is generated lazily on first use and stored in
+// the D1 settings table under 'vapid_keys' (no Worker secret
+// available in this setup). It is excluded from backup exports.
+// Rotating it would invalidate every existing subscription, so it
+// is generated exactly once (INSERT ... DO NOTHING, then re-read).
+//
+// Sending is best-effort like the bell: a push failure never fails
+// the request that created the notification. Endpoints answering
+// 404/410 are dead subscriptions and are deleted.
+
+const VAPID_SUBJECT = 'https://zptb-hub.1316668677.workers.dev/';
+const PUSH_TTL_SECONDS = 24 * 60 * 60;
+
+function base64UrlToBytes(s) {
+  const b64 = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return base64ToBytes(padded);
+}
+function concatBytes(...parts) {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+async function hmacSha256(keyBytes, dataBytes) {
+  const key = await crypto.subtle.importKey(
+    'raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, dataBytes));
+}
+
+// Returns { publicKey (base64url, 65-byte uncompressed point),
+// privateJwk } or null when unavailable (e.g. settings table
+// missing on a very old DB). Never throws.
+async function getVapidKeys(db) {
+  try {
+    await ensureAuxTables(db);
+    const read = async () => {
+      const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+        .bind('vapid_keys').first();
+      if (!row) return null;
+      const parsed = JSON.parse(row.value);
+      if (!parsed || typeof parsed.public_key !== 'string' || !parsed.private_jwk) return null;
+      return { publicKey: parsed.public_key, privateJwk: parsed.private_jwk };
+    };
+    const existing = await read();
+    if (existing) return existing;
+    const pair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const publicRaw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+    const privateJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
+    const value = JSON.stringify({
+      public_key: bytesToBase64Url(publicRaw),
+      private_jwk: privateJwk,
+    });
+    // DO NOTHING on conflict: if two requests race, the first key
+    // pair wins and the loser re-reads it, so subscribers and the
+    // signer always agree on one pair.
+    await db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO NOTHING`,
+    ).bind('vapid_keys', value, Date.now()).run();
+    return await read();
+  } catch {
+    return null;
+  }
+}
+
+async function vapidAuthorization(endpoint, vapid) {
+  const aud = new URL(endpoint).origin;
+  const header = bytesToBase64Url(enc.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const payload = bytesToBase64Url(enc.encode(JSON.stringify({
+    aud, exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60, sub: VAPID_SUBJECT,
+  })));
+  const signingInput = `${header}.${payload}`;
+  const key = await crypto.subtle.importKey(
+    'jwk', vapid.privateJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(signingInput)));
+  return `vapid t=${signingInput}.${bytesToBase64Url(sig)}, k=${vapid.publicKey}`;
+}
+
+// RFC 8291 aes128gcm payload encryption for one subscription
+// (keys: p256dh = browser public key, auth = auth secret, both
+// base64url as PushSubscription.toJSON() returns them).
+async function encryptPushPayload(payloadBytes, keys) {
+  const uaPublic = base64UrlToBytes(keys.p256dh); // 65 bytes, 0x04..
+  const authSecret = base64UrlToBytes(keys.auth);
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const uaKey = await crypto.subtle.importKey(
+    'raw', uaPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ecdhSecret = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: uaKey }, pair.privateKey, 256));
+  // HKDF(auth, ecdh) then HKDF(salt, ikm) per RFC 8291 §3.3-3.4,
+  // done with raw HMAC so it behaves identically in Workers/Node.
+  const prk = await hmacSha256(authSecret, ecdhSecret);
+  const keyInfo = concatBytes(enc.encode('WebPush: info\0'), uaPublic, asPublic);
+  const ikm = await hmacSha256(prk, concatBytes(keyInfo, new Uint8Array([1])));
+  const salt = randomBytes(16);
+  const prk2 = await hmacSha256(salt, ikm);
+  const cek = (await hmacSha256(
+    prk2, concatBytes(enc.encode('Content-Encoding: aes128gcm\0'), new Uint8Array([1])))).slice(0, 16);
+  const nonce = (await hmacSha256(
+    prk2, concatBytes(enc.encode('Content-Encoding: nonce\0'), new Uint8Array([1])))).slice(0, 12);
+  const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
+  // Single record: plaintext + 0x02 final-record delimiter.
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce }, aesKey,
+    concatBytes(payloadBytes, new Uint8Array([2]))));
+  const rs = new Uint8Array(4);
+  new DataView(rs.buffer).setUint32(0, 4096);
+  return concatBytes(salt, rs, new Uint8Array([asPublic.length]), asPublic, ciphertext);
+}
+
+// Send one payload to one subscription row. Returns the HTTP status
+// (0 on network error). Never throws.
+async function sendWebPush(subscription, payloadObject, vapid) {
+  try {
+    const keys = JSON.parse(subscription.keys_json);
+    const body = await encryptPushPayload(enc.encode(JSON.stringify(payloadObject)), keys);
+    const res = await fetch(subscription.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: await vapidAuthorization(subscription.endpoint, vapid),
+        TTL: String(PUSH_TTL_SECONDS),
+        Urgency: 'normal',
+        'Content-Encoding': 'aes128gcm',
+        'Content-Type': 'application/octet-stream',
+      },
+      body,
+      signal: AbortSignal.timeout(8000),
+    });
+    return res.status;
+  } catch {
+    return 0;
+  }
+}
+
+// Push a notification to every device the user subscribed.
+// Best-effort; dead endpoints (404/410) are cleaned up.
+async function pushToUser(db, userId, payloadObject) {
+  try {
+    await ensureAuxTables(db);
+    const res = await db.prepare(
+      'SELECT id, endpoint, keys_json FROM push_subscriptions WHERE user_id = ?',
+    ).bind(userId).all();
+    const subs = res.results || [];
+    if (!subs.length) return 0;
+    const vapid = await getVapidKeys(db);
+    if (!vapid) return 0;
+    let sent = 0;
+    await Promise.all(subs.map(async (sub) => {
+      const status = await sendWebPush(sub, payloadObject, vapid);
+      if (status >= 200 && status < 300) sent++;
+      else if (status === 404 || status === 410) {
+        try {
+          await db.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(sub.id).run();
+        } catch { /* cleanup is best-effort */ }
+      }
+    }));
+    return sent;
+  } catch {
+    return 0;
+  }
+}
+
+// Notification link values are hub anchors; map them to a URL the
+// service worker can open on tap. Learning deadlines open the
+// learning site, everything else the hub (its bell shows detail).
+function pushUrlForLink(link) {
+  if (link === 'learn') return 'https://zptb-learn.1316668677.workers.dev/';
+  return 'https://zptb-hub.1316668677.workers.dev/';
+}
+
+async function handlePushVapidKey(req, env, user) {
+  const vapid = await getVapidKeys(env.DB);
+  if (!vapid) throw new HttpError(503, 'push_unavailable', 'web push is not available');
+  return json({ public_key: vapid.publicKey }, 200, req);
+}
+
+function validPushSubscription(body) {
+  const sub = body && typeof body === 'object' ? body.subscription || body : null;
+  if (!sub || typeof sub !== 'object') return null;
+  const endpoint = typeof sub.endpoint === 'string' ? sub.endpoint.trim() : '';
+  if (!endpoint || endpoint.length > 2048) return null;
+  let url;
+  try { url = new URL(endpoint); } catch { return null; }
+  if (url.protocol !== 'https:') return null;
+  const keys = sub.keys && typeof sub.keys === 'object' ? sub.keys : {};
+  if (typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') return null;
+  try {
+    const p256dh = base64UrlToBytes(keys.p256dh);
+    const auth = base64UrlToBytes(keys.auth);
+    if (p256dh.length !== 65 || p256dh[0] !== 4 || auth.length < 16) return null;
+  } catch { return null; }
+  return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
+}
+
+async function handlePushSubscribe(req, env, user) {
+  const body = await readJson(req);
+  const sub = validPushSubscription(body);
+  if (!sub) throw new HttpError(400, 'invalid_subscription', 'invalid push subscription');
+  await ensureAuxTables(env.DB);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id,
+       keys_json = excluded.keys_json, updated_at = excluded.updated_at`,
+  ).bind(crypto.randomUUID(), user.id, sub.endpoint, JSON.stringify(sub.keys), now, now).run();
+  return json({ ok: true, subscribed: true }, 200, req);
+}
+
+async function handlePushUnsubscribe(req, env, user) {
+  const body = await readJson(req);
+  const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+  if (!endpoint || endpoint.length > 2048) {
+    throw new HttpError(400, 'invalid_request', 'invalid endpoint');
+  }
+  await ensureAuxTables(env.DB);
+  // Scoped to the caller: one account cannot unsubscribe another's
+  // device by guessing its endpoint.
+  const r = await env.DB.prepare(
+    'DELETE FROM push_subscriptions WHERE endpoint = ? AND user_id = ?',
+  ).bind(endpoint, user.id).run();
+  return json({ ok: true, removed: r?.meta?.changes || 0 }, 200, req);
+}
+
+// Send a test push to the caller's own devices so they can confirm
+// the phone actually receives it after enabling notifications.
+async function handlePushTest(req, env, user) {
+  const sent = await pushToUser(env.DB, user.id, {
+    title: 'ZPTB',
+    body: '推送通知测试成功 Test notification — you will receive ZPTB alerts here.',
+    url: pushUrlForLink(null),
+    tag: 'zptb-test',
+  });
+  return json({ ok: true, sent }, 200, req);
+}
+
 // ---------- notifications (v3) ----------
 
 // Table display names used in notification bodies.
@@ -948,6 +1208,7 @@ function tableLink(table) {
 // Best-effort: never throws, so a notification failure can never fail
 // the request it announces. Same pattern as logAudit.
 async function notifyUser(db, { userId, type, title, body, link, tableName = null }) {
+  let inserted = false;
   try {
     await ensureAuxTables(db);
     await db
@@ -956,7 +1217,7 @@ async function notifyUser(db, { userId, type, title, body, link, tableName = nul
       )
       .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now(), tableName)
       .run();
-    return true;
+    inserted = true;
   } catch {
     try {
       await db
@@ -965,11 +1226,23 @@ async function notifyUser(db, { userId, type, title, body, link, tableName = nul
         )
         .bind(crypto.randomUUID(), userId, type, title, body, link ?? null, Date.now())
         .run();
-      return true;
+      inserted = true;
     } catch {
       return false; // callers that dedupe (low stock) need to know
     }
   }
+  if (inserted) {
+    // v23: also pop it on the user's subscribed phones. Best-effort
+    // (pushToUser never throws) and after the bell row exists, so a
+    // push problem can never lose the notification itself.
+    await pushToUser(db, userId, {
+      title: 'ZPTB',
+      body: body ? `${title}\n${body}` : title,
+      url: pushUrlForLink(link),
+      tag: `zptb-${type || 'notice'}`,
+    });
+  }
+  return true;
 }
 
 // Notify every enabled admin (used for delete requests). Returns the
@@ -1374,7 +1647,8 @@ const BACKUP_TABLES = [
   ['delete_requests', 'SELECT * FROM delete_requests', true],
   ['audit_log', 'SELECT * FROM audit_log', true],
   ['edit_requests', 'SELECT * FROM edit_requests', false],
-  ['settings', 'SELECT key, value, updated_at FROM settings', false],
+  // vapid_keys holds the Web Push private key: never export it.
+  ['settings', "SELECT key, value, updated_at FROM settings WHERE key != 'vapid_keys'", false],
   ['low_stock_alerts', 'SELECT code, notified, threshold, quantity, updated_at FROM low_stock_alerts', false],
   ['po_stocked_in', 'SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in', false],
   ['codes', 'SELECT code, item_key, session_id, updated_at FROM codes', false],
@@ -6695,6 +6969,18 @@ export default {
       }
       if (path === '/api/notifications/read' && method === 'POST') {
         return await handleMarkNotificationsRead(request, env, user);
+      }
+      if (path === '/api/push/vapid-public-key' && method === 'GET') {
+        return await handlePushVapidKey(request, env, user);
+      }
+      if (path === '/api/push/subscribe' && method === 'POST') {
+        return await handlePushSubscribe(request, env, user);
+      }
+      if (path === '/api/push/unsubscribe' && method === 'POST') {
+        return await handlePushUnsubscribe(request, env, user);
+      }
+      if (path === '/api/push/test' && method === 'POST') {
+        return await handlePushTest(request, env, user);
       }
       if (path === '/api/settings' && method === 'GET') {
         return await handleGetSettings(request, env, user);
