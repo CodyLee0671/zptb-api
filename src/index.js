@@ -33,6 +33,9 @@ const ALLOWED_ORIGINS = new Set([
 const TABLE_PERMS = {
   warehouse_sessions: {
     view: ['warehouse', 'view'],
+    // v26 PDA （巴枪专用）: a pda-only account pulls warehouse sessions
+    // (stock + its own scan movements) without warehouse.view.
+    pdaView: true,
     // v10: the bulk-orders site reads warehouse stock to show
     // remaining quantities while picking fabric/accessories, so
     // bulk.view alone may pull this table (read-only; push still
@@ -41,6 +44,7 @@ const TABLE_PERMS = {
   },
   warehouse_checks: {
     view: ['warehouse', 'view'],
+    pdaView: true,
   },
   suit_orders: {
     view: ['suit', 'view'],
@@ -212,7 +216,7 @@ async function verifyPassword(password, saltB64, hashB64) {
 function defaultPermissions(role) {
   if (role === 'admin') {
     return {
-      warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true },
+      warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true, pda: true },
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
       bulk: { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true },
@@ -233,7 +237,7 @@ function defaultPermissions(role) {
     // outbound field and they must keep being able to stock out.
     // An admin can turn it off per user in the hub; the stored false
     // then wins over this default (see normalizePermissions).
-    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: true, export: true, manage: false },
+    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: true, export: true, manage: false, pda: false },
     suit: { view: true, create: true, edit: true, export: true },
     procurement: { view: true, create: true, edit: true, export: true },
     // bulk defaults to all-false here: access for accounts created
@@ -2226,6 +2230,25 @@ async function handleListUsers(req, env, user) {
   );
 }
 
+// v26 PDA 取货人花名册: Clerk A + Clerk B accounts only. The PDA
+// account reads it to validate the scanned person code and cache it
+// for offline scanning; warehouse managers/admins read it to print
+// the roster sheet. Person codes are ZPTB-PERSON:<id>:<username>.
+async function handlePdaClerks(req, env, user) {
+  const allowed = user.role === 'admin' ||
+    hasPerm(user.permissions, 'warehouse', 'pda') ||
+    hasPerm(user.permissions, 'warehouse', 'manage');
+  if (!allowed) throw new HttpError(403, 'forbidden', 'missing permission warehouse.pda （巴枪专用）');
+  const res = await env.DB.prepare(
+    "SELECT id, username, duty FROM users WHERE disabled = 0 AND duty IN ('文员A', '文员B') ORDER BY duty ASC, username ASC",
+  ).all();
+  return json(
+    { clerks: (res.results || []).map((r) => ({ id: r.id, username: r.username, duty: r.duty || '' })) },
+    200,
+    req,
+  );
+}
+
 // Hub mints a one-time code after login, then redirects to a site as
 // ?code=... ; the site exchanges it for a real token.
 async function handleMintCode(req, env, user) {
@@ -2268,6 +2291,29 @@ function warehouseSessionType(data) {
   if (source === 'stockin') return 'stockin';
   return 'count';
 }
+// v26 PDA scan movement validation: a warehouse.pda holder may push
+// ONLY a well-formed scan record — one item, positive quantity, a
+//取货人 (pdaPerson), and a row id derived from its client_id
+// ('pda-<client_id>') so re-uploading the offline queue overwrites
+// the same row instead of counting the movement twice.
+function isPdaMovement(change) {
+  const d = parseDataObject(change.data);
+  if (!d || d.pda !== true) return false;
+  if (d.source !== 'stockin' && d.source !== 'stockout') return false;
+  if (typeof d.client_id !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(d.client_id)) return false;
+  if (change.id !== 'pda-' + d.client_id) return false;
+  if (!d.pdaPerson || typeof d.pdaPerson !== 'object' ||
+      typeof d.pdaPerson.id !== 'string' || !d.pdaPerson.id ||
+      typeof d.pdaPerson.name !== 'string' || !d.pdaPerson.name) return false;
+  if (!Array.isArray(d.items) || d.items.length !== 1) return false;
+  const it = d.items[0];
+  if (!it || typeof it !== 'object' || !normalizeWarehouseCode(it.code)) return false;
+  const qty = Number(it.value);
+  return Number.isFinite(qty) && qty > 0;
+}
+// Returns a list of permission GROUPS; every group must be satisfied
+// by at least one of its alternatives (normally a single permission,
+// PDA scan records also accept warehouse.pda).
 function requiredPushPerms(change, existing) {
   const exists = !!existing;
   if (change.table === 'warehouse_sessions') {
@@ -2276,26 +2322,36 @@ function requiredPushPerms(change, existing) {
       : type === 'stockin'
         ? ['warehouse', 'inbound']
         : ['warehouse', exists ? 'edit' : 'add'];
+    const groupFor = (type) => {
+      const g = [permFor(type)];
+      if ((type === 'stockin' || type === 'stockout') && isPdaMovement(change)) {
+        g.push(['warehouse', 'pda']);
+      }
+      return g;
+    };
     const newType = warehouseSessionType(change.data);
-    if (!exists) return [permFor(newType)];
+    if (!exists) return [groupFor(newType)];
     const oldType = warehouseSessionType(existing.data);
     // Changing a record's type needs BOTH permissions, so relabelling
     // a stock-out as a count sheet (or vice versa) cannot bypass the
     // outbound/inbound gate.
-    return oldType === newType ? [permFor(newType)] : [permFor(oldType), permFor(newType)];
+    return oldType === newType ? [groupFor(newType)] : [groupFor(oldType), groupFor(newType)];
   }
   if (change.table === 'warehouse_checks') {
-    const permFor = (data) => dataKind(data) === 'domestic'
-      ? ['warehouse', 'inbound'] : ['warehouse', 'check'];
-    if (!exists) return [permFor(change.data)];
-    const a = permFor(existing.data), b = permFor(change.data);
-    return a[1] === b[1] ? [b] : [a, b];
+    const groupFor = (data) => {
+      if (dataKind(data) === 'domestic') return [['warehouse', 'inbound']];
+      // PDA accounts may run the warehouse stock check （查货）.
+      return [['warehouse', 'check'], ['warehouse', 'pda']];
+    };
+    if (!exists) return [groupFor(change.data)];
+    const a = groupFor(existing.data), b = groupFor(change.data);
+    return a[0][1] === b[0][1] ? [b] : [a, b];
   }
-  if (change.table === 'suit_orders') return [exists ? ['suit', 'edit'] : ['suit', 'create']];
+  if (change.table === 'suit_orders') return [[exists ? ['suit', 'edit'] : ['suit', 'create']]];
   if (change.table === 'bulk_orders' || change.table === 'customers') {
-    return [exists ? ['bulk', 'edit'] : ['bulk', 'create']];
+    return [[exists ? ['bulk', 'edit'] : ['bulk', 'create']]];
   }
-  return [exists ? ['procurement', 'edit'] : ['procurement', 'create']];
+  return [[exists ? ['procurement', 'edit'] : ['procurement', 'create']]];
 }
 
 // Canonical JSON (sorted keys) for comparing order data.
@@ -2423,8 +2479,9 @@ async function handlePush(req, env, user) {
       }
       requireAdminPerm(user, 'clear');
     } else {
-      for (const perm of requiredPushPerms(c, existing)) {
-        if (!hasPerm(user.permissions, perm[0], perm[1])) {
+      for (const group of requiredPushPerms(c, existing)) {
+        const perm = group[0];
+        if (!group.some(([s, k]) => hasPerm(user.permissions, s, k))) {
           // v19: a 收款 (payment_add) holder without bulk.edit (the
           // boss preset) may still push an existing order when the
           // ONLY change is payments/deposit — adding a payment must
@@ -2638,7 +2695,8 @@ async function handlePull(req, env, user) {
     const [section, key] = TABLE_PERMS[table].view;
     const alt = TABLE_PERMS[table].altView;
     if (!hasPerm(user.permissions, section, key) &&
-        !(alt && hasPerm(user.permissions, alt[0], alt[1]))) continue;
+        !(alt && hasPerm(user.permissions, alt[0], alt[1])) &&
+        !(TABLE_PERMS[table].pdaView && hasPerm(user.permissions, 'warehouse', 'pda'))) continue;
     // Fetch one extra row per table to detect truncation. >=, not >:
     // a tombstone stamped in the same millisecond as the client's
     // watermark must not be skipped forever.
@@ -3290,10 +3348,19 @@ async function handleDecideBulkDeleteRequest(req, env, user, requestId, approve)
 // row_not_found), except creating needs warehouse.edit and the
 // duplicate-pending answer is 409, not 400.
 async function handleEditRequestCreate(req, env, user) {
-  if (!hasPerm(user.permissions, 'warehouse', 'edit')) {
+  if (!hasPerm(user.permissions, 'warehouse', 'edit') &&
+      !hasPerm(user.permissions, 'warehouse', 'pda')) {
     throw new HttpError(403, 'forbidden', 'missing permission warehouse.edit');
   }
   const body = await readJson(req);
+  // v26 PDA 扫码查货 quantity report: the scanner counted a different
+  // quantity than the system total. Stored as an edit request whose
+  // approval inserts ONE adjustment movement (delta), never by
+  // rewriting an existing record's quantity (that would double-count
+  // the other records feeding the total). The system total snapshot
+  // is computed server-side, not trusted from the client.
+  const pdaCount = body.pda_count && typeof body.pda_count === 'object' && !Array.isArray(body.pda_count)
+    ? body.pda_count : null;
   // Field aliases from the warehouse client: it sends item_id for the
   // goods code and row_id for the session id (and may send code as an
   // empty string when the item has no code yet). Prefer the canonical
@@ -3302,8 +3369,22 @@ async function handleEditRequestCreate(req, env, user) {
   if (!code && typeof body.item_id === 'string') code = body.item_id.trim();
   code = normalizeWarehouseCode(code);
   if (!code || code.length > 64) throw new HttpError(400, 'invalid_request', 'invalid code');
-  const changes = normalizeEditChanges(body.changes);
-  if (!changes) throw new HttpError(400, 'invalid_request');
+  let changes = null;
+  if (pdaCount) {
+    const actual = Number(pdaCount.actual_qty);
+    if (!Number.isFinite(actual) || actual < 0) {
+      throw new HttpError(400, 'invalid_request', 'pda_count.actual_qty must be a number >= 0');
+    }
+    changes = { pda_count_qty: Math.round(actual * 1000) / 1000 };
+    if (typeof pdaCount.unit === 'string' && pdaCount.unit.length <= 20) changes.pda_unit = pdaCount.unit;
+    if (typeof pdaCount.person === 'string' && pdaCount.person.length <= 100) changes.pda_person = pdaCount.person;
+  } else {
+    if (!hasPerm(user.permissions, 'warehouse', 'edit')) {
+      throw new HttpError(403, 'forbidden', 'missing permission warehouse.edit');
+    }
+    changes = normalizeEditChanges(body.changes);
+    if (!changes) throw new HttpError(400, 'invalid_request');
+  }
   const reason = body.reason === undefined ? '' : body.reason;
   if (typeof reason !== 'string' || reason.length > 500) {
     throw new HttpError(400, 'invalid_request');
@@ -3364,7 +3445,16 @@ async function handleEditRequestCreate(req, env, user) {
   // Old values are snapshotted server-side from the stored item, so
   // the record never depends on what the client claims they were.
   const oldValues = {};
+  if (pdaCount) {
+    const stock = await collectLatestStock(env.DB);
+    const info = stock.get(code);
+    oldValues.pda_count_qty = info ? info.qty : 0;
+    if (changes.pda_count_qty === oldValues.pda_count_qty) {
+      throw new HttpError(400, 'invalid_request', 'counted quantity matches the system quantity');
+    }
+  }
   for (const key of Object.keys(changes)) {
+    if (pdaCount) break;
     if (key === 'value') {
       const n = parseFloat(found.item.value);
       oldValues.value = Number.isFinite(n) ? n : null;
@@ -3445,6 +3535,66 @@ async function handleAdminApproveEditRequest(req, env, user, requestId) {
   const changes = pub.new_values;
   const found = await findLatestSessionWithCode(env.DB, request.code);
   if (!found) throw new HttpError(404, 'row_not_found');
+  // v26 PDA count report approval: insert one adjustment movement so
+  // the replayed total becomes the counted quantity. Deterministic
+  // row id + pending guard make a double approval harmless.
+  if (changes && Number.isFinite(Number(changes.pda_count_qty))) {
+    const code2 = normalizeWarehouseCode(request.code);
+    const stock = await collectLatestStock(env.DB);
+    const info = stock.get(code2);
+    const current = info ? info.qty : 0;
+    const delta = Math.round((Number(changes.pda_count_qty) - current) * 1000) / 1000;
+    const now2 = Date.now();
+    const stmts2 = [
+      env.DB.prepare(
+        "UPDATE edit_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+      ).bind(user.id, now2, requestId),
+    ];
+    if (delta !== 0) {
+      const item = JSON.parse(JSON.stringify(found.item || {}));
+      item.id = 'pda-adjust-item-' + requestId;
+      item.code = code2;
+      item.value = Math.abs(delta);
+      item.confirmed = true;
+      item.photos = [];
+      if (info && info.unit) item.unit = info.unit;
+      const d = new Date(now2);
+      const p2 = (n) => (n < 10 ? '0' : '') + n;
+      const adj = {
+        id: 'pda-adjust-' + requestId,
+        date: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`,
+        time: `${p2(d.getHours())}:${p2(d.getMinutes())}`,
+        at: now2,
+        manager: changes.pda_person || request.requested_by_name || '',
+        source: delta > 0 ? 'stockin' : 'stockout',
+        fileName: '',
+        remark: 'PDA count adjustment 扫码查货数量调整',
+        pdaAdjustment: true,
+        categories: (found.data && found.data.categories) || [],
+        items: [item],
+      };
+      stmts2.push(env.DB.prepare(
+        `INSERT OR IGNORE INTO warehouse_sessions (id, data, updated_at, deleted, updated_by)
+         VALUES (?, ?, ?, 0, ?)`,
+      ).bind(adj.id, JSON.stringify(adj), now2, user.id));
+    }
+    const results2 = await runBatches(env.DB, stmts2);
+    if (!results2[0]?.meta?.changes) throw new HttpError(400, 'not_pending', 'request was already decided');
+    const updated2 = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
+      .bind(requestId).first();
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username,
+      action: 'edit_request_approve', tableName: 'warehouse_sessions',
+      rowId: found.sessionId, detail: requestId,
+    });
+    await notifyUser(env.DB, {
+      userId: request.requested_by, type: 'edit_decision', title: '修改申请已通过',
+      body: `你申请修改货号 ${code2} 的数据已通过。`,
+      link: 'warehouse', tableName: 'warehouse_sessions',
+    });
+    await evaluateLowStock(env.DB, {});
+    return json({ request: publicEditRequest(updated2) }, 200, req);
+  }
   // Optimistic check: if the live values no longer match the snapshot
   // the requester saw, someone changed the row in between. Refuse
   // rather than silently overwriting that newer change.
@@ -6997,6 +7147,9 @@ export default {
       }
       if (path === '/api/users' && method === 'GET') {
         return await handleListUsers(request, env, user);
+      }
+      if (path === '/api/pda/clerks' && method === 'GET') {
+        return await handlePdaClerks(request, env, user);
       }
       if (path === '/api/auth/code' && method === 'POST') {
         return await handleMintCode(request, env, user);
