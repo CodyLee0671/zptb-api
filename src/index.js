@@ -758,6 +758,19 @@ async function ensureAuxTables(db) {
         ON fsa_deductions(client_id) WHERE client_id IS NOT NULL AND client_id <> ''`).run();
     }
   } catch { /* create-deduction also checks client_id before inserting */ }
+  // v27: item-level warehouse delete requests. A goods row in
+  // Warehouse Goods Lookup can be deleted on its own (not only a
+  // whole sheet): the request carries the item code/id/name and
+  // approval removes that goods from every session holding it.
+  try {
+    const rcols = await db.prepare('PRAGMA table_info(delete_requests)').all();
+    const rnames = new Set((rcols.results || []).map((r) => r.name));
+    if (rnames.size) {
+      if (!rnames.has('item_code')) await db.prepare('ALTER TABLE delete_requests ADD COLUMN item_code TEXT').run();
+      if (!rnames.has('item_id')) await db.prepare('ALTER TABLE delete_requests ADD COLUMN item_id TEXT').run();
+      if (!rnames.has('item_name')) await db.prepare('ALTER TABLE delete_requests ADD COLUMN item_name TEXT').run();
+    }
+  } catch { /* delete-request create also ensures these columns */ }
   auxReady.add(db);
 }
 function clientIp(req) {
@@ -3067,6 +3080,79 @@ function publicEditRequest(row) {
   return { ...row, old_values: oldValues, new_values: newValues };
 }
 
+// ---------- warehouse item identity (v27 item delete) ----------
+// Mirrors the warehouse site's itemKeyFor(): the same kind of goods
+// (category, type, colour, size/spec — fabric also composition, GSM,
+// count, density, warp/weft, width — name, ownership) is one goods
+// row in Goods Lookup even when an older sheet gave it a different
+// code. Deleting that row must therefore match by identity as well
+// as by code/id, or the older copy would resurface after approval.
+function warehouseItemIdentity(item, categories) {
+  if (!item || typeof item !== 'object') return '';
+  let cat = null;
+  let sub = null;
+  for (const c of categories || []) {
+    if (c && c.id === item.catId) cat = c;
+  }
+  if (cat && Array.isArray(cat.subs)) {
+    for (const x of cat.subs) if (x && x.id === item.subId) sub = x;
+  }
+  const nrm = (v) => (v === undefined || v === null ? '' : String(v)).trim().toLowerCase();
+  const subName = sub ? sub.zh : '';
+  if (cat && cat.kind === 'fabric') {
+    return ['fabric', nrm(subName), nrm(item.color), nrm(item.composition),
+      nrm(item.gsm), nrm(item.count), nrm(item.density), nrm(item.warp),
+      nrm(item.weft), nrm(item.width), nrm(item.name), item.ownership || ''].join('|');
+  }
+  let size = nrm(item.size);
+  if (size === '均码' || size === 'free size' || size === 'freesize' ||
+      size === '均码 free size' || size === '均码 / free size' ||
+      size === '均码free size' || size === '均码freesize') size = '均码';
+  return ['std', cat ? (cat.code || '') : (item.catId || ''), nrm(subName),
+    nrm(item.color), size, nrm(item.name), item.ownership || ''].join('|');
+}
+// Every live warehouse session, parsed. Sessions are the unit sync
+// moves around; a goods item lives inside one or more of them.
+async function liveWarehouseSessions(db) {
+  const res = await db.prepare(
+    'SELECT id, data, updated_at FROM warehouse_sessions WHERE deleted = 0').all();
+  const out = [];
+  for (const r of res.results || []) {
+    const data = parseDataObject(r.data);
+    if (data && Array.isArray(data.items)) out.push({ id: r.id, data, updated_at: r.updated_at });
+  }
+  return out;
+}
+// Find the goods an item delete request points at: by code first
+// (newest session holding it), else by item id. Returns
+// { sessionId, item, identity } or null.
+async function findWarehouseItem(db, itemCode, itemId) {
+  const sessions = await liveWarehouseSessions(db);
+  sessions.sort((a, b) =>
+    sessionEventTime(b.data, b.updated_at) - sessionEventTime(a.data, a.updated_at) ||
+    b.updated_at - a.updated_at);
+  for (const sess of sessions) {
+    for (const item of sess.data.items) {
+      if (!item || typeof item !== 'object') continue;
+      const codeHit = itemCode && normalizeWarehouseCode(item.code) === itemCode;
+      const idHit = !itemCode && itemId && item.id === itemId;
+      if (codeHit || idHit) {
+        return { sessionId: sess.id, item, identity: warehouseItemIdentity(item, sess.data.categories) };
+      }
+    }
+  }
+  return null;
+}
+function publicDeleteRequest(row) {
+  if (!row) return row;
+  const out = { ...row };
+  if (row.item_code || row.item_id) {
+    out.code = row.item_code || '';
+    out.label = '货品 ' + (row.item_name || row.item_code || row.item_id || '');
+  }
+  return out;
+}
+
 // ---------- delete requests ----------
 
 // Any logged-in user may ask for a row to be deleted; only an admin
@@ -3096,6 +3182,25 @@ async function handleDeleteRequestCreate(req, env, user) {
   if (typeof reason !== 'string' || reason.length > 500) {
     throw new HttpError(400, 'invalid_request', 'invalid reason');
   }
+  // v27 item-level delete: one goods row from Warehouse Goods Lookup,
+  // identified by item_code (preferred) or item_id, inside a
+  // warehouse_sessions row. row_id stays the session the client saw
+  // the goods in; approval removes the goods from every session.
+  let itemCode = '';
+  let itemId = '';
+  let itemName = '';
+  const wantsItem = body.item_code !== undefined || body.item_id !== undefined;
+  if (wantsItem) {
+    if (table !== 'warehouse_sessions') {
+      throw new HttpError(400, 'invalid_request', 'item delete is warehouse only');
+    }
+    itemCode = normalizeWarehouseCode(typeof body.item_code === 'string' ? body.item_code : '');
+    itemId = typeof body.item_id === 'string' ? body.item_id.trim() : '';
+    itemName = typeof body.item_name === 'string' ? body.item_name.trim().slice(0, 200) : '';
+    if ((!itemCode && !itemId) || itemCode.length > 64 || itemId.length > 128) {
+      throw new HttpError(400, 'invalid_request', 'invalid item_code/item_id');
+    }
+  }
   // A delete request needs real business access to that table:
   // view plus a write/manage permission (admins bypass).
   if (user.role !== 'admin') {
@@ -3112,6 +3217,15 @@ async function handleDeleteRequestCreate(req, env, user) {
   if (table === 'purchase_orders' && !canSeePurchaseOrder(user, row.data)) {
     throw new HttpError(403, 'forbidden', 'purchase order is not visible to you');
   }
+  if (wantsItem) {
+    // The goods must really be on the server — a local-only item is
+    // deleted on the device without approval and never reaches here.
+    const found = await findWarehouseItem(env.DB, itemCode, itemId);
+    if (!found) throw new HttpError(404, 'row_not_found', 'item not found on server');
+    if (!itemCode) itemCode = normalizeWarehouseCode(found.item.code);
+    if (!itemId && typeof found.item.id === 'string') itemId = found.item.id;
+    if (!itemName && typeof found.item.name === 'string') itemName = found.item.name.slice(0, 200);
+  }
   // Rate limits: at most 10 pending requests per user and 20 created
   // in the last hour, so one account cannot flood the admin queue.
   const hourAgo = Date.now() - 60 * 60 * 1000;
@@ -3127,16 +3241,23 @@ async function handleDeleteRequestCreate(req, env, user) {
   // Only the SAME user's duplicate is blocked. Another user's pending
   // request for the same row does not lock this user out (and cannot
   // be used to squat the row); admins see both.
-  const mine = await env.DB.prepare(
-    "SELECT id FROM delete_requests WHERE table_name = ? AND row_id = ? AND status = 'pending' AND requested_by = ?",
-  ).bind(table, rowId, user.id).first();
+  const mine = wantsItem
+    ? await env.DB.prepare(
+        `SELECT id FROM delete_requests WHERE table_name = ? AND status = 'pending'
+           AND requested_by = ? AND ((item_code <> '' AND UPPER(item_code) = ?) OR (item_id <> '' AND item_id = ?))`,
+      ).bind(table, user.id, itemCode, itemId).first()
+    : await env.DB.prepare(
+        "SELECT id FROM delete_requests WHERE table_name = ? AND row_id = ? AND status = 'pending' AND requested_by = ?",
+      ).bind(table, rowId, user.id).first();
   if (mine) throw new HttpError(400, 'request_pending', 'you already have a pending request for this row');
   const id = crypto.randomUUID();
   const now = Date.now();
+  await ensureAuxTables(env.DB);
   await env.DB.prepare(
-    'INSERT INTO delete_requests (id, table_name, row_id, requested_by, requested_by_name, reason, status, created_at, decided_by, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+    'INSERT INTO delete_requests (id, table_name, row_id, requested_by, requested_by_name, reason, status, created_at, decided_by, decided_at, item_code, item_id, item_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)',
   )
-    .bind(id, table, rowId, user.id, user.username, reason, 'pending', now)
+    .bind(id, table, rowId, user.id, user.username, reason, 'pending', now,
+      wantsItem ? itemCode : null, wantsItem ? itemId : null, wantsItem ? itemName : null)
     .run();
   const request = await env.DB.prepare('SELECT * FROM delete_requests WHERE id = ?')
     .bind(id)
@@ -3150,11 +3271,13 @@ async function handleDeleteRequestCreate(req, env, user) {
   // （老板 / 文员A / admin), not only admins, so those approvers get
   // the bell too; an admin who also holds bulk.approve is notified
   // once (notifyAdmins reports who it already told).
-  const notifyBody = table === 'bulk_orders'
-    ? `${user.username} 申请删除大货订单 ${orderDisplayNo(row.data, rowId)}${reason ? '，原因：' + reason : ''}，请审批。`
-    : reason
-      ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
-      : `${user.username} 申请删除${tableName}的一行数据`;
+  const notifyBody = wantsItem
+    ? `${user.username} 申请删除仓库货品 ${itemName || itemCode}${itemCode ? '（货号 ' + itemCode + '）' : ''}${reason ? '，原因：' + reason : ''}，请审批。`
+    : table === 'bulk_orders'
+      ? `${user.username} 申请删除大货订单 ${orderDisplayNo(row.data, rowId)}${reason ? '，原因：' + reason : ''}，请审批。`
+      : reason
+        ? `${user.username} 申请删除${tableName}的一行数据，原因：${reason}`
+        : `${user.username} 申请删除${tableName}的一行数据`;
   const adminIds = await notifyAdmins(env.DB, {
     type: 'delete_request', title: '有新的删除申请', body: notifyBody,
     link: 'admin-delete-requests', tableName: table,
@@ -3166,15 +3289,16 @@ async function handleDeleteRequestCreate(req, env, user) {
     link: 'admin-delete-requests', tableName: table,
     excludeIds: adminIds,
   });
-  return json({ request }, 201, req);
+  return json({ request: publicDeleteRequest(request) }, 201, req);
 }
 
 async function handleAdminListDeleteRequests(req, env, user) {
   requireApprove(user, 'delete');
+  await ensureAuxTables(env.DB);
   const res = await env.DB.prepare(
     "SELECT * FROM delete_requests ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC LIMIT 500",
   ).all();
-  return json({ requests: res.results || [] }, 200, req);
+  return json({ requests: (res.results || []).map(publicDeleteRequest) }, 200, req);
 }
 
 // Display summary of a bulk order for the delete-approval list. The
@@ -3254,9 +3378,82 @@ async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = f
     .bind(request.row_id)
     .first();
   const isBulk = request.table_name === 'bulk_orders';
+  const isItem = request.table_name === 'warehouse_sessions' &&
+    !!(request.item_code || request.item_id);
   const orderSummary = isBulk ? bulkOrderSummary(row?.data, request.row_id) : null;
   const now = Date.now();
-  if (approve) {
+  if (approve && isItem) {
+    // v27: delete ONE goods from the warehouse. It may sit in several
+    // sessions (count sheet, stock-in, stock-out, PDA movements) and
+    // an older sheet may carry a different code for the same goods,
+    // so removal matches code OR item id OR goods identity. The
+    // sessions themselves stay (other goods on them are untouched);
+    // their updated_at bump makes the next pull carry the removal to
+    // every device. Goods already gone approves as a no-op rather
+    // than leaving the request stuck pending.
+    const itemCode = normalizeWarehouseCode(request.item_code || '');
+    const itemId = typeof request.item_id === 'string' ? request.item_id : '';
+    const found = await findWarehouseItem(env.DB, itemCode, itemId);
+    const pendingGuard = "EXISTS (SELECT 1 FROM delete_requests WHERE id = ? AND status = 'pending')";
+    const stmts = [
+      env.DB.prepare(
+        "UPDATE delete_requests SET status = status WHERE id = ? AND status = 'pending'",
+      ).bind(requestId),
+      env.DB.prepare(
+        "UPDATE delete_requests SET status = 'approved', decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+      ).bind(user.id, now, requestId),
+    ];
+    // Session updates must run BEFORE the status flip inside the same
+    // batch (their guard checks the request is still pending), so
+    // they are spliced in front of the two statements above.
+    const sessionStmts = [];
+    const removedCodes = new Set();
+    if (itemCode) removedCodes.add(itemCode);
+    if (found) {
+      const sessions = await liveWarehouseSessions(env.DB);
+      for (const sess of sessions) {
+        const kept = [];
+        let changed = false;
+        for (const item of sess.data.items) {
+          const hit = item && typeof item === 'object' && (
+            (itemCode && normalizeWarehouseCode(item.code) === itemCode) ||
+            (itemId && item.id === itemId) ||
+            (found.identity && warehouseItemIdentity(item, sess.data.categories) === found.identity));
+          if (hit) {
+            changed = true;
+            const c = normalizeWarehouseCode(item.code);
+            if (c) removedCodes.add(c);
+          } else kept.push(item);
+        }
+        if (changed) {
+          const data = { ...sess.data, items: kept };
+          sessionStmts.push(env.DB.prepare(
+            `UPDATE warehouse_sessions SET data = ?, updated_at = ?, updated_by = ?
+             WHERE id = ? AND deleted = 0 AND ${pendingGuard}`,
+          ).bind(JSON.stringify(data), now, user.id, sess.id, requestId));
+        }
+      }
+    }
+    // Code-registry / low-stock cleanup also runs before the status
+    // flip, guarded the same way, so a concurrent reject cannot lose
+    // the registry rows while keeping the goods.
+    const codes = [...removedCodes];
+    for (let i = 0; i < codes.length; i += 90) {
+      const chunk = codes.slice(i, i + 90);
+      const marks = chunk.map(() => '?').join(',');
+      sessionStmts.push(env.DB.prepare(
+        `DELETE FROM codes WHERE UPPER(code) IN (${marks}) AND ${pendingGuard}`,
+      ).bind(...chunk, requestId));
+      sessionStmts.push(env.DB.prepare(
+        `DELETE FROM low_stock_alerts WHERE UPPER(code) IN (${marks}) AND ${pendingGuard}`,
+      ).bind(...chunk, requestId));
+    }
+    const all = [...sessionStmts, ...stmts];
+    const results = await runBatches(env.DB, all);
+    if (!results[sessionStmts.length + 1]?.meta?.changes) {
+      throw new HttpError(400, 'not_pending', 'request was already decided');
+    }
+  } else if (approve) {
     if (!row) throw new HttpError(404, 'row_not_found');
     const pendingGuard = "EXISTS (SELECT 1 FROM delete_requests WHERE id = ? AND status = 'pending')";
     const stmts = [
@@ -3307,9 +3504,11 @@ async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = f
   await notifyUser(env.DB, {
     userId: request.requested_by, type: 'delete_decision',
     title: approve ? '删除申请已通过' : '删除申请被驳回',
-    body: isBulk
-      ? `你申请删除大货订单 ${orderSummary.order_no} ${approve ? '已通过' : '已被驳回'}。`
-      : `你申请删除${tableName}的一行数据${approve ? '已通过' : '已被驳回'}。`,
+    body: isItem
+      ? `你申请删除仓库货品 ${request.item_name || request.item_code || ''}${request.item_code ? '（货号 ' + request.item_code + '）' : ''}${approve ? '已通过，货品已从仓库删除' : '已被驳回'}。`
+      : isBulk
+        ? `你申请删除大货订单 ${orderSummary.order_no} ${approve ? '已通过' : '已被驳回'}。`
+        : `你申请删除${tableName}的一行数据${approve ? '已通过' : '已被驳回'}。`,
     link: tableLink(request.table_name), tableName: request.table_name,
   });
   if (approve &&
@@ -3322,13 +3521,13 @@ async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = f
 async function handleAdminApproveDeleteRequest(req, env, user, requestId) {
   requireApprove(user, 'delete');
   const { updated } = await decideDeleteRequest(env, user, requestId, true);
-  return json({ request: updated }, 200, req);
+  return json({ request: publicDeleteRequest(updated) }, 200, req);
 }
 
 async function handleAdminRejectDeleteRequest(req, env, user, requestId) {
   requireApprove(user, 'delete');
   const { updated } = await decideDeleteRequest(env, user, requestId, false);
-  return json({ request: updated }, 200, req);
+  return json({ request: publicDeleteRequest(updated) }, 200, req);
 }
 
 // POST /api/bulk/delete-requests/:id/approve|reject
