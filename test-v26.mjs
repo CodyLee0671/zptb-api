@@ -87,6 +87,9 @@ const clerkA = seedUser('clerkA26', 'staff', PW, '文员A');
 const clerkB = seedUser('clerkB26', 'staff', PW, '文员B');
 const pda = seedUser('warehouse-pda', 'staff', PW, '', JSON.stringify(PDA_ONLY));
 const staff = seedUser('staff26', 'staff', PW, '采购');
+const cody = seedUser('Cody', 'admin', PW, '');
+const bossAlee = seedUser('Mr alee', 'staff', PW, '老板');
+const bossQiao = seedUser('Qiao', 'staff', PW, '老板');
 
 const r2 = new Map();
 const env = {
@@ -131,13 +134,15 @@ check('pda login carries warehouse.pda only',
 // ---- clerks roster ----
 let r = await call('/api/pda/clerks', { token: tPda });
 check('pda reads clerks roster', r.status === 200, JSON.stringify(r.data));
-check('roster is clerk A + B only',
-  r.data.clerks.length === 2 && r.data.clerks.every((c) => c.duty === '文员A' || c.duty === '文员B'),
+check('roster is clerk A + B + bosses + Cody',
+  r.data.clerks.length === 6 &&
+  ['clerkA26', 'clerkB26', 'admin26', 'Cody', 'Mr alee', 'Qiao'].every((n) => r.data.clerks.some((c) => c.username === n)) &&
+  !r.data.clerks.some((c) => c.username === 'staff26' || c.username === 'warehouse-pda'),
   JSON.stringify(r.data.clerks));
 r = await call('/api/pda/clerks', { token: tStaff });
 check('ordinary staff cannot read roster', r.status === 403, String(r.status));
 r = await call('/api/pda/clerks', { token: tAdmin });
-check('admin reads roster', r.status === 200 && r.data.clerks.length === 2);
+check('admin reads roster', r.status === 200 && r.data.clerks.length === 6);
 
 // ---- seed a count sheet as admin ----
 const item = { id: 'it-1', catId: 'cat_ac', name: '纽扣 Button', code: 'AC-001', value: 100, unit: '个', confirmed: true, photos: [] };

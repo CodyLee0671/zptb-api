@@ -2239,8 +2239,10 @@ async function handlePdaClerks(req, env, user) {
     hasPerm(user.permissions, 'warehouse', 'pda') ||
     hasPerm(user.permissions, 'warehouse', 'manage');
   if (!allowed) throw new HttpError(403, 'forbidden', 'missing permission warehouse.pda （巴枪专用）');
+  /* Roster: clerks A+B, the bosses （老板 duty — Mr alee and Qiao),
+     and Cody herself, so they can also stock in/out on the PDA. */
   const res = await env.DB.prepare(
-    "SELECT id, username, duty FROM users WHERE disabled = 0 AND duty IN ('文员A', '文员B') ORDER BY duty ASC, username ASC",
+    "SELECT id, username, duty FROM users WHERE disabled = 0 AND (duty IN ('文员A', '文员B', '老板') OR username = 'Cody') ORDER BY duty ASC, username ASC",
   ).all();
   return json(
     { clerks: (res.results || []).map((r) => ({ id: r.id, username: r.username, duty: r.duty || '' })) },
