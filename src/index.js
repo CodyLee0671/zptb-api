@@ -740,6 +740,20 @@ async function ensureAuxTables(db) {
       await db.prepare('ALTER TABLE bulk_styles ADD COLUMN fabric_per_piece REAL').run();
     }
   } catch { /* style library stays usable without the estimate column */ }
+  // v25: FSA offline upload queue idempotency. The phone assigns each
+  // deduction a client_id when it is queued/submitted; re-uploading the
+  // same queue item (weak Zambia network) must not deduct twice.
+  try {
+    const dcols = await db.prepare('PRAGMA table_info(fsa_deductions)').all();
+    const dnames = new Set((dcols.results || []).map((r) => r.name));
+    if (dnames.size && !dnames.has('client_id')) {
+      await db.prepare('ALTER TABLE fsa_deductions ADD COLUMN client_id TEXT').run();
+    }
+    if (dnames.size) {
+      await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_fsa_deductions_client
+        ON fsa_deductions(client_id) WHERE client_id IS NOT NULL AND client_id <> ''`).run();
+    }
+  } catch { /* create-deduction also checks client_id before inserting */ }
   auxReady.add(db);
 }
 function clientIp(req) {
@@ -6049,6 +6063,7 @@ function fsaDeductionOut(r) {
     cancel_reason: r.cancel_reason || '',
     decided_by_name: r.decided_by_name || '', decided_at: r.decided_at,
     created_by_name: r.created_by_name || '', created_at: r.created_at,
+    client_id: r.client_id || null,
   };
 }
 function fsaMonthOf(dateStr) { return String(dateStr || '').slice(0, 7); }
@@ -6196,6 +6211,26 @@ async function handleFsaCreateDeduction(req, env, user) {
   const time = typeof body.time === 'string' ? body.time.trim() : '';
   const ruleId = typeof body.rule_id === 'string' ? body.rule_id.trim() : '';
   const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+  const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+  if (clientId && !/^[A-Za-z0-9_-]{8,80}$/.test(clientId)) {
+    throw new HttpError(400, 'invalid_request', 'client_id format invalid');
+  }
+  if (clientId) {
+    let existing = null;
+    try {
+      existing = await env.DB.prepare('SELECT * FROM fsa_deductions WHERE client_id = ?').bind(clientId).first();
+    } catch { existing = null; }
+    if (existing) {
+      const m0 = fsaMonthOf(existing.date);
+      const agg0 = await fsaMonthDeducted(env.DB, existing.emp_no, m0);
+      return json({
+        deduction: fsaDeductionOut(existing), month: m0,
+        deducted: agg0.deducted, count: agg0.count,
+        remaining: FSA_FULL_SCORE - agg0.deducted, full_score: FSA_FULL_SCORE,
+        duplicate: true,
+      }, 200, req);
+    }
+  }
   if (!empNo) throw new HttpError(400, 'invalid_request', 'emp_no is required');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'invalid_request', 'date must be YYYY-MM-DD');
   if (!/^\d{2}:\d{2}$/.test(time)) throw new HttpError(400, 'invalid_request', 'time must be HH:MM');
@@ -6212,14 +6247,32 @@ async function handleFsaCreateDeduction(req, env, user) {
   if (!rule) throw new HttpError(400, 'invalid_request', 'unknown rule_id');
   const id = crypto.randomUUID();
   const now = Date.now();
-  await env.DB.prepare(
-    `INSERT INTO fsa_deductions (id, employee_id, emp_no, employee_name, team, seat_no,
-       date, time, rule_id, rule_zh, rule_en, points, photos, note, status,
-       created_by, created_by_name, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-  ).bind(id, emp.id, empNo, emp.name, emp.team || '', seatNo, date, time,
-    rule.id, rule.zh, rule.en, rule.points, JSON.stringify(photos), note,
-    user.id, user.username, now).run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO fsa_deductions (id, employee_id, emp_no, employee_name, team, seat_no,
+         date, time, rule_id, rule_zh, rule_en, points, photos, note, status,
+         created_by, created_by_name, created_at, client_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+    ).bind(id, emp.id, empNo, emp.name, emp.team || '', seatNo, date, time,
+      rule.id, rule.zh, rule.en, rule.points, JSON.stringify(photos), note,
+      user.id, user.username, now, clientId || null).run();
+  } catch (e) {
+    // Unique client_id race: another upload of the same queued item won.
+    if (clientId && /unique|constraint/i.test(String(e && e.message))) {
+      const existing = await env.DB.prepare('SELECT * FROM fsa_deductions WHERE client_id = ?').bind(clientId).first();
+      if (existing) {
+        const m1 = fsaMonthOf(existing.date);
+        const agg1 = await fsaMonthDeducted(env.DB, existing.emp_no, m1);
+        return json({
+          deduction: fsaDeductionOut(existing), month: m1,
+          deducted: agg1.deducted, count: agg1.count,
+          remaining: FSA_FULL_SCORE - agg1.deducted, full_score: FSA_FULL_SCORE,
+          duplicate: true,
+        }, 200, req);
+      }
+    }
+    throw e;
+  }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'fsa_deduct',
     tableName: 'fsa_deductions', rowId: id,
