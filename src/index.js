@@ -6336,10 +6336,24 @@ const AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const AI_DAILY_LIMIT = 60;
 const AI_SITES = ['hub', 'bulk', 'suit', 'warehouse', 'procurement', 'fsa'];
 
+// Reply language follows the latest question. A Chinese question may
+// contain English terms (FSA, AI) and an English question may quote a
+// Chinese button name, so compare counts instead of mere presence.
+function aiReplyLanguage(question) {
+  const cjk = (String(question).match(/[\u3400-\u9fff]/g) || []).length;
+  const latin = (String(question).match(/[A-Za-z]/g) || []).length;
+  return cjk > 0 && cjk * 3 >= latin ? 'zh' : 'en';
+}
+function aiLanguageDirective(lang) {
+  return lang === 'zh'
+    ? '\n\n语言要求（严格）：用户最新问题是中文，必须全程用中文回答，不要夹英文句子、不要中英对照。客户名、款号、物料名等数据名称保留原文；按钮名称只写中文名。'
+    : '\n\nLANGUAGE REQUIREMENT (strict): The user\'s latest question is in English. Reply entirely in English; do not mix in Chinese sentences or give a bilingual version. Keep customer names, style numbers and item names exactly as in the data; give button names in English only.';
+}
+
 const AI_SYSTEM_PROMPT = `You are the ZPTB AI assistant inside the factory's internal work system. You help staff use the six sites and answer read-only questions about factory data.
 Rules:
-- Answer in the language the user asked in: Chinese question -> Chinese answer; English question -> English answer.
-- Keep answers short and step-by-step. Use the exact bilingual button names below.
+- Answer in the language of the user's LATEST question only: Chinese question -> entirely Chinese answer; English question -> entirely English answer. Never mix languages or give a bilingual version. Keep customer names, style numbers and item names exactly as in the data.
+- Keep answers short and step-by-step. Use the exact button names below, in the reply language only.
 - Only describe features listed here. If you are unsure or the feature is not listed, say you are not sure and suggest asking the admin （管理员）. Never invent features, buttons, prices or numbers.
 - You cannot change, create or delete any data. If asked to, explain where in the site the user does it themselves.
 - Data facts, when provided after "FACTS FROM THE SYSTEM", are the only source for numbers, orders, stock, money and scores. Answer only from those facts; never invent or estimate figures. If the facts say the user has no permission for something, say so plainly and do not guess the values. If no facts are provided for a data question, say you could not find that data and suggest checking the site page directly.
@@ -6846,9 +6860,11 @@ ON CONFLICT(user_id, day) DO UPDATE SET count = count + 1, updated_at = excluded
 const question = messages[messages.length - 1].content;
 let facts = '';
 try { facts = await aiDataContext(env.DB, user, question);} catch { facts = '';}
+const replyLang = aiReplyLanguage(question);
 const system = AI_SYSTEM_PROMPT +
 `\nThe user is currently on the "${site}" site. Today is ${day}.` +
-(facts? `\n\nFACTS FROM THE SYSTEM (answer data questions only from these):\n${facts}`: '');
+(facts? `\n\nFACTS FROM THE SYSTEM (answer data questions only from these):\n${facts}`: '') +
+aiLanguageDirective(replyLang);
 let reply = '';
 try {
 const out = await env.AI.run(AI_MODEL, {
@@ -6867,7 +6883,7 @@ throw new HttpError(503, 'ai_unavailable',
 await logAudit(env.DB, {
 userId: user.id, username: user.username, action: 'ai_chat',
 tableName: null, rowId: null,
-detail: `site=${site} qlen=${question.length} facts=${facts? 'yes': 'no'}`,
+detail: `site=${site} qlen=${question.length} facts=${facts? 'yes': 'no'} lang=${replyLang}`,
 });
 return json({ reply: reply.trim()}, 200, req);
 }

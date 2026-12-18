@@ -292,5 +292,25 @@ env.AI = savedAI;
 r = await chat(tA, '怎么录付款？', 'bulk');
 check('how-to unchanged, no FACTS', r.status === 200 && !lastPrompt().includes('\n\nFACTS FROM THE SYSTEM'));
 
+console.log('== 8. reply language follows latest question ==');
+r = await chat(tAiPay, 'How do I record a payment?');
+check('english question -> strict English directive last',
+  r.status === 200 && lastPrompt().includes('LANGUAGE REQUIREMENT (strict)') &&
+  lastPrompt().trimEnd().endsWith('give button names in English only.') &&
+  !lastPrompt().includes('语言要求（严格）'), lastPrompt().slice(-400));
+r = await chat(tAiPay, '怎么录付款？');
+check('chinese question -> strict Chinese directive last',
+  r.status === 200 && lastPrompt().includes('语言要求（严格）') &&
+  lastPrompt().trimEnd().endsWith('按钮名称只写中文名。') &&
+  !lastPrompt().includes('LANGUAGE REQUIREMENT (strict)'), lastPrompt().slice(-400));
+r = await chat(tAiPay, 'FSA扣分怎么查？');
+check('chinese question with English term -> Chinese', lastPrompt().includes('语言要求（严格）'));
+r = await chat(tAiPay, 'How do I tap the 付款 button?');
+check('english question quoting Chinese button -> English', lastPrompt().includes('LANGUAGE REQUIREMENT (strict)'));
+r = await call('/api/ai/chat', { method: 'POST', token: tAiPay, body: { site: 'hub', messages: [
+  { role: 'user', content: '怎么录付款？' }, { role: 'assistant', content: '在订单详情里。' },
+  { role: 'user', content: 'And how do I delete a payment?' }] } });
+check('latest question language wins in multi-turn', r.status === 200 && lastPrompt().includes('LANGUAGE REQUIREMENT (strict)'));
+
 console.log(`\ntest-v21: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
