@@ -2248,8 +2248,9 @@ async function handleListUsers(req, env, user) {
 // for offline scanning; warehouse managers/admins read it to print
 // the roster sheet. Person codes are ZPTB-PERSON:<id>:<username>.
 async function handlePdaClerks(req, env, user) {
-  const allowed = user.role === 'admin' ||
-    hasPerm(user.permissions, 'warehouse', 'pda') ||
+  // No admin bypass: the warehouse.pda switch binds admins too
+  // (warehouse.manage still reads the roster to print it).
+  const allowed = hasPerm(user.permissions, 'warehouse', 'pda') ||
     hasPerm(user.permissions, 'warehouse', 'manage');
   if (!allowed) throw new HttpError(403, 'forbidden', 'missing permission warehouse.pda （巴枪专用）');
   /* Roster: clerks A+B, the bosses （老板 duty — Mr alee and Qiao),
@@ -2338,11 +2339,13 @@ function requiredPushPerms(change, existing) {
         ? ['warehouse', 'inbound']
         : ['warehouse', exists ? 'edit' : 'add'];
     const groupFor = (type) => {
-      const g = [permFor(type)];
+      // A PDA scan movement needs warehouse.pda itself — inbound /
+      // outbound alone (or being admin) no longer substitutes, so
+      // turning the PDA switch off really turns scanning off.
       if ((type === 'stockin' || type === 'stockout') && isPdaMovement(change)) {
-        g.push(['warehouse', 'pda']);
+        return [['warehouse', 'pda']];
       }
-      return g;
+      return [permFor(type)];
     };
     const newType = warehouseSessionType(change.data);
     if (!exists) return [groupFor(newType)];
@@ -3562,6 +3565,11 @@ async function handleEditRequestCreate(req, env, user) {
   // is computed server-side, not trusted from the client.
   const pdaCount = body.pda_count && typeof body.pda_count === 'object' && !Array.isArray(body.pda_count)
     ? body.pda_count : null;
+  // Scan-check quantity reports need warehouse.pda itself, admins
+  // included — warehouse.edit alone does not substitute.
+  if (pdaCount && !hasPerm(user.permissions, 'warehouse', 'pda')) {
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse.pda （巴枪专用）');
+  }
   // Field aliases from the warehouse client: it sends item_id for the
   // goods code and row_id for the session id (and may send code as an
   // empty string when the item has no code yet). Prefer the canonical
