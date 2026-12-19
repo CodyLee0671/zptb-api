@@ -214,7 +214,7 @@ check('no bulk.view cannot list 403', r.status === 403 && /bulk\.view/.test(r.da
 console.log('== 3. 文员A approves, order deleted ==');
 r = await call(`/api/bulk/delete-requests/${reqId}/approve`, { method: 'POST', token: tClerkB });
 check('clerkB cannot approve own delete request 403',
-  r.status === 403 && /bulk\.approve/.test(r.data.detail || ''), JSON.stringify(r.data));
+  r.status === 403 && /approve\.bulk_delete/.test(r.data.detail || ''), JSON.stringify(r.data));
 r = await call(`/api/bulk/delete-requests/${reqId}/reject`, { method: 'POST', token: tClerk });
 check('non-approver clerk cannot reject 403', r.status === 403, JSON.stringify(r.data));
 r = await call(`/api/bulk/delete-requests/${reqId}/approve`, { method: 'POST', token: tClerkA });
@@ -252,7 +252,7 @@ check('requester bell has delete_decision (rejected)',
 r = await call('/api/bulk/delete-requests/no-such-id/approve', { method: 'POST', token: tBoss });
 check('deciding missing request 404', r.status === 404, JSON.stringify(r.data));
 
-console.log('== 5. non-bulk tables stay admin-only ==');
+console.log('== 5. non-bulk tables: bulk path refuses; v22 approve.delete holders notified ==');
 r = await push(tClerkB, [{ table: 'suit_orders', id: 'suit-201', data: { order_no: 'SU-201' } }]);
 check('seed suit order via push 200', r.status === 200, JSON.stringify(r.data));
 const bossDelBefore = await countType(tBoss, 'delete_request');
@@ -261,8 +261,9 @@ const codyDelBefore = await countType(tCody, 'delete_request');
 r = await delReq(tClerkB, 'suit_orders', 'suit-201', '客户取消');
 check('suit delete request filed 201', r.status === 201, JSON.stringify(r.data));
 const suitReqId = r.data.request.id;
-check('boss not notified for suit delete', (await countType(tBoss, 'delete_request')) === bossDelBefore);
-check('文员A not notified for suit delete', (await countType(tClerkA, 'delete_request')) === clerkADelBefore);
+// v22: boss / 文员A default approve.delete on, so they ARE notified.
+check('boss notified for suit delete (v22 approve.delete)', (await countType(tBoss, 'delete_request')) === bossDelBefore + 1);
+check('文员A notified for suit delete (v22 approve.delete)', (await countType(tClerkA, 'delete_request')) === clerkADelBefore + 1);
 check('admin notified for suit delete', (await countType(tCody, 'delete_request')) === codyDelBefore + 1);
 r = await call(`/api/bulk/delete-requests/${suitReqId}/approve`, { method: 'POST', token: tClerkA });
 check('bulk approve of suit request 404', r.status === 404, JSON.stringify(r.data));
@@ -273,13 +274,18 @@ check('suit request absent from bulk list', !r.data.requests.some((x) => x.id ==
 const suitKept = await pullRow(tClerkB, 'suit_orders', 'suit-201');
 check('suit order intact after refused bulk decide', suitKept.deleted === 0);
 // Admin path regression: admin list + approve still work for suit.
+// v22: approve.delete holders (boss) may use the admin list too;
+// a plain clerk without the switch still cannot.
 r = await call('/api/admin/delete-requests', { token: tBoss });
-check('boss cannot use admin list 403', r.status === 403, JSON.stringify(r.data));
+check('boss (approve.delete) can use admin list', r.status === 200 &&
+  r.data.requests.some((x) => x.id === suitReqId), JSON.stringify(r.data).slice(0, 200));
+r = await call('/api/admin/delete-requests', { token: tClerk });
+check('plain clerk cannot use admin list 403', r.status === 403, JSON.stringify(r.data));
 r = await call('/api/admin/delete-requests', { token: tCody });
 check('admin list still works', r.status === 200 &&
   r.data.requests.some((x) => x.id === suitReqId), JSON.stringify(r.data).slice(0, 200));
-r = await call(`/api/admin/delete-requests/${suitReqId}/approve`, { method: 'POST', token: tBoss });
-check('boss cannot use admin approve 403', r.status === 403, JSON.stringify(r.data));
+r = await call(`/api/admin/delete-requests/${suitReqId}/approve`, { method: 'POST', token: tClerk });
+check('plain clerk cannot use admin approve 403', r.status === 403, JSON.stringify(r.data));
 r = await call(`/api/admin/delete-requests/${suitReqId}/approve`, { method: 'POST', token: tCody });
 check('admin approves suit delete (original path)',
   r.status === 200 && r.data.request.status === 'approved', JSON.stringify(r.data));

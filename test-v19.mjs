@@ -272,5 +272,23 @@ r = await call('/api/bulk/ord19/edit-request', { method: 'POST', token: tViewPay
 check('view-only-pay edit request adding payment 403 payment_add',
   r.status === 403 && /payment_add/.test(r.data.detail || ''), JSON.stringify(r.data));
 
+console.log('== 8. edit approval must not resurrect a payment deleted meanwhile ==');
+// order now: payments [dep, p3], customer EditedByNoPay.
+r = await call('/api/bulk/ord19/edit-request', { method: 'POST', token: tB,
+  body: { new_data: { ...order, customer_name: 'EditedAgain' }, changes_summary: '改名' } });
+check('edit request filed before payment delete', r.status === 201, JSON.stringify(r.data));
+const editReq2 = r.data.request.id;
+r = await call('/api/bulk/ord19/payments/p-3/delete-request', { method: 'POST', token: tViewPay, body: { reason: 'x' } });
+check('payment delete request filed', r.status === 201, JSON.stringify(r.data));
+r = await call(`/api/bulk/payment-delete-requests/${r.data.request.id}/approve`, { method: 'POST', token: tA, body: {} });
+check('payment delete approved meanwhile', r.status === 200 &&
+  !orderRow('ord19').obj.payments.some((x) => x.id === 'p-3'), JSON.stringify(r.data));
+r = await call(`/api/bulk/edit-requests/${editReq2}/approve`, { method: 'POST', token: tA, body: {} });
+check('edit approved after payment delete', r.status === 200, JSON.stringify(r.data));
+stored = orderRow('ord19').obj;
+check('deleted payment NOT resurrected, edit applied',
+  stored.customer_name === 'EditedAgain' && stored.payments.length === 1 &&
+  stored.payments[0].id === 'p-dep', JSON.stringify(stored.payments));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

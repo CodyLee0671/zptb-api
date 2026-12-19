@@ -1379,24 +1379,31 @@ function poSummary(data) {
 // Notify the people who can see a newly pushed purchase order.
 // visible_to ["*"] means every enabled user; a list of user ids means
 // only those people. The uploader is never notified. Only enabled
-// accounts receive notifications.
+// accounts receive notifications, and only ones that may actually
+// pull purchase orders (procurement.view — the same gate handlePull
+// applies to the purchase_orders table): a PDA-only account or a
+// clerk without procurement access must not get the PO summary in
+// their bell just because visible_to says "*".
 async function notifyNewPurchaseOrder(db, uploader, change) {
   const { parts, visibleTo } = poSummary(change.data);
   const body = parts.join('，');
   try {
     if (!visibleTo || visibleTo.length === 0) return; // admin-only / nobody: notify nobody
-    let recipients;
+    let rows;
     if (visibleTo.includes('*')) {
-      const res = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
-      recipients = (res.results || []).map((r) => r.id);
+      const res = await db.prepare('SELECT id, role, duty, permissions FROM users WHERE disabled = 0').all();
+      rows = res.results || [];
     } else {
       const placeholders = visibleTo.map(() => '?').join(',');
       const res = await db
-        .prepare(`SELECT id FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
+        .prepare(`SELECT id, role, duty, permissions FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
         .bind(...visibleTo)
         .all();
-      recipients = (res.results || []).map((r) => r.id);
+      rows = res.results || [];
     }
+    const recipients = rows
+      .filter((r) => hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'procurement', 'view'))
+      .map((r) => r.id);
     for (const userId of recipients) {
       if (userId === uploader.id) continue;
       await notifyUser(db, {
@@ -4227,13 +4234,26 @@ async function handleDecideBulkEditRequest(req, env, user, requestId, approve) {
     if (!proposed) throw new HttpError(400, 'invalid_request', 'new_data is not an object');
     const merged = { ...proposed };
     delete merged.payments_hidden;
-    // Payments added after the edit was requested must survive the
-    // approval: union by id (proposed version wins for ids it has).
-    if (Array.isArray(current.payments) && current.payments.length) {
-      const proposedPays = Array.isArray(proposed.payments) ? proposed.payments : [];
-      const proposedIds = new Set(proposedPays.filter((x) => x && x.id).map((x) => String(x.id)));
-      merged.payments = proposedPays.concat(
-        current.payments.filter((x) => x && x.id && !proposedIds.has(String(x.id))));
+    // Payments are server-current at approval time: ones added after
+    // the edit was requested survive, ones deleted after it (present
+    // in the request snapshot, gone from current) must NOT come back
+    // from the stale proposed data. Only payments the edit itself
+    // introduces (not in the snapshot) are taken from proposed.
+    const snapshot = parseDataObject(request.old_data) ?? {};
+    const snapshotIds = new Set((Array.isArray(snapshot.payments) ? snapshot.payments : [])
+      .filter((x) => x && x.id).map((x) => String(x.id)));
+    const currentPays = Array.isArray(current.payments) ? current.payments : [];
+    const currentIds = new Set(currentPays.filter((x) => x && x.id).map((x) => String(x.id)));
+    const proposedPays = Array.isArray(proposed.payments) ? proposed.payments : [];
+    if (Array.isArray(current.payments) || Array.isArray(proposed.payments)) {
+      merged.payments = currentPays.concat(proposedPays.filter(
+        (x) => x && x.id && !snapshotIds.has(String(x.id)) && !currentIds.has(String(x.id))));
+    }
+    // Deposit changed meanwhile (e.g. deposit payment deleted) wins
+    // over the stale proposed value.
+    if (Number(current.deposit || 0) !== Number(snapshot.deposit || 0) &&
+        'deposit' in current) {
+      merged.deposit = current.deposit;
     }
     for (const field of BULK_EDIT_PROTECTED_FIELDS) {
       if (field in current) merged[field] = current[field];
@@ -6833,9 +6853,11 @@ function aiDaysFrom(today, dateStr) {
   return Math.round((b - a) / 86400000);
 }
 function aiCanSeePay(user) {
+  // 查看收款 only (plus admins): bulk.approve alone must not unlock
+  // money figures here when pull strips payments for the same user
+  // because payment_view is explicitly off.
   return user.role === 'admin' ||
-    hasPerm(user.permissions, 'bulk', 'payment_view') ||
-    hasPerm(user.permissions, 'bulk', 'approve');
+    hasPerm(user.permissions, 'bulk', 'payment_view');
 }
 // Last movement + recent outbound per warehouse code, from the same
 // session replay collectLatestStock uses. A count sheet is not a

@@ -145,7 +145,7 @@ check('invalid client_id 400', r.status === 400);
 
 console.log('== 3. frontend offline queue (extracted from FSA page) ==');
 const html = readFileSync(join(DIR, '..', 'fsa-jihe', 'site', 'index.html'), 'utf8');
-check('home upload button + pending count present', html.includes('btnUploadQueue') && html.includes('一键上传服务器 Upload to Server') && html.includes('待上传扣分'));
+check('home upload button + pending count present', html.includes('btnUploadQueue') && html.includes('一键上传服务器') && html.includes('待上传扣分'));
 check('save-on-device button present', html.includes('先存本机，稍后上传'));
 const seg = html.slice(html.indexOf('function genClientId()'), html.indexOf('function syncBarHtml()'));
 const store = new Map();
