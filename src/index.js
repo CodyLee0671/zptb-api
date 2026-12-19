@@ -667,6 +667,7 @@ async function ensureAuxTables(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS push_subscriptions (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
       endpoint TEXT NOT NULL UNIQUE, keys_json TEXT NOT NULL,
+      site TEXT,
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)'),
     // v24 per-account push preferences by category (bell unaffected).
@@ -734,6 +735,20 @@ async function ensureAuxTables(db) {
       await db.prepare('ALTER TABLE notifications ADD COLUMN table_name TEXT').run();
     }
   } catch { /* older DB without notifications: notify stays best-effort */ }
+  // v31: hub and learning are separate systems for notifications.
+  // Each push subscription records which site subscribed it
+  // ('hub' workbench/business sites, 'learn' learning site) so a
+  // workbench alert never pops on the learning app and vice versa.
+  // Legacy rows have site NULL (origin unknown) and receive no
+  // push until that site is opened again and silently re-syncs
+  // its subscription with its site tag.
+  try {
+    const pcols2 = await db.prepare('PRAGMA table_info(push_subscriptions)').all();
+    const pnames2 = new Set((pcols2.results || []).map((r) => r.name));
+    if (pnames2.size && !pnames2.has('site')) {
+      await db.prepare('ALTER TABLE push_subscriptions ADD COLUMN site TEXT').run();
+    }
+  } catch { /* subscribe/push stay best-effort */ }
   // v21: optional per-piece fabric usage (metres) on the style
   // library, for the read-only fabric estimate on the order form.
   // Nullable and optional: old rows and old clients are unaffected.
@@ -974,8 +989,10 @@ async function logAudit(db, { userId, username, action, tableName, rowId, detail
 // aes128gcm-encrypted payloads sent to each subscribed browser's
 // push endpoint, so approvals / low stock / deadlines also pop up
 // on the phone, not only in the bell. The hub and learning sites
-// register a service worker and subscribe after login; one
-// subscription belongs to the account, so it covers every site.
+// register a service worker and subscribe after login. Hub and
+// learning are separate systems: a subscription is tagged with
+// the site that created it and only receives that system's
+// notifications (workbench alerts never pop on the learning app).
 //
 // The VAPID key pair is generated lazily on first use and stored in
 // the D1 settings table under 'vapid_keys' (no Worker secret
@@ -1119,12 +1136,12 @@ async function sendWebPush(subscription, payloadObject, vapid) {
 
 // Push a notification to every device the user subscribed.
 // Best-effort; dead endpoints (404/410) are cleaned up.
-async function pushToUser(db, userId, payloadObject) {
+async function pushToUser(db, userId, payloadObject, site = 'hub') {
   try {
     await ensureAuxTables(db);
     const res = await db.prepare(
-      'SELECT id, endpoint, keys_json FROM push_subscriptions WHERE user_id = ?',
-    ).bind(userId).all();
+      'SELECT id, endpoint, keys_json FROM push_subscriptions WHERE user_id = ? AND site = ?',
+    ).bind(userId, site === 'learn' ? 'learn' : 'hub').all();
     const subs = res.results || [];
     if (!subs.length) return 0;
     const vapid = await getVapidKeys(db);
@@ -1183,13 +1200,18 @@ async function handlePushSubscribe(req, env, user) {
   if (!sub) throw new HttpError(400, 'invalid_subscription', 'invalid push subscription');
   await ensureAuxTables(env.DB);
   const now = Date.now();
+  // Which system subscribed: 'hub' (workbench) or 'learn'
+  // (learning site). Unknown/old clients store NULL and get no
+  // push until an updated page re-syncs with its site tag.
+  const site = body.site === 'hub' || body.site === 'learn' ? body.site : null;
   await env.DB.prepare(
-    `INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO push_subscriptions (id, user_id, endpoint, keys_json, site, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id,
-       keys_json = excluded.keys_json, updated_at = excluded.updated_at`,
-  ).bind(crypto.randomUUID(), user.id, sub.endpoint, JSON.stringify(sub.keys), now, now).run();
-  return json({ ok: true, subscribed: true }, 200, req);
+       keys_json = excluded.keys_json, site = excluded.site,
+       updated_at = excluded.updated_at`,
+  ).bind(crypto.randomUUID(), user.id, sub.endpoint, JSON.stringify(sub.keys), site, now, now).run();
+  return json({ ok: true, subscribed: true, site }, 200, req);
 }
 
 async function handlePushUnsubscribe(req, env, user) {
@@ -1253,12 +1275,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Send a test push to the caller's own devices so they can confirm
 // the phone actually receives it after enabling notifications.
 async function handlePushTest(req, env, user) {
+  const body = await readJson(req).catch(() => ({}));
+  const site = body && body.site === 'learn' ? 'learn' : 'hub';
   const sent = await pushToUser(env.DB, user.id, {
-    title: 'ZPTB',
+    title: site === 'learn' ? 'ZPTB 学习 Learning' : 'ZPTB',
     body: '推送通知测试成功 Test notification — you will receive ZPTB alerts here.',
-    url: pushUrlForLink(null),
+    url: pushUrlForLink(site === 'learn' ? 'learn' : null),
     tag: 'zptb-test',
-  });
+  }, site);
   return json({ ok: true, sent }, 200, req);
 }
 
@@ -1281,6 +1305,18 @@ function tableLink(table) {
   if (table === 'purchase_orders') return 'procurement';
   if (table === 'bulk_orders' || table === 'customers') return 'bulk';
   return 'warehouse';
+}
+
+// Which system a notification belongs to: learning types/links go
+// to the learning site, everything else to the workbench system.
+function notificationSite(type, link) {
+  return type === 'learn_deadline' || link === 'learn' ? 'learn' : 'hub';
+}
+// SQL fragment matching one system's notifications (bell scoping).
+function notificationSiteSql(site) {
+  return site === 'learn'
+    ? "(type = 'learn_deadline' OR link = 'learn')"
+    : "NOT (type = 'learn_deadline' OR link = 'learn')";
 }
 
 // Best-effort: never throws, so a notification failure can never fail
@@ -1316,12 +1352,16 @@ async function notifyUser(db, { userId, type, title, body, link, tableName = nul
     // v23: also pop it on the user's subscribed phones. Best-effort
     // (pushToUser never throws) and after the bell row exists, so a
     // push problem can never lose the notification itself.
+    // Separate systems: learning notifications only push to
+    // learning-site subscriptions, everything else only to
+    // workbench subscriptions.
+    const site = notificationSite(type, link);
     await pushToUser(db, userId, {
-      title: 'ZPTB',
+      title: site === 'learn' ? 'ZPTB 学习 Learning' : 'ZPTB',
       body: body ? `${title}\n${body}` : title,
       url: pushUrlForLink(link),
       tag: `zptb-${type || 'notice'}`,
-    });
+    }, site);
   }
   return true;
 }
@@ -5252,13 +5292,19 @@ async function handleListNotifications(req, env, user) {
   limit = Math.min(100, Math.max(1, limit));
   let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
   if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  // ?site=hub|learn scopes the bell to one system (workbench
+  // sites pass hub, learning site passes learn). No site = all
+  // (old clients).
+  const siteParam = url.searchParams.get('site');
+  const siteSql = siteParam === 'hub' || siteParam === 'learn'
+    ? ` AND ${notificationSiteSql(siteParam)}` : '';
   const res = await env.DB.prepare(
-    'SELECT id, type, title, body, link, created_at, read_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+    `SELECT id, type, title, body, link, created_at, read_at FROM notifications WHERE user_id = ?${siteSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
   )
     .bind(user.id, limit, offset)
     .all();
   const unreadRow = await env.DB.prepare(
-    'SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL',
+    `SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL${siteSql}`,
   )
     .bind(user.id)
     .first();
@@ -5281,8 +5327,12 @@ async function handleMarkNotificationsRead(req, env, user) {
   const now = Date.now();
   let result;
   if (body.all === true) {
+    // {all:true, site:'hub'|'learn'} only clears that system's
+    // bell; no site clears everything (old clients).
+    const siteSql = body.site === 'hub' || body.site === 'learn'
+      ? ` AND ${notificationSiteSql(body.site)}` : '';
     result = await env.DB.prepare(
-      'UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL',
+      `UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL${siteSql}`,
     )
       .bind(now, user.id)
       .run();

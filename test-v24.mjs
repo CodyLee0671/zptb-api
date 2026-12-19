@@ -161,7 +161,7 @@ check('other user unaffected', r.data.preferences.approval === true);
 // payment/order flows is heavy; use learn deadline? Simplest: subscribe Cody, turn off approval,
 // then A submits delete request (notifies admin Cody) -> bell yes, push no.
 const subCody = await makeSubscription('https://push.example/cody');
-await call('/api/push/subscribe', { method: 'POST', token: tCody, body: { subscription: subCody } });
+await call('/api/push/subscribe', { method: 'POST', token: tCody, body: { subscription: subCody, site: 'hub' } });
 await call('/api/push/preferences', { method: 'POST', token: tCody, body: { preferences: { approval: false } } });
 pushCalls.length = 0;
 // seed a warehouse record then request deletion as clerkA

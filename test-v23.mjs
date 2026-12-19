@@ -221,11 +221,11 @@ check('subscribe non-https endpoint 400', r.status === 400);
 r = await call('/api/push/subscribe', { method: 'POST', token: tB,
   body: { subscription: { endpoint: 'https://push.example/x', keys: { p256dh: 'AA', auth: 'AA' } } } });
 check('subscribe bad keys 400', r.status === 400);
-r = await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json } });
+r = await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json, site: 'hub' } });
 check('subscribe ok', r.status === 200 && r.data.subscribed === true, JSON.stringify(r.data));
 let row = sqlite.prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?').get(subB.json.endpoint);
 check('subscription row owned by clerkB', row && row.user_id === clerkB.id);
-r = await call('/api/push/subscribe', { method: 'POST', token: tA, body: { subscription: subB.json } });
+r = await call('/api/push/subscribe', { method: 'POST', token: tA, body: { subscription: subB.json, site: 'hub' } });
 row = sqlite.prepare('SELECT * FROM push_subscriptions WHERE endpoint = ?').get(subB.json.endpoint);
 check('same endpoint re-subscribed moves to clerkA', r.status === 200 && row.user_id === clerkA.id);
 check('still one row for the endpoint',
@@ -234,7 +234,7 @@ r = await call('/api/push/unsubscribe', { method: 'POST', token: tB, body: { end
 check('unsubscribe by non-owner removes nothing', r.status === 200 && r.data.removed === 0);
 r = await call('/api/push/unsubscribe', { method: 'POST', token: tA, body: { endpoint: subB.json.endpoint } });
 check('unsubscribe by owner removes row', r.status === 200 && r.data.removed === 1);
-await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json } });
+await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json, site: 'hub' } });
 
 console.log('== 3. sending: headers, vapid jwt, encryption ==');
 pushCalls.length = 0;
@@ -266,7 +266,7 @@ check('payload decrypts to ZPTB test notice',
 
 console.log('== 4. notification creation triggers push ==');
 const subAdmin = await makeSubscription('https://push.example/sub-admin');
-await call('/api/push/subscribe', { method: 'POST', token: tCody, body: { subscription: subAdmin.json } });
+await call('/api/push/subscribe', { method: 'POST', token: tCody, body: { subscription: subAdmin.json, site: 'hub' } });
 sqlite.prepare('INSERT INTO suit_orders (id, data, updated_at, deleted, updated_by) VALUES (?, ?, ?, 0, ?)')
   .run('suit-push-1', JSON.stringify({ customer_name: 'Push Test' }), Date.now(), clerkB.id);
 pushCalls.length = 0;
@@ -287,7 +287,7 @@ r = await call('/api/push/test', { method: 'POST', token: tB, body: {} });
 check('410 endpoint: sent 0', r.status === 200 && r.data.sent === 0);
 check('410 endpoint subscription cleaned up',
   !sqlite.prepare('SELECT id FROM push_subscriptions WHERE endpoint = ?').get(subB.json.endpoint));
-await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json } });
+await call('/api/push/subscribe', { method: 'POST', token: tB, body: { subscription: subB.json, site: 'hub' } });
 pushStatusByEndpoint.set(subB.json.endpoint, 500);
 r = await call('/api/push/test', { method: 'POST', token: tB, body: {} });
 check('500 endpoint: sent 0 but subscription kept',
