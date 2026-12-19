@@ -7292,6 +7292,45 @@ detail: `site=${site} qlen=${question.length} facts=${facts? 'yes': 'no'} lang=$
 return json({ reply: reply.trim()}, 200, req);
 }
 
+
+// ---------- PDA app self-update (public, fixed keys only) ----------
+// The PDA shell checks /api/pda/version.json on launch and downloads
+// /api/pda/ZPTB-PDA.apk when a newer versionCode is published. Both
+// files live in R2 under pda/ (uploaded with the release; see
+// android-pda/upload-update.py). These two routes are deliberately
+// unauthenticated — the shell must check before anyone logs in, and
+// the APK/version info are not secret — but they serve ONLY these two
+// fixed keys, never an arbitrary R2 path.
+const PDA_UPDATE_FILES = {
+  '/api/pda/version.json': {
+    key: 'pda/version.json',
+    contentType: 'application/json',
+    disposition: 'inline',
+  },
+  '/api/pda/ZPTB-PDA.apk': {
+    key: 'pda/ZPTB-PDA.apk',
+    contentType: 'application/vnd.android.package-archive',
+    disposition: 'attachment; filename="ZPTB-PDA.apk"',
+  },
+};
+
+async function handlePdaUpdateFile(req, env, path) {
+  const spec = PDA_UPDATE_FILES[path];
+  const obj = await env.PHOTOS.get(spec.key);
+  if (!obj) throw new HttpError(404, 'not_found', 'update file not published yet');
+  const headers = {
+    'Content-Type': spec.contentType,
+    'Content-Disposition': spec.disposition,
+    'X-Content-Type-Options': 'nosniff',
+    // Always revalidate: a stale version.json would hide new releases.
+    'Cache-Control': 'no-cache',
+    ...corsHeaders(req),
+  };
+  if (obj.size != null) headers['Content-Length'] = String(obj.size);
+  if (obj.httpEtag) headers.ETag = obj.httpEtag;
+  return new Response(req.method === 'HEAD' ? null : obj.body, { status: 200, headers });
+}
+
 // ---------- router ----------
 
 export default {
@@ -7307,6 +7346,11 @@ export default {
 
       if (path === '/api/health' && method === 'GET') {
         return json({ ok: true }, 200, request);
+      }
+      // PDA shell self-update: two fixed public files (see
+      // handlePdaUpdateFile). Before authenticate() on purpose.
+      if ((method === 'GET' || method === 'HEAD') && PDA_UPDATE_FILES[path]) {
+        return await handlePdaUpdateFile(request, env, path);
       }
       if (path === '/api/auth/login' && method === 'POST') {
         return await handleLogin(request, env);
