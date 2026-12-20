@@ -674,6 +674,12 @@ async function ensureAuxTables(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS notification_prefs (
       user_id TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}',
       updated_at INTEGER NOT NULL)`),
+    // v32 what's-new announcement popup: one row per account+site+
+    // version once confirmed, so it shows once even across devices.
+    db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
+      user_id TEXT NOT NULL, site TEXT NOT NULL, version TEXT NOT NULL,
+      seen_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, site, version))`),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -1270,6 +1276,84 @@ async function handlePostNotificationPrefs(req, env, user) {
      ON CONFLICT(user_id) DO UPDATE SET prefs_json = excluded.prefs_json, updated_at = excluded.updated_at`,
   ).bind(user.id, JSON.stringify(prefs), Date.now()).run();
   return json({ ok: true, preferences: prefs }, 200, req);
+}
+
+// ---------- what's-new announcement popup (v32) ----------
+// Shown once per account on the Workbench ('hub') and Learning
+// ('learn') home pages only — the other sites are opened from the
+// Workbench, so they never pop this. To publish a new update:
+// Content and versions are separate per site: 'learn' only ever
+// announces Learning-site updates; 'hub' announces everything
+// else (bulk, suit, warehouse, procurement, FSA, PDA). To publish
+// a new update: bump that site's `version` (keep the hub-/learn-
+// prefix) and edit its title/items; everyone who
+// has not confirmed the new version sees it once, in English and
+// Chinese, and confirming records it server-side per account.
+const ANNOUNCEMENTS = {
+  hub: {
+    version: 'hub-2026-12-20',
+    title_en: "What's New",
+    title_zh: '新功能更新',
+    items: [
+      {
+        en: 'The Workbench, Bulk Orders, Custom Tailoring, Warehouse, Procurement and FSA now share one look: same entry cards, icons and navy/gold colours, and the Upload to Server card is at the top of every site.',
+        zh: '工作台、大货、西装、仓储、采购、FSA统一新版面：入口卡、图标、藏青金黄配色都一样，上传服务器都在最上面。',
+      },
+      {
+        en: 'Work alerts (approvals, low stock, purchase orders) now only notify in the Workbench. Please open the Workbench once so notifications line up again — no need to re-enable them.',
+        zh: '工作通知（审批、低库存、采购单）现在只在工作台提醒。请把工作台打开登录一次，通知就重新对上，不用重新开启。',
+      },
+      {
+        en: 'Clerk B can now view purchase orders, receive purchase-order alerts, and pull purchase orders when checking China goods in Warehouse (view only).',
+        zh: '文员B现在能查看采购单、收采购单提醒，仓储查货时能拉到采购单（只查看）。',
+      },
+      {
+        en: 'PDA scanner: Scan In / Scan Out / Scan Check are in one row, with Printer Settings for the label printer. The PDA app now updates itself.',
+        zh: '巴枪：扫码入库、出库、查货一排，新增打印机设置连标签打印机，巴枪软件会自动更新。',
+      },
+    ],
+  },
+  learn: {
+    version: 'learn-2026-12-20',
+    title_en: "What's New",
+    title_zh: '新功能更新',
+    items: [
+      {
+        en: 'The Learning site has a new unified look: same entry cards, icons and navy/gold colours throughout.',
+        zh: '学习网站换了统一新版面：入口卡、图标、藏青金黄配色全站一致。',
+      },
+      {
+        en: 'Learning reminders now only notify here on the Learning site. Please open the Learning site once so notifications line up again — no need to re-enable them.',
+        zh: '学习提醒现在只在学习网站通知。请把学习网站打开登录一次，通知就重新对上，不用重新开启。',
+      },
+    ],
+  },
+};
+function announcementSite(value) {
+  return value === 'hub' || value === 'learn' ? value : null;
+}
+async function handleGetAnnouncement(req, env, user) {
+  const site = announcementSite(new URL(req.url).searchParams.get('site'));
+  if (!site) throw new HttpError(400, 'invalid_site');
+  const ann = ANNOUNCEMENTS[site];
+  await ensureAuxTables(env.DB);
+  const row = await env.DB.prepare(
+    'SELECT version FROM announcement_seen WHERE user_id = ? AND site = ? AND version = ?',
+  ).bind(user.id, site, ann.version).first();
+  return json({ ok: true, user_id: user.id, announcement: row ? null : { site, ...ann } }, 200, req);
+}
+async function handleAckAnnouncement(req, env, user) {
+  const body = await readJson(req);
+  const site = announcementSite(body.site);
+  if (!site) throw new HttpError(400, 'invalid_site');
+  const version = String(body.version || '').trim();
+  if (!version || version.length > 64) throw new HttpError(400, 'invalid_version');
+  await ensureAuxTables(env.DB);
+  await env.DB.prepare(
+    `INSERT INTO announcement_seen (user_id, site, version, seen_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, site, version) DO NOTHING`,
+  ).bind(user.id, site, version, Date.now()).run();
+  return json({ ok: true, site, version }, 200, req);
 }
 
 // Send a test push to the caller's own devices so they can confirm
@@ -7584,6 +7668,12 @@ export default {
       }
       if (path === '/api/push/test' && method === 'POST') {
         return await handlePushTest(request, env, user);
+      }
+      if (path === '/api/announcements' && method === 'GET') {
+        return await handleGetAnnouncement(request, env, user);
+      }
+      if (path === '/api/announcements/ack' && method === 'POST') {
+        return await handleAckAnnouncement(request, env, user);
       }
       if (path === '/api/settings' && method === 'GET') {
         return await handleGetSettings(request, env, user);
