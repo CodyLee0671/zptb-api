@@ -1291,7 +1291,7 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-20',
+    version: 'hub-2026-12-21',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
@@ -1308,8 +1308,12 @@ const ANNOUNCEMENTS = {
         zh: '文员B现在能查看采购单、收采购单提醒，仓储查货时能拉到采购单（只查看）。',
       },
       {
-        en: 'PDA scanner: Scan In / Scan Out / Scan Check are in one row, with Printer Settings for the label printer. The PDA app now updates itself.',
-        zh: '巴枪：扫码入库、出库、查货一排，新增打印机设置连标签打印机，巴枪软件会自动更新。',
+        en: 'PDA scanner head now scans straight into the page — no need to tap the input box first. Open the PDA app and let it update to the latest version.',
+        zh: '巴枪扫码头现在扫码直达页面，不用先点输入框。打开巴枪软件，让它自动更新到最新版。',
+      },
+      {
+        en: 'The scan pages are simpler: a status bar shows the scanner head is connected, with short prompts like Scan Person Code, Scan Book Code and Scan Bag Code.',
+        zh: '扫码页更简洁：状态条显示扫码头已连接，提示简短，如扫取货人码、扫册子码、扫袋子码。',
       },
     ],
   },
