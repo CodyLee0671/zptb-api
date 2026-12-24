@@ -7,7 +7,7 @@
 // delete approval, surveys (low score, unreachable, duplicate,
 // NPS formula per factory incl. foreign_trade), export gating and
 // filters, amount masking in bootstrap, crm/factory file sites,
-// and the hub-2026-12-24-clear announcement.
+// and the hub-2026-12-24-clear-fix announcement.
 // Runs the real Worker against in-memory SQLite + stub R2.
 // Usage: node test-v33.mjs   (exit 0 = all pass)
 
@@ -915,9 +915,9 @@ check('factory file download denied without view', r.status === 403, `${r.status
 
 console.log('== announcement ==');
 r = await call('/api/announcements?site=hub', { token: tB });
-check('hub announcement hub-2026-12-24-clear bilingual',
+check('hub announcement hub-2026-12-24-clear-fix bilingual',
   r.status === 200 && r.data.announcement &&
-  r.data.announcement.version === 'hub-2026-12-24-clear' &&
+  r.data.announcement.version === 'hub-2026-12-24-clear-fix' &&
   r.data.announcement.items.length >= 4 &&
   r.data.announcement.items.every((i) => i.en && i.zh),
   JSON.stringify(r.data.announcement && r.data.announcement.version));

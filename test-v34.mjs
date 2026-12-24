@@ -10,7 +10,7 @@
 // approval again with the same decision succeeds idempotently
 // while the opposite decision 409s (no self-approval kept),
 // POST /api/files with a client_id returns the same key on
-// re-upload, and the hub-2026-12-24-clear announcement.
+// re-upload, and the hub-2026-12-24-clear-fix announcement.
 // Runs the real Worker against in-memory SQLite + stub R2.
 // Usage: node test-v34.mjs   (exit 0 = all pass)
 
@@ -627,8 +627,8 @@ r = await call('/api/announcements?site=hub', { token: tB });
 {
   const ann = r.data.announcement;
   const text = JSON.stringify(ann && ann.items);
-  check('hub announcement hub-2026-12-24-clear bilingual offline wording',
-    r.status === 200 && ann && ann.version === 'hub-2026-12-24-clear' &&
+  check('hub announcement hub-2026-12-24-clear-fix bilingual offline wording',
+    r.status === 200 && ann && ann.version === 'hub-2026-12-24-clear-fix' &&
     ann.items.length >= 4 && ann.items.every((i) => i.en && i.zh) &&
     /Upload to server/.test(text) && /一键上传服务器/.test(text) &&
     /Refresh \/ Pull/.test(text) && /刷新拉取/.test(text) &&

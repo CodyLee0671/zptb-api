@@ -1379,10 +1379,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-clear',
+    version: 'hub-2026-12-24-clear-fix',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Fixed: after an admin clears data in the Hub, the Orders / Customers pages now pull the latest server data as soon as they open, so cleared customers and orders no longer linger from the on-device cache. Old pending uploads from before a clear are dropped instead of reviving cleared data. If you still see old entries, tap Refresh / Pull once.',
+        zh: '已修复：管理员在工作台清空数据后，订单/客户页面一打开就会拉服务器最新数据，已清空的客户和订单不会再留在本机缓存里显示。清空前的旧待上传会被丢掉，不会把已清空的数据传回来复活。如果还看到旧数据，点一次「刷新拉取」。',
+      },
       {
         en: 'Settings > Data > Clear Data now has more choices: clear Hardware orders, Furniture orders, Customers, Surveys / NPS, FSA deductions, Approvals or Notifications on their own. Each asks twice and says what is kept — accounts, style/product libraries, FSA employee list, settings and learning records are never cleared. Phones drop the cleared on-device copies and old pending uploads on the next Refresh / Pull.',
         zh: '设置→数据→一键清空多了几个选项：可单独清空五金厂订单、家具厂订单、客户管理、满意度/NPS、FSA扣分、审批记录、通知。每个都两次确认并写清保留什么——账号、款式库/产品库、FSA员工名单、设置和学习记录永远不清。手机下次刷新拉取后，本机旧数据和旧待上传队列会一起清掉，不会复活。',
@@ -2703,6 +2707,15 @@ async function handlePush(req, env, user) {
   const activeChanges = [];
   const skippedDeleted = [];
   const simulated = new Map(); // table:id -> row as this push leaves it
+  // Clear guard: a record created on a device before an admin clear
+  // of its module must not revive cleared data when finally uploaded
+  // (it may never have reached the server, so no tombstone exists).
+  const clearEpochs = await readClearEpochs(env.DB);
+  const TABLE_CLEAR_SCOPE = {
+    bulk_orders: 'bulk', customers: 'bulk', suit_orders: 'suit',
+    warehouse_sessions: 'warehouse', warehouse_checks: 'warehouse',
+    purchase_orders: 'procurement',
+  };
   for (const c of changes) {
     const key = c.table + ':' + c.id;
     const existing = simulated.has(key) ? simulated.get(key) : existingByTable[c.table].get(c.id);
@@ -2710,6 +2723,15 @@ async function handlePush(req, env, user) {
     if (existing && existing.deleted === 1 && !isDelete) {
       skippedDeleted.push({ table: c.table, id: c.id });
       continue;
+    }
+    if (!isDelete && !existing) {
+      const epoch = clearEpochs[TABLE_CLEAR_SCOPE[c.table]] || 0;
+      const dataObj = parseDataObject(c.data);
+      const born = Number(dataObj?.created_at) || 0;
+      if (epoch && born && born <= epoch) {
+        skippedDeleted.push({ table: c.table, id: c.id });
+        continue;
+      }
     }
     // Optimistic lock: clients that send the updated_at they based
     // their edit on get a clear 409 instead of silently overwriting
@@ -4858,7 +4880,22 @@ async function existingEntityByClientId(db, table, id) {
   data.id = row.id;
   return data;
 }
+async function guardNotCleared(db, scope, entity, table) {
+  const born = Number(entity?.created_at) || 0;
+  if (!born || !entity?.id) return;
+  // A live row stays editable even if a skewed device clock stamped
+  // created_at before the epoch; only absent/tombstoned rows block.
+  try {
+    const row = await db.prepare(`SELECT deleted FROM ${table} WHERE id = ?`).bind(entity.id).first();
+    if (row && row.deleted !== 1) return;
+  } catch { /* table may not exist yet */ }
+  const epochs = await readClearEpochs(db);
+  if (epochs[scope] && born <= epochs[scope]) {
+    throw new HttpError(410, 'cleared', '管理员已清空这批数据，清空前的旧记录不能再上传。This data was cleared by an admin — pre-clear records cannot be uploaded again.');
+  }
+}
 async function saveCrmCustomer(db, customer, user) {
+  await guardNotCleared(db, 'customers', customer, 'crm_customers');
   customer.updated_at = Date.now();
   await db
     .prepare(
@@ -4887,6 +4924,7 @@ deleted = 0, updated_by = excluded.updated_by`,
   return product;
 }
 async function saveFactoryOrder(db, order, user) {
+  await guardNotCleared(db, order.factory, order, 'factory_orders');
   order.updated_at = Date.now();
   await db
     .prepare(
@@ -4909,6 +4947,7 @@ updated_by = excluded.updated_by`,
   return order;
 }
 async function saveCrmSurvey(db, survey, user) {
+  await guardNotCleared(db, 'surveys', survey, 'crm_surveys');
   survey.updated_at = Date.now();
   await db
     .prepare(
@@ -7149,14 +7188,9 @@ async function handleAdminClear(req, env, user) {
     has[t] = await optional(t);
   }
   const rowsOf = async (table, where = '', binds = []) => {
-    if (!has[table] && !tables.includes(table)) {
-      // Legacy sync tables always exist in schema.sql; still guard.
-      try {
-        const r = await env.DB.prepare(`SELECT * FROM ${table} ${where}`).bind(...binds).all();
-        return r.results || [];
-      } catch { return []; }
-    }
-    if (!has[table]) return [];
+    // Legacy sync tables are not in the `has` probe list; querying
+    // them must still work or clear counts report 0 for rows that
+    // were really tombstoned. Missing table -> empty, never fail.
     try {
       const r = await env.DB.prepare(`SELECT * FROM ${table} ${where}`).bind(...binds).all();
       return r.results || [];

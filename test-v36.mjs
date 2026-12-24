@@ -335,7 +335,7 @@ check('bootstrap clear_epochs cover all scopes',r.status===200 &&
     .every(k=>Number(r.data.clear_epochs[k])>0),JSON.stringify(r.data.clear_epochs));
 check('bootstrap empty after all',r.data.customers.length===0 && r.data.orders.length===0 && r.data.surveys.length===0 && r.data.products.length===1);
 r=await call('/api/announcements?site=hub',{token:tCody});
-check('announcement is clear version',r.status===200 && (!r.data.announcement || r.data.announcement.version==='hub-2026-12-24-clear'),JSON.stringify(r.data.announcement&&r.data.announcement.version));
+check('announcement is clear version',r.status===200 && (!r.data.announcement || r.data.announcement.version==='hub-2026-12-24-clear-fix'),JSON.stringify(r.data.announcement&&r.data.announcement.version));
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed?1:0);
