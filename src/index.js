@@ -1379,10 +1379,18 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-offline',
+    version: 'hub-2026-12-24-options',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Hardware and Furniture order fields (category, material, colour, surface treatment, board, fabric, unit) are now dropdowns with a Custom choice for typing your own. Admins can add or remove options in Hub Settings > Master Data, grouped by Garment / Hardware / Furniture factory; tap Refresh / Pull on the Orders page to get the latest options, which are then kept on the device for offline ordering.',
+        zh: '五金、家具下单的类别、材质、颜色、表面处理、板材、面料、单位现在可以下拉选择，也可以选「自定义」自己填。选项在工作台设置→基础资料里按制衣厂/五金厂/家具厂添加或删除；订单页点「刷新拉取」就能拿到最新选项，之后没网也能用本机存的选项下单。',
+      },
+      {
+        en: 'The Upload button text no longer gets cut off on phones, and Settings is regrouped: Accounts, Master Data, FSA, Learning, Notifications, Data, Version last.',
+        zh: '手机上「一键上传服务器」按钮文字不再被切掉；设置页重新分组：账号与权限、基础资料、FSA、学习、通知、数据，版本检查在最后。',
+      },
       {
         en: 'Customer Management, Hardware and Furniture now save on this device first: nothing is sent until you tap "Upload to server", and "Refresh / Pull" merges the latest server data back in. No live connection needed — made for slow network in Zambia.',
         zh: '客户管理、五金、家具现在先存本机：填写的内容先保存在这台设备上，点「一键上传服务器」才会传上去；点「刷新拉取」会把服务器最新数据合并下来。赞比亚网络不好也不用实时在线。',
@@ -6349,6 +6357,7 @@ async function handleCrmBootstrap(req, env, user) {
       orders,
       surveys,
       approvals,
+      factory_options: await readFactoryOptions(env.DB),
       stats: {
         factory_nps: factoryNps,
         pending_followups: pendingFollowups,
@@ -6889,6 +6898,120 @@ async function handlePostBulkConfig(req, env, user) {
     detail: updates.map(([f, l]) => `${f}=[${l.length}]`).join(', '),
   });
   return json(await readBulkConfig(env.DB), 200, req);
+}
+
+// ---------- factory dropdown options （五金/家具下单选项） ----------
+// Shared option lists for hardware/furniture order + product fields,
+// edited in hub Settings > Master Data (same bulk.edit gate as the
+// garment sizes/styles/colours), stored as one JSON settings row.
+// Orders bootstrap carries them so the orders site caches them on
+// device and ordering never needs a live connection for options.
+const FACTORY_OPTION_FIELDS = {
+  hardware: ['category', 'material', 'color', 'surface_treatment', 'unit'],
+  furniture: ['category', 'board_material', 'fabric', 'color', 'unit'],
+};
+function optPair(zh, en) { return { zh, en }; }
+const DEFAULT_FACTORY_OPTIONS = {
+  hardware: {
+    category: [optPair('门锁', 'Door Lock'), optPair('合页', 'Hinge'), optPair('把手', 'Handle'), optPair('滑轨', 'Drawer Slide'), optPair('螺丝', 'Screw'), optPair('其他', 'Other')],
+    material: [optPair('铁', 'Iron'), optPair('钢', 'Steel'), optPair('不锈钢', 'Stainless Steel'), optPair('铝合金', 'Aluminium Alloy'), optPair('铜', 'Copper'), optPair('塑料', 'Plastic')],
+    color: [optPair('银色', 'Silver'), optPair('黑色', 'Black'), optPair('金色', 'Gold'), optPair('白色', 'White'), optPair('灰色', 'Grey')],
+    surface_treatment: [optPair('喷漆', 'Spray Paint'), optPair('电镀', 'Electroplated'), optPair('拉丝', 'Brushed'), optPair('抛光', 'Polished'), optPair('镀锌', 'Galvanized')],
+    unit: [optPair('个', 'pcs'), optPair('套', 'set'), optPair('箱', 'box'), optPair('公斤', 'kg'), optPair('米', 'm')],
+  },
+  furniture: {
+    category: [optPair('桌', 'Table'), optPair('椅', 'Chair'), optPair('床', 'Bed'), optPair('柜', 'Cabinet'), optPair('沙发', 'Sofa'), optPair('其他', 'Other')],
+    board_material: [optPair('实木', 'Solid Wood'), optPair('密度板', 'MDF'), optPair('刨花板', 'Particle Board'), optPair('多层板', 'Plywood'), optPair('金属', 'Metal'), optPair('玻璃', 'Glass')],
+    fabric: [optPair('布艺', 'Fabric'), optPair('皮革', 'Leather'), optPair('科技布', 'Tech Fabric'), optPair('无', 'None')],
+    color: [optPair('原木色', 'Natural Wood'), optPair('白色', 'White'), optPair('黑色', 'Black'), optPair('灰色', 'Grey'), optPair('胡桃色', 'Walnut')],
+    unit: [optPair('件', 'pcs'), optPair('套', 'set'), optPair('张', 'piece'), optPair('个', 'pc')],
+  },
+};
+// One option list: array of {zh, en} (plain strings accepted, zh = string).
+// Returns null when malformed; empty array is valid (all options removed).
+function validFactoryOptionList(v) {
+  if (!Array.isArray(v) || v.length > 100) return null;
+  const out = [];
+  const seen = new Set();
+  for (const item of v) {
+    let zh = '', en = '';
+    if (typeof item === 'string') zh = item.trim();
+    else if (item && typeof item === 'object') {
+      zh = String(item.zh == null ? '' : item.zh).trim();
+      en = String(item.en == null ? '' : item.en).trim();
+    } else return null;
+    if (!zh && !en) return null;
+    if (zh.length > 40 || en.length > 40) return null;
+    const key = (zh || en).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ zh: zh || en, en });
+  }
+  return out;
+}
+function mergeFactoryOptions(stored) {
+  const out = {};
+  for (const factory of Object.keys(FACTORY_OPTION_FIELDS)) {
+    out[factory] = {};
+    for (const field of FACTORY_OPTION_FIELDS[factory]) {
+      const list = stored && stored[factory] ? validFactoryOptionList(stored[factory][field]) : null;
+      out[factory][field] = list !== null && stored[factory][field] !== undefined
+        ? list
+        : DEFAULT_FACTORY_OPTIONS[factory][field].map((o) => ({ ...o }));
+    }
+  }
+  return out;
+}
+async function readFactoryOptions(db) {
+  let stored = null;
+  try {
+    const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind('factory_options').first();
+    if (row) stored = JSON.parse(row.value);
+  } catch { /* settings table absent: defaults apply */ }
+  return mergeFactoryOptions(stored);
+}
+async function handleGetFactoryOptions(req, env, user) {
+  const p = user.permissions;
+  if (!factoryPerm(user, 'hardware_view') && !factoryPerm(user, 'furniture_view') &&
+      !factoryPerm(user, 'hardware_create') && !factoryPerm(user, 'furniture_create') &&
+      !hasPerm(p, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission to view factory options');
+  }
+  return json({ factory_options: await readFactoryOptions(env.DB) }, 200, req);
+}
+async function handlePostFactoryOptions(req, env, user) {
+  if (!hasPerm(user.permissions, 'bulk', 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.edit');
+  }
+  const body = await readJson(req);
+  const input = (body && body.factory_options) || body || {};
+  const current = await readFactoryOptions(env.DB);
+  let changed = 0;
+  for (const factory of Object.keys(FACTORY_OPTION_FIELDS)) {
+    if (!input[factory] || typeof input[factory] !== 'object') continue;
+    for (const field of FACTORY_OPTION_FIELDS[factory]) {
+      if (input[factory][field] === undefined) continue;
+      const list = validFactoryOptionList(input[factory][field]);
+      if (list === null) {
+        throw new HttpError(400, 'invalid_request',
+          `invalid ${factory}.${field}: array of {zh, en}, each <= 40 chars, at most 100 items`);
+      }
+      current[factory][field] = list;
+      changed++;
+    }
+  }
+  if (!changed) throw new HttpError(400, 'invalid_request', 'nothing to update');
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).bind('factory_options', JSON.stringify(current), Date.now()).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'factory_options_update',
+    tableName: 'settings', rowId: null,
+    detail: 'factory dropdown options updated',
+  });
+  return json({ factory_options: current }, 200, req);
 }
 
 // ---------- admin: audit log / clear / backup ----------
@@ -9639,6 +9762,12 @@ export default {
       // v33 CRM + hardware/furniture factory orders + NPS surveys.
       // Fixed sub-paths before the :id patterns that could swallow
       // them (different shapes, so order is belt-and-braces).
+      if (path === '/api/factory/options' && method === 'GET') {
+        return await handleGetFactoryOptions(request, env, user);
+      }
+      if (path === '/api/factory/options' && method === 'POST') {
+        return await handlePostFactoryOptions(request, env, user);
+      }
       if (path === '/api/crm/bootstrap' && method === 'GET') {
         return await handleCrmBootstrap(request, env, user);
       }
