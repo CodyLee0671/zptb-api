@@ -1379,10 +1379,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-bigscreen',
+    version: 'hub-2026-12-24-clear',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Settings > Data > Clear Data now has more choices: clear Hardware orders, Furniture orders, Customers, Surveys / NPS, FSA deductions, Approvals or Notifications on their own. Each asks twice and says what is kept — accounts, style/product libraries, FSA employee list, settings and learning records are never cleared. Phones drop the cleared on-device copies and old pending uploads on the next Refresh / Pull.',
+        zh: '设置→数据→一键清空多了几个选项：可单独清空五金厂订单、家具厂订单、客户管理、满意度/NPS、FSA扣分、审批记录、通知。每个都两次确认并写清保留什么——账号、款式库/产品库、FSA员工名单、设置和学习记录永远不清。手机下次刷新拉取后，本机旧数据和旧待上传队列会一起清掉，不会复活。',
+      },
       {
         en: 'The office TV big screen now rotates four separate categories — Garment, Hardware, Furniture and Suit orders — never mixed, each page titled by factory. Hardware and Furniture order forms also have a clear Add Photos / Files button for drawings and sample photos (camera or album, saved on device, sent on Upload).',
         zh: '办公室电视大屏现在按制衣、五金、家具、西装四类分开轮流播放，不混在一起，每页写清哪个厂。五金、家具下单也加了明显的「添加附件图片/文件」按钮，图纸样品照片可拍照或选相册，先存本机点上传才传。',
@@ -1946,7 +1950,7 @@ function collectPhotoKeys(data, out) {
   }
   const walk = (v) => {
     if (typeof v === 'string') {
-      if (v.startsWith('photos/') && !v.includes('..')) out.add(v);
+      if ((v.startsWith('photos/') || v.startsWith('files/')) && !v.includes('..')) out.add(v);
     } else if (Array.isArray(v)) {
       for (const item of v) walk(item);
     } else if (v && typeof v === 'object') {
@@ -2935,7 +2939,7 @@ async function readClearEpochs(db) {
   try {
     const res = await db
       .prepare(
-        "SELECT key, value FROM settings WHERE key IN ('clear_epoch_warehouse', 'clear_epoch_suit', 'clear_epoch_procurement', 'clear_epoch_bulk')",
+        "SELECT key, value FROM settings WHERE key LIKE 'clear_epoch_%'",
       )
       .all();
     for (const r of res.results || []) {
@@ -6366,6 +6370,7 @@ async function handleCrmBootstrap(req, env, user) {
       surveys,
       approvals,
       factory_options: await readFactoryOptions(env.DB),
+      clear_epochs: await readClearEpochs(env.DB),
       stats: {
         factory_nps: factoryNps,
         pending_followups: pendingFollowups,
@@ -7087,134 +7092,336 @@ const ALL_BUSINESS_TABLES = [
   'bulk_orders',
   'customers',
 ];
-
-// Best-effort delete for tables that only exist after a later
-// migration (notifications / edit_requests / codes / ...). Returns
-// the number of rows removed, or null when the table is absent, so
-// the clear response only reports tables that were really purged.
-async function deleteRows(db, sql, params = []) {
-  try {
-    const result = await db.prepare(sql).bind(...params).run();
-    return result && result.meta ? result.meta.changes : 0;
-  } catch {
-    return null;
-  }
-}
+// v36 clear scopes. Legacy scopes tombstone sync tables; the new
+// scopes clear one module at a time:
+//   hardware / furniture — that factory's orders (+ payments inside
+//     the order JSON, attachment refs, linked surveys & approvals);
+//     customers and the product library stay.
+//   customers — CRM customers + all surveys/NPS; factory orders stay
+//     (their customer snapshot fields are inside the order JSON).
+//   surveys — surveys/NPS only; customers and orders stay.
+//   fsa — deduction records only; employee list + standards stay.
+//   approvals — every approval queue (pending + history); the
+//     business data itself stays.
+//   notifications — bell notifications only; push subscriptions stay.
+//   all — everything above plus legacy tables and all notifications.
+// Never cleared by any scope: accounts/permissions, bulk style
+// library, factory product library, FSA employees, master-data
+// options/settings, learning progress/certificates.
+const CLEAR_SCOPES = new Set([
+  'all', 'warehouse', 'suit', 'procurement', 'bulk',
+  'hardware', 'furniture', 'customers', 'surveys', 'fsa',
+  'approvals', 'notifications',
+]);
+const CLEAR_EPOCH_SCOPES = [
+  'warehouse', 'suit', 'procurement', 'bulk', 'hardware', 'furniture',
+  'customers', 'surveys', 'fsa', 'approvals', 'notifications',
+];
+const APPROVAL_TABLES = [
+  'delete_requests', 'edit_requests', 'order_status_requests',
+  'bulk_edit_requests', 'bulk_payment_delete_requests',
+  'factory_approval_requests',
+];
 
 async function handleAdminClear(req, env, user) {
   requireAdmin(user);
   requireAdminPerm(user, 'clear');
   const body = await readJson(req);
   const scope = body.scope;
-  if (scope !== 'all' && scope !== 'warehouse' && scope !== 'suit' && scope !== 'procurement' && scope !== 'bulk') {
+  if (!CLEAR_SCOPES.has(scope)) {
     throw new HttpError(400, 'invalid_request', 'invalid clear scope');
   }
   if (body.confirm !== true) throw new HttpError(400, 'confirm_required', 'clear requires confirm:true');
-  const tables = scope === 'all' ? ALL_BUSINESS_TABLES : CLEAR_SCOPE_TABLES[scope];
+  const isAll = scope === 'all';
+  const tables = isAll ? ALL_BUSINESS_TABLES : (CLEAR_SCOPE_TABLES[scope] || []);
+  const factories = isAll ? ['hardware', 'furniture']
+    : (scope === 'hardware' || scope === 'furniture' ? [scope] : []);
+  const clearCustomers = isAll || scope === 'customers';
+  const clearAllSurveys = isAll || scope === 'customers' || scope === 'surveys';
+  const clearFsa = isAll || scope === 'fsa';
+  const clearApprovals = isAll || scope === 'approvals';
+  const clearAllNotifications = isAll || scope === 'notifications';
   const now = Date.now();
-  const photoKeys = new Set();
+  await ensureAuxTables(env.DB);
+  const optional = async (name) => tableExists(env.DB, name);
+  const has = {};
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles']) {
+    has[t] = await optional(t);
+  }
+  const rowsOf = async (table, where = '', binds = []) => {
+    if (!has[table] && !tables.includes(table)) {
+      // Legacy sync tables always exist in schema.sql; still guard.
+      try {
+        const r = await env.DB.prepare(`SELECT * FROM ${table} ${where}`).bind(...binds).all();
+        return r.results || [];
+      } catch { return []; }
+    }
+    if (!has[table]) return [];
+    try {
+      const r = await env.DB.prepare(`SELECT * FROM ${table} ${where}`).bind(...binds).all();
+      return r.results || [];
+    } catch { return []; }
+  };
+
+  // Candidate attachment keys from everything being cleared, minus
+  // keys still referenced by data that stays (product/style library,
+  // the other factory, kept customers/orders/surveys/deductions).
+  const candidateKeys = new Set();
+  const keptKeys = new Set();
   const newlyTombstoned = {};
   for (const table of tables) {
-    const rowsRes = await env.DB.prepare(`SELECT id, data, deleted FROM ${table}`).all();
+    const rows = await rowsOf(table);
     let fresh = 0;
-    for (const r of rowsRes.results || []) {
-      collectPhotoKeys(r.data, photoKeys);
+    for (const r of rows) {
+      collectPhotoKeys(r.data, candidateKeys);
       if (r.deleted !== 1) fresh += 1;
     }
     newlyTombstoned[table] = fresh;
   }
-  // Optional tables (later migrations) join the batch only when they
-  // exist, so one missing table cannot fail the whole clear.
-  const optional = async (name) => tableExists(env.DB, name);
-  const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects']) {
-    has[t] = await optional(t);
+  for (const table of ALL_BUSINESS_TABLES) {
+    if (tables.includes(table)) continue;
+    for (const r of await rowsOf(table)) {
+      if (r.deleted !== 1) collectPhotoKeys(r.data, keptKeys);
+    }
   }
-  const epochScopes = scope === 'all' ? ['warehouse', 'suit', 'procurement', 'bulk'] : [scope];
+
+  // Factory orders in scope + their linked surveys / approvals.
+  const factoryOrderRows = has.factory_orders ? await rowsOf('factory_orders') : [];
+  const clearedOrderIds = new Set();
+  const clearedOrderNos = [];
+  let factoryOrdersCleared = 0;
+  for (const r of factoryOrderRows) {
+    if (factories.includes(r.factory)) {
+      if (r.deleted !== 1) {
+        factoryOrdersCleared += 1;
+        clearedOrderIds.add(r.id);
+        collectPhotoKeys(r.data, candidateKeys);
+        try {
+          const d = JSON.parse(r.data || '{}');
+          if (d && d.order_no) clearedOrderNos.push(String(d.order_no));
+        } catch { /* ignore */ }
+      }
+    } else if (r.deleted !== 1) {
+      collectPhotoKeys(r.data, keptKeys);
+    }
+  }
+  const surveyRows = has.crm_surveys ? await rowsOf('crm_surveys') : [];
+  const clearedSurveyIds = new Set();
+  let surveysCleared = 0;
+  for (const r of surveyRows) {
+    if (r.deleted === 1) continue;
+    const linked = clearAllSurveys ||
+      factories.includes(r.factory) || factories.includes(r.order_source) ||
+      (r.order_id && clearedOrderIds.has(r.order_id));
+    if (linked) {
+      surveysCleared += 1;
+      clearedSurveyIds.add(r.id);
+      collectPhotoKeys(r.data, candidateKeys);
+    } else {
+      collectPhotoKeys(r.data, keptKeys);
+    }
+  }
+  const customerRows = has.crm_customers ? await rowsOf('crm_customers') : [];
+  let customersCleared = 0;
+  for (const r of customerRows) {
+    if (r.deleted === 1) continue;
+    if (clearCustomers) {
+      customersCleared += 1;
+      collectPhotoKeys(r.data, candidateKeys);
+    } else {
+      collectPhotoKeys(r.data, keptKeys);
+    }
+  }
+  const deductionRows = has.fsa_deductions ? await rowsOf('fsa_deductions') : [];
+  for (const r of deductionRows) {
+    collectPhotoKeys(r.photos, clearFsa ? candidateKeys : keptKeys);
+  }
+  // Libraries always stay: their files are never deleted by a clear.
+  if (has.factory_products) {
+    for (const r of await rowsOf('factory_products')) {
+      if (r.deleted !== 1) collectPhotoKeys(r.data, keptKeys);
+    }
+  }
+  if (has.bulk_styles) {
+    for (const r of await rowsOf('bulk_styles')) {
+      if (r.photo_key) keptKeys.add(r.photo_key);
+      collectPhotoKeys(r.pattern_files, keptKeys);
+    }
+  }
+  // Orphan sweeps for single-owner file sites, still minus kept keys.
+  const orphanSites = [];
+  if (isAll || scope === 'bulk') orphanSites.push('bulk');
+  if (clearCustomers) orphanSites.push('crm');
+  if (clearFsa) orphanSites.push('fsa');
+  if (has.file_objects && orphanSites.length) {
+    const ph = orphanSites.map(() => '?').join(',');
+    for (const r of await rowsOf('file_objects', `WHERE site IN (${ph})`, orphanSites)) {
+      if (r.key) candidateKeys.add(r.key);
+    }
+  }
+  const deleteKeys = [...candidateKeys].filter((k) => !keptKeys.has(k));
+
   const stmts = [];
   const labels = [];
+  const countOverrides = {};
   const add = (label, stmt) => { labels.push(label); stmts.push(stmt); };
+  const addChunkedIn = (label, sqlPrefix, values, extraBinds = []) => {
+    for (let i = 0; i < values.length; i += 80) {
+      const chunk = values.slice(i, i + 80);
+      add(label, env.DB.prepare(
+        `${sqlPrefix} (${chunk.map(() => '?').join(',')})`,
+      ).bind(...extraBinds, ...chunk));
+    }
+  };
   for (const table of tables) {
     add(table, env.DB.prepare(
       `UPDATE ${table} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?`,
     ).bind(now, user.id));
   }
-  if ((scope === 'all' || scope === 'warehouse') && has.low_stock_alerts) {
-    add('low_stock_alerts', env.DB.prepare('DELETE FROM low_stock_alerts'));
+  if (factories.length && has.factory_orders) {
+    const ph = factories.map(() => '?').join(',');
+    add('factory_orders', env.DB.prepare(
+      `UPDATE factory_orders SET data = '{}', deleted = 1, updated_at = ?, updated_by = ? WHERE factory IN (${ph})`,
+    ).bind(now, user.id, ...factories));
+    countOverrides.factory_orders = factoryOrdersCleared;
   }
-  if ((scope === 'all' || scope === 'warehouse') && has.codes) {
-    add('codes', env.DB.prepare('DELETE FROM codes'));
+  if (clearCustomers && has.crm_customers) {
+    add('crm_customers', env.DB.prepare(
+      "UPDATE crm_customers SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?",
+    ).bind(now, user.id));
+    countOverrides.crm_customers = customersCleared;
   }
-  if ((scope === 'all' || scope === 'warehouse' || scope === 'procurement') && has.po_stocked_in) {
-    add('po_stocked_in', env.DB.prepare('DELETE FROM po_stocked_in'));
+  if ((clearAllSurveys || factories.length) && has.crm_surveys) {
+    if (clearAllSurveys) {
+      add('crm_surveys', env.DB.prepare(
+        "UPDATE crm_surveys SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?",
+      ).bind(now, user.id));
+    } else if (clearedSurveyIds.size) {
+      addChunkedIn('crm_surveys',
+        "UPDATE crm_surveys SET data = '{}', deleted = 1, updated_at = ?, updated_by = ? WHERE id IN",
+        [...clearedSurveyIds], [now, user.id]);
+    }
+    countOverrides.crm_surveys = surveysCleared;
   }
-  if (has.delete_requests) {
-    if (scope === 'all') add('delete_requests', env.DB.prepare('DELETE FROM delete_requests'));
-    else {
+  if (clearFsa && has.fsa_deductions) {
+    add('fsa_deductions', env.DB.prepare('DELETE FROM fsa_deductions'));
+  }
+  // Approvals: full clear for approvals/all; linked rows for factory,
+  // customer and survey clears; legacy scope filtering otherwise.
+  if (clearApprovals) {
+    for (const t of APPROVAL_TABLES) {
+      if (has[t]) add(t, env.DB.prepare(`DELETE FROM ${t}`));
+    }
+  } else {
+    if (has.factory_approval_requests && (factories.length || clearedSurveyIds.size)) {
+      if (factories.length) {
+        const ph = factories.map(() => '?').join(',');
+        add('factory_approval_requests', env.DB.prepare(
+          `DELETE FROM factory_approval_requests WHERE factory IN (${ph})`,
+        ).bind(...factories));
+      }
+      if (clearedOrderIds.size) {
+        addChunkedIn('factory_approval_requests',
+          'DELETE FROM factory_approval_requests WHERE order_id IN', [...clearedOrderIds]);
+      }
+      if (clearedSurveyIds.size) {
+        addChunkedIn('factory_approval_requests',
+          'DELETE FROM factory_approval_requests WHERE survey_id IN', [...clearedSurveyIds]);
+      }
+    }
+    if (has.delete_requests && tables.length) {
       const placeholders = tables.map(() => '?').join(',');
       add('delete_requests', env.DB.prepare(
         `DELETE FROM delete_requests WHERE table_name IN (${placeholders})`,
       ).bind(...tables));
     }
+    if (scope === 'warehouse' && has.edit_requests) {
+      add('edit_requests', env.DB.prepare('DELETE FROM edit_requests'));
+    }
+    if (scope === 'bulk') {
+      if (has.order_status_requests) add('order_status_requests', env.DB.prepare('DELETE FROM order_status_requests'));
+      if (has.bulk_edit_requests) add('bulk_edit_requests', env.DB.prepare('DELETE FROM bulk_edit_requests'));
+      if (has.bulk_payment_delete_requests) add('bulk_payment_delete_requests', env.DB.prepare('DELETE FROM bulk_payment_delete_requests'));
+    }
   }
-  if ((scope === 'all' || scope === 'warehouse') && has.edit_requests) {
-    add('edit_requests', env.DB.prepare('DELETE FROM edit_requests'));
+  if ((isAll || scope === 'warehouse') && has.low_stock_alerts) {
+    add('low_stock_alerts', env.DB.prepare('DELETE FROM low_stock_alerts'));
   }
-  if ((scope === 'all' || scope === 'bulk') && has.order_status_requests) {
-    add('order_status_requests', env.DB.prepare('DELETE FROM order_status_requests'));
+  if ((isAll || scope === 'warehouse') && has.codes) {
+    add('codes', env.DB.prepare('DELETE FROM codes'));
   }
-  if ((scope === 'all' || scope === 'bulk') && has.bulk_edit_requests) {
-    add('bulk_edit_requests', env.DB.prepare('DELETE FROM bulk_edit_requests'));
-  }
-  if ((scope === 'all' || scope === 'bulk') && has.bulk_payment_delete_requests) {
-    add('bulk_payment_delete_requests', env.DB.prepare('DELETE FROM bulk_payment_delete_requests'));
-  }
-  // Order attachment files: registry rows go in the batch, the R2
-  // objects are deleted after it (same best-effort pattern as photos).
-  const fileKeys = new Set();
-  if ((scope === 'all' || scope === 'bulk') && has.file_objects) {
-    // Only bulk-order attachments go; FSA evidence and style-library
-    // photos/patterns (site fsa / bulk-style) survive an order clear.
-    const fileRes = await env.DB.prepare("SELECT key FROM file_objects WHERE site = 'bulk'").all();
-    for (const r of fileRes.results || []) if (r.key) fileKeys.add(r.key);
-    add('file_objects', env.DB.prepare("DELETE FROM file_objects WHERE site = 'bulk'"));
+  if ((isAll || scope === 'warehouse' || scope === 'procurement') && has.po_stocked_in) {
+    add('po_stocked_in', env.DB.prepare('DELETE FROM po_stocked_in'));
   }
   if (has.notifications) {
-    await ensureAuxTables(env.DB);
-    const placeholders = tables.map(() => '?').join(',');
-    const legacySql = {
-      all: "type IN ('delete_request', 'delete_decision', 'edit_request', 'edit_decision', 'po_new', 'low_stock', 'order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision')",
-      warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
-      suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
-      procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
-      bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
-    };
-    add('notifications', env.DB.prepare(
-      `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
-    ).bind(...tables));
+    if (clearAllNotifications) {
+      add('notifications', env.DB.prepare('DELETE FROM notifications'));
+    } else if (scope === 'approvals') {
+      add('notifications', env.DB.prepare(
+        "DELETE FROM notifications WHERE type LIKE '%approval%' OR type LIKE '%_request' OR type LIKE '%_decision'",
+      ));
+    } else {
+      const legacySql = {
+        warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
+        suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
+        procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
+        bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
+      };
+      if (legacySql[scope]) {
+        const placeholders = tables.map(() => '?').join(',');
+        add('notifications', env.DB.prepare(
+          `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
+        ).bind(...tables));
+      } else if (scope === 'customers') {
+        add('notifications', env.DB.prepare(
+          "DELETE FROM notifications WHERE table_name IN ('crm_customers', 'crm_surveys') OR type IN ('crm_followup', 'crm_low_nps')",
+        ));
+      } else if (scope === 'surveys') {
+        add('notifications', env.DB.prepare(
+          "DELETE FROM notifications WHERE table_name = 'crm_surveys' OR type IN ('crm_followup', 'crm_low_nps')",
+        ));
+      } else if (scope === 'fsa') {
+        add('notifications', env.DB.prepare(
+          "DELETE FROM notifications WHERE table_name = 'fsa_deductions'",
+        ));
+      } else if (factories.length) {
+        // Factory notifications carry the order number / id in the
+        // body; match those so the other factory's bell stays.
+        const needles = [...clearedOrderIds, ...clearedOrderNos].filter(Boolean);
+        for (let i = 0; i < needles.length; i += 40) {
+          const chunk = needles.slice(i, i + 40);
+          const cond = chunk.map(() => 'instr(body, ?) > 0').join(' OR ');
+          add('notifications', env.DB.prepare(
+            `DELETE FROM notifications WHERE table_name IN ('factory_orders', 'crm_surveys') AND (${cond})`,
+          ).bind(...chunk));
+        }
+      }
+    }
   }
-  if (has.audit_log) {
+  if (has.audit_log && (isAll || CLEAR_SCOPE_TABLES[scope])) {
     const auditSql = {
-      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update', 'clear')",
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers', 'crm_customers', 'factory_orders', 'crm_surveys', 'fsa_deductions', 'factory_approval_requests') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update', 'clear') OR action LIKE 'crm_%' OR action LIKE 'factory_%' OR action IN ('fsa_deduct', 'fsa_deduction_cancel', 'fsa_deduction_uphold')",
       warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
       suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
       procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
       bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
     };
-    add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
+    if (auditSql[scope]) {
+      add('audit_log', env.DB.prepare(`DELETE FROM audit_log WHERE ${auditSql[scope]}`));
+    }
   }
-  if (has.photo_objects && photoKeys.size) {
-    const keys = [...photoKeys];
-    for (let i = 0; i < keys.length; i += 90) {
-      const chunk = keys.slice(i, i + 90);
-      add('photo_objects', env.DB.prepare(
-        `DELETE FROM photo_objects WHERE key IN (${chunk.map(() => '?').join(',')})`,
-      ).bind(...chunk));
+  if (deleteKeys.length) {
+    if (has.file_objects) {
+      addChunkedIn('file_objects', 'DELETE FROM file_objects WHERE key IN', deleteKeys);
+    }
+    if (has.photo_objects) {
+      addChunkedIn('photo_objects', 'DELETE FROM photo_objects WHERE key IN', deleteKeys);
     }
   }
   // Epoch stamps ride in the same batch: if they cannot be written
   // the clear fails loudly instead of reporting success while phones
-  // keep their pre-clear local records.
+  // keep their pre-clear local records and pending uploads.
+  const epochScopes = isAll ? CLEAR_EPOCH_SCOPES : [scope];
   for (const epochScope of epochScopes) {
     add('clear_epoch_' + epochScope, env.DB.prepare(
       'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
@@ -7234,27 +7441,30 @@ async function handleAdminClear(req, env, user) {
   const cleared = {};
   labels.forEach((label, i) => {
     if (label.startsWith('clear_epoch_')) return;
+    if (label in countOverrides) { cleared[label] = countOverrides[label]; return; }
     const changes = results[i]?.meta?.changes || 0;
     if (tables.includes(label)) cleared[label] = newlyTombstoned[label];
     else cleared[label] = (cleared[label] || 0) + changes;
   });
+  for (const k of Object.keys(countOverrides)) {
+    if (!(k in cleared)) cleared[k] = countOverrides[k];
+  }
   const warnings = [];
   let photosDeleted = 0;
-  for (const key of photoKeys) {
-    try { await env.PHOTOS.delete(key); photosDeleted += 1; }
-    catch { warnings.push(`photo delete failed: ${key}`); }
-  }
   let filesDeleted = 0;
-  for (const key of fileKeys) {
-    try { await env.PHOTOS.delete(key); filesDeleted += 1; }
-    catch { warnings.push(`file delete failed: ${key}`); }
+  for (const key of deleteKeys) {
+    try {
+      await env.PHOTOS.delete(key);
+      if (key.startsWith('photos/')) photosDeleted += 1;
+      else filesDeleted += 1;
+    } catch { warnings.push(`file delete failed: ${key}`); }
   }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'clear',
     tableName: null, rowId: null,
     detail: scope + ':' + JSON.stringify(cleared),
   });
-  if (scope === 'all' || scope === 'warehouse' || scope === 'procurement') {
+  if (isAll || scope === 'warehouse' || scope === 'procurement') {
     await evaluateLowStock(env.DB, {});
   }
   return json({ ok: true, scope, cleared_at: now, cleared, photos_deleted: photosDeleted, files_deleted: filesDeleted, warnings }, 200, req);
@@ -8590,10 +8800,13 @@ async function handleFsaBootstrap(req, env, user) {
   const res = await env.DB.prepare(
     'SELECT * FROM fsa_employees WHERE active = 1 ORDER BY emp_no ASC',
   ).all();
+  const clearEpochs = await readClearEpochs(env.DB);
   return json({
     ...config,
     employees: (res.results || []).map(fsaEmployeeOut),
     permissions: user.permissions.fsa,
+    clear_epochs: clearEpochs,
+    clear_epoch_fsa: clearEpochs.fsa || 0,
   }, 200, req);
 }
 
