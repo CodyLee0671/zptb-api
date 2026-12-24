@@ -1379,10 +1379,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-options',
+    version: 'hub-2026-12-24-progress',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Hub home Order Progress now has four boxes — Garment, Hardware, Furniture and Suit undelivered orders — each with its own count, due dates and red/yellow urgency colours. Tap an order to open that factory\'s order lookup. You only see the factories you have permission for.',
+        zh: '工作台首页订单进度现在是四个框：制衣厂、五金厂、家具厂、西装定制未交货订单，每框有数量、交货日期和红黄到期提醒，点订单进对应工厂查订单。只显示你有权限看的工厂。',
+      },
       {
         en: 'Hardware and Furniture order fields (category, material, colour, surface treatment, board, fabric, unit) are now dropdowns with a Custom choice for typing your own. Admins can add or remove options in Hub Settings > Master Data, grouped by Garment / Hardware / Furniture factory; tap Refresh / Pull on the Orders page to get the latest options, which are then kept on the device for offline ordering.',
         zh: '五金、家具下单的类别、材质、颜色、表面处理、板材、面料、单位现在可以下拉选择，也可以选「自定义」自己填。选项在工作台设置→基础资料里按制衣厂/五金厂/家具厂添加或删除；订单页点「刷新拉取」就能拿到最新选项，之后没网也能用本机存的选项下单。',

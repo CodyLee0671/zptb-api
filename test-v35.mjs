@@ -225,8 +225,8 @@ r = await call('/api/announcements?site=hub', { token: tB });
 {
   const ann = r.data.announcement;
   const text = JSON.stringify(ann && ann.items);
-  check('hub announcement hub-2026-12-24-options bilingual',
-    r.status === 200 && ann && ann.version === 'hub-2026-12-24-options' &&
+  check('hub announcement hub-2026-12-24-progress bilingual',
+    r.status === 200 && ann && ann.version === 'hub-2026-12-24-progress' &&
     ann.items.every((i) => i.en && i.zh) &&
     /Custom/.test(text) && /自定义/.test(text) && /基础资料/.test(text) &&
     /一键上传服务器/.test(text) && /刷新拉取/.test(text),
