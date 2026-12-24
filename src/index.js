@@ -1379,10 +1379,18 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24',
+    version: 'hub-2026-12-24-offline',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Customer Management, Hardware and Furniture now save on this device first: nothing is sent until you tap "Upload to server", and "Refresh / Pull" merges the latest server data back in. No live connection needed — made for slow network in Zambia.',
+        zh: '客户管理、五金、家具现在先存本机：填写的内容先保存在这台设备上，点「一键上传服务器」才会传上去；点「刷新拉取」会把服务器最新数据合并下来。赞比亚网络不好也不用实时在线。',
+      },
+      {
+        en: 'Please tap "Upload to server" before clearing browser data or changing device, otherwise entries not yet uploaded on this device will be lost.',
+        zh: '没上传前不要清浏览器数据或换设备，不然这台设备上还没传上去的内容会丢。',
+      },
       {
         en: 'Orders now cover all three factories: place garment, hardware and furniture orders from the Orders page, each with its own products, delivery tracking and payments.',
         zh: '下单现在覆盖三个厂：制衣、五金、家具订单都在订单页下，各有产品、交货进度和收款记录。',
@@ -4810,11 +4818,25 @@ async function crmTableList(db, table) {
   }
   return out;
 }
-// A client-supplied id is kept when free (optimistic UI); on a
-// clash the server mints a fresh one instead of overwriting.
-async function freshIdIfTaken(db, table, id) {
-  const row = await db.prepare(`SELECT id FROM ${table} WHERE id =?`).bind(id).first();
-  return row ? crypto.randomUUID() : id;
+// v34 offline-queue idempotency: CRM / hardware / furniture
+// entries are queued on the device and uploaded item by item, so
+// a create whose response was lost is retried with the same
+// client-supplied id. That id is the idempotency key: if a row
+// with it already exists (even soft-deleted — a replay must not
+// resurrect it), the create returns the existing entity as
+// success instead of minting a fresh id and duplicating it.
+// `table` is only ever one of the hardcoded CRM/factory tables.
+function clientSuppliedId(input) {
+  return input && typeof input.id === 'string' && input.id.trim() ? input.id.trim() : null;
+}
+async function existingEntityByClientId(db, table, id) {
+  if (!id) return null;
+  const row = await db.prepare(`SELECT * FROM ${table} WHERE id =?`).bind(id).first();
+  if (!row) return null;
+  const data = parseDataObject(row.data);
+  if (!data) return null;
+  data.id = row.id;
+  return data;
 }
 async function saveCrmCustomer(db, customer, user) {
   customer.updated_at = Date.now();
@@ -4981,13 +5003,25 @@ async function handleCreateCrmCustomer(req, env, user) {
     throw new HttpError(400, 'invalid_request', 'customer must be an object');
   }
   await ensureAuxTables(env.DB);
+  // Idempotent replay (v34): same client id = same queued create,
+  // return the stored customer. It must not trip the duplicate
+  // check against itself; a different id with the same phone /
+  // name / company is still a real duplicate and 409s below.
+  const existingCustomer = await existingEntityByClientId(
+    env.DB,
+    'crm_customers',
+    clientSuppliedId(input),
+  );
+  if (existingCustomer) {
+    return json({ ok: true, customer: existingCustomer, idempotent: true }, 201, req);
+  }
   const customer = prepareCustomer(input, body, user);
-  customer.id = await freshIdIfTaken(env.DB, 'crm_customers', customer.id);
   const force = body.force === true || input.force === true;
   if (!force) {
     const duplicates = findDuplicateCustomers(
       await crmTableList(env.DB, 'crm_customers'),
       customer,
+      customer.id,
     );
     if (duplicates.length) throw duplicateCustomerError(duplicates);
   }
@@ -5129,8 +5163,22 @@ async function handleCreateFactoryProduct(req, env, user) {
     throw new HttpError(400, 'invalid_request', 'product must be an object');
   }
   await ensureAuxTables(env.DB);
+  // Idempotent replay (v34): same client id returns the stored
+  // product; an id already used by the other factory is a clash.
+  if (FACTORY_ORDER_FACTORIES.includes(input.factory)) {
+    const existingProduct = await existingEntityByClientId(
+      env.DB,
+      'factory_products',
+      clientSuppliedId(input),
+    );
+    if (existingProduct) {
+      if (existingProduct.factory !== input.factory) {
+        throw new HttpError(409, 'id_conflict', 'product id already exists for another factory');
+      }
+      return json({ ok: true, product: existingProduct, idempotent: true }, 201, req);
+    }
+  }
   const product = prepareFactoryProduct(input, user);
-  product.id = await freshIdIfTaken(env.DB, 'factory_products', product.id);
   await saveFactoryProduct(env.DB, product, user);
   await logAudit(env.DB, {
     userId: user.id,
@@ -5363,6 +5411,22 @@ async function handleCreateFactoryOrder(req, env, user) {
   }
   requireFactoryPerm(user, `${factory}_create`);
   await ensureAuxTables(env.DB);
+  // Idempotent replay (v34): same client id returns the stored
+  // order untouched — no second order, no re-run deposit payment
+  // or customer side effects. An id already used by the other
+  // factory is a clash (and must not leak that factory's order
+  // to someone who only holds this factory's create permission).
+  const existingOrder = await existingEntityByClientId(
+    env.DB,
+    'factory_orders',
+    clientSuppliedId(input),
+  );
+  if (existingOrder) {
+    if (existingOrder.factory !== factory) {
+      throw new HttpError(409, 'id_conflict', 'order id already exists for another factory');
+    }
+    return json({ ok: true, order: existingOrder, idempotent: true }, 201, req);
+  }
   const customerId = input.customer_id || input.customerId || '';
   if (!customerId) {
     throw new HttpError(400, 'invalid_request', 'order customer_id is required');
@@ -5371,10 +5435,7 @@ async function handleCreateFactoryOrder(req, env, user) {
   if (!customer) throw new HttpError(400, 'invalid_request', 'customer not found');
   const now = Date.now();
   const order = { ...cloneObj(input) };
-  order.id =
-    typeof input.id === 'string' && input.id.trim()
-      ? await freshIdIfTaken(env.DB, 'factory_orders', input.id.trim())
-      : crypto.randomUUID();
+  order.id = clientSuppliedId(input) || crypto.randomUUID();
   order.factory = factory;
   order.customer_id = customerId;
   order.customer_name = order.customer_name || customer.data.name || '';
@@ -5527,13 +5588,29 @@ async function handleAddFactoryPayment(req, env, user, orderId) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new HttpError(400, 'invalid_request', 'payment must be an object');
   }
-  if (!(numOr(input.amount) > 0)) {
-    throw new HttpError(400, 'invalid_request', 'payment amount must be greater than 0');
-  }
   await ensureAuxTables(env.DB);
   const found = await crmTableRow(env.DB, 'factory_orders', orderId);
   if (!found) throw new HttpError(404, 'not_found', 'order not found');
   const order = cloneObj(found.data);
+  // Idempotent replay (v34): the queued payment carries its own
+  // client id; if it is already on the order, return it as-is
+  // instead of adding (and charging) it a second time.
+  const clientPaymentId = clientSuppliedId(input);
+  if (clientPaymentId) {
+    const existingPayment = (Array.isArray(order.payments) ? order.payments : []).find(
+      (p) => p && String(p.id) === clientPaymentId,
+    );
+    if (existingPayment) {
+      return json(
+        { ok: true, order, payment: existingPayment, idempotent: true },
+        201,
+        req,
+      );
+    }
+  }
+  if (!(numOr(input.amount) > 0)) {
+    throw new HttpError(400, 'invalid_request', 'payment amount must be greater than 0');
+  }
   const payment = normalizeFactoryPayment(input, order, user);
   order.payments = [...(Array.isArray(order.payments) ? order.payments : []), payment];
   recomputeFactoryOrder(order, user);
@@ -5549,10 +5626,49 @@ async function handleAddFactoryPayment(req, env, user, orderId) {
   return json({ ok: true, order, payment }, 201, req);
 }
 
+// v34: a queued delete request retried after a lost response
+// must not file a second approval (or re-notify approvers). The
+// first pending request of the same kind for the same order
+// (and, for payment deletes, the same payment) is the answer,
+// whoever filed it.
+async function findPendingFactoryApproval(env, kind, orderId, paymentId = null) {
+  const res = await env.DB.prepare(
+    `SELECT * FROM factory_approval_requests
+WHERE kind =? AND order_id =? AND status = 'pending'
+ORDER BY created_at ASC`,
+  )
+    .bind(kind, orderId)
+    .all();
+  for (const row of res.results || []) {
+    if (paymentId === null) return row;
+    const newData = parseDataObject(row.new_data);
+    if (newData && String(newData.payment_id) === String(paymentId)) return row;
+  }
+  return null;
+}
+
 async function handleFactoryOrderDeleteRequest(req, env, user, orderId) {
   await ensureAuxTables(env.DB);
   const found = await crmTableRow(env.DB, 'factory_orders', orderId);
-  if (!found) throw new HttpError(404, 'not_found', 'order not found');
+  if (!found) {
+    // Already deleted (e.g. an approver's direct delete whose
+    // response was lost, then the queue retried): the desired
+    // end state holds, so answer success instead of 404. A
+    // never-existing order still 404s.
+    const raw = await env.DB.prepare('SELECT * FROM factory_orders WHERE id =?')
+      .bind(orderId)
+      .first();
+    const gone = raw && raw.deleted === 1 ? parseDataObject(raw.data) : null;
+    if (gone && FACTORY_ORDER_FACTORIES.includes(gone.factory)) {
+      requireFactoryPerm(user, `${gone.factory}_edit`);
+      return json(
+        { ok: true, deleted: true, order_id: orderId, idempotent: true },
+        200,
+        req,
+      );
+    }
+    throw new HttpError(404, 'not_found', 'order not found');
+  }
   const order = found.data;
   requireFactoryPerm(user, `${order.factory}_edit`);
   const body = await readJson(req).catch(() => ({}));
@@ -5572,6 +5688,19 @@ async function handleFactoryOrderDeleteRequest(req, env, user, orderId) {
       detail: `${order.factory} ${order.order_no || orderId}`,
     });
     return json({ ok: true, deleted: true, order_id: orderId }, 200, req);
+  }
+  const pending = await findPendingFactoryApproval(env, 'order_delete', order.id);
+  if (pending) {
+    return json(
+      {
+        ok: true,
+        approval_required: true,
+        approval: publicFactoryApproval(pending, user),
+        idempotent: true,
+      },
+      202,
+      req,
+    );
   }
   const approval = await createFactoryApproval(env, user, {
     kind: 'order_delete',
@@ -5618,6 +5747,24 @@ async function handleFactoryPaymentDeleteRequest(req, env, user, orderId, paymen
       detail: `${order.order_no || orderId}: ${payment.amount} ${payment.currency || ''}`,
     });
     return json({ ok: true, deleted: true, order: updated }, 200, req);
+  }
+  const pending = await findPendingFactoryApproval(
+    env,
+    'payment_delete',
+    order.id,
+    paymentId,
+  );
+  if (pending) {
+    return json(
+      {
+        ok: true,
+        approval_required: true,
+        approval: publicFactoryApproval(pending, user),
+        idempotent: true,
+      },
+      202,
+      req,
+    );
   }
   const approval = await createFactoryApproval(env, user, {
     kind: 'payment_delete',
@@ -5785,8 +5932,18 @@ async function handleCreateCrmSurvey(req, env, user) {
     throw new HttpError(400, 'invalid_request', 'survey must be an object');
   }
   await ensureAuxTables(env.DB);
+  // Idempotent replay (v34): same client id returns the stored
+  // survey instead of tripping duplicate_survey against itself
+  // (a different id for an already-surveyed order still 409s).
+  const existingSurvey = await existingEntityByClientId(
+    env.DB,
+    'crm_surveys',
+    clientSuppliedId(input),
+  );
+  if (existingSurvey) {
+    return json({ ok: true, survey: existingSurvey, idempotent: true }, 201, req);
+  }
   const survey = prepareSurvey(input, user);
-  survey.id = await freshIdIfTaken(env.DB, 'crm_surveys', survey.id);
   if (survey.order_id) {
     const existing = (await crmTableList(env.DB, 'crm_surveys')).find(
       (s) =>
@@ -5981,9 +6138,40 @@ async function handleDecideFactoryApproval(req, env, user, approvalId) {
   const approveKey = FACTORY_APPROVAL_KINDS[row.kind];
   if (!approveKey) throw new HttpError(400, 'invalid_request', 'unknown approval kind');
   requireApprove(user, approveKey);
-  if (row.status !== 'pending') throw new HttpError(400, 'not_pending');
+  // No self-approval, checked before the idempotent replay
+  // below: the applicant never gets a success out of decide,
+  // even after someone else has decided their request.
   if (row.requested_by === user.id && user.role !== 'admin') {
     throw new HttpError(403, 'forbidden', 'you cannot decide your own approval request');
+  }
+  if (row.status !== 'pending') {
+    // v34 idempotent decide: a queued decision retried after a
+    // lost response succeeds again if it is the decision already
+    // recorded (effects are NOT re-applied); the opposite
+    // decision is a real conflict.
+    const decided = approve ? 'approved' : 'rejected';
+    if (row.status !== decided) {
+      const err = new HttpError(
+        409,
+        'already_decided',
+        `approval already ${row.status}`,
+      );
+      err.extra = { approval: publicFactoryApproval(row, user) };
+      throw err;
+    }
+    const out = {
+      ok: true,
+      approval: publicFactoryApproval(row, user),
+      idempotent: true,
+    };
+    if (approve && (row.kind === 'order_edit' || row.kind === 'payment_delete')) {
+      const found = await crmTableRow(env.DB, 'factory_orders', row.order_id);
+      if (found) out.order = found.data;
+    } else if (approve && row.kind === 'survey_edit') {
+      const found = await crmTableRow(env.DB, 'crm_surveys', row.survey_id);
+      if (found) out.survey = found.data;
+    }
+    return json(out, 200, req);
   }
   let order = null;
   let survey = null;
@@ -6235,6 +6423,19 @@ async function handleFileUpload(req, env, user) {
   } else if (!hasPerm(user.permissions, 'bulk', 'create') && !hasPerm(user.permissions, 'bulk', 'edit')) {
     throw new HttpError(403, 'forbidden', 'missing permission bulk.create or bulk.edit');
   }
+  // v34 offline-queue idempotency: a queued upload carries a
+  // client_id; the same user re-uploading the same client_id
+  // (lost response, queue retry) gets the original key back
+  // instead of storing another copy. All name/type/size checks
+  // below still run first, so limits are unchanged.
+  const rawClientId = body.client_id !== undefined ? body.client_id : body.clientId;
+  let clientId = null;
+  if (rawClientId !== undefined && rawClientId !== null && rawClientId !== '') {
+    if (typeof rawClientId !== 'string' || rawClientId.trim().length > 128) {
+      throw new HttpError(400, 'invalid_request', 'invalid client_id');
+    }
+    clientId = rawClientId.trim();
+  }
   const name = typeof body.name === 'string' ? sanitizeFileName(body.name) : '';
   if (!name || name === '.' || name === '..') {
     throw new HttpError(400, 'invalid_request', 'invalid file name');
@@ -6272,13 +6473,73 @@ async function handleFileUpload(req, env, user) {
   if (body.size !== undefined && Number(body.size) !== bytes.byteLength) {
     throw new HttpError(400, 'invalid_request', 'size does not match data_base64');
   }
-  const objectKey = `files/${site}/${crypto.randomUUID()}/${name}`;
+  await ensureAuxTables(env.DB);
+  // Deterministic key per (user, site, client_id): the digest
+  // prefix is what a retry looks up, so even a renamed retry
+  // finds the original row. No schema change needed.
+  let clientPrefix = null;
+  if (clientId) {
+    const digest = await sha256Hex(`${user.id}\n${site}\n${clientId}`);
+    clientPrefix = `files/${site}/cid-${digest}/`;
+    const existing = await env.DB.prepare(
+      'SELECT key, name, content_type, size FROM file_objects WHERE owner_id = ? AND key LIKE ?',
+    ).bind(user.id, clientPrefix + '%').first();
+    if (existing) {
+      // Repair a registry row whose object vanished; otherwise
+      // the stored copy stands and nothing is re-uploaded.
+      const head = typeof env.PHOTOS.head === 'function'
+        ? await env.PHOTOS.head(existing.key).catch(() => null)
+        : true;
+      if (!head) {
+        await env.PHOTOS.put(existing.key, bytes, {
+          httpMetadata: { contentType: existing.content_type },
+        });
+      }
+      return json(
+        {
+          key: existing.key,
+          name: existing.name,
+          content_type: existing.content_type,
+          size: existing.size,
+          client_id: clientId,
+          idempotent: true,
+        },
+        201,
+        req,
+      );
+    }
+  }
+  const objectKey = clientPrefix
+    ? clientPrefix + name
+    : `files/${site}/${crypto.randomUUID()}/${name}`;
   await env.PHOTOS.put(objectKey, bytes, { httpMetadata: { contentType } });
   try {
     await env.DB.prepare(
       'INSERT INTO file_objects (key, site, owner_id, name, content_type, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).bind(objectKey, site, user.id, name, contentType, bytes.byteLength, Date.now()).run();
   } catch (err) {
+    // A concurrent retry with the same client_id won the insert:
+    // its key (the same deterministic key) is the answer, and the
+    // object must not be deleted from under it.
+    if (clientPrefix) {
+      const existing = await env.DB.prepare(
+        'SELECT key, name, content_type, size FROM file_objects WHERE owner_id = ? AND key LIKE ?',
+      ).bind(user.id, clientPrefix + '%').first();
+      if (existing) {
+        return json(
+          {
+            key: existing.key,
+            name: existing.name,
+            content_type: existing.content_type,
+            size: existing.size,
+            client_id: clientId,
+            idempotent: true,
+          },
+          201,
+          req,
+        );
+      }
+    }
     try { await env.PHOTOS.delete(objectKey); } catch { /* best effort */ }
     throw err;
   }
@@ -6290,7 +6551,17 @@ async function handleFileUpload(req, env, user) {
       : (site === 'factory' ? 'factory_orders' : 'bulk_orders'))),
     rowId: null, detail: objectKey,
   });
-  return json({ key: objectKey, name, content_type: contentType, size: bytes.byteLength }, 201, req);
+  return json(
+    {
+      key: objectKey,
+      name,
+      content_type: contentType,
+      size: bytes.byteLength,
+      ...(clientId ? { client_id: clientId } : {}),
+    },
+    201,
+    req,
+  );
 }
 
 // GET /api/files/<key>

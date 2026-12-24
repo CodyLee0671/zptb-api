@@ -7,7 +7,7 @@
 // delete approval, surveys (low score, unreachable, duplicate,
 // NPS formula per factory incl. foreign_trade), export gating and
 // filters, amount masking in bootstrap, crm/factory file sites,
-// and the hub-2026-12-24 announcement.
+// and the hub-2026-12-24-offline announcement.
 // Runs the real Worker against in-memory SQLite + stub R2.
 // Usage: node test-v33.mjs   (exit 0 = all pass)
 
@@ -520,7 +520,12 @@ check('applicant notified of decision',
 r = await call(`/api/factory/approvals/${approvalId}/decide`, {
   method: 'POST', token: tBoss, body: { approve: true },
 });
-check('already decided -> 400', r.status === 400, `${r.status}`);
+// v34: re-deciding with the SAME decision is an idempotent
+// success (offline queue retry); the opposite decision 409s
+// (covered in test-v34).
+check('already decided same decision -> 200 idempotent',
+  r.status === 200 && r.data.idempotent === true &&
+  r.data.approval.status === 'approved', `${r.status} ${JSON.stringify(r.data)}`);
 {
   // Reject path: delivery date change.
   const cur = await bossOrder(hwOrder.id);
@@ -910,9 +915,9 @@ check('factory file download denied without view', r.status === 403, `${r.status
 
 console.log('== announcement ==');
 r = await call('/api/announcements?site=hub', { token: tB });
-check('hub announcement hub-2026-12-24 bilingual',
+check('hub announcement hub-2026-12-24-offline bilingual',
   r.status === 200 && r.data.announcement &&
-  r.data.announcement.version === 'hub-2026-12-24' &&
+  r.data.announcement.version === 'hub-2026-12-24-offline' &&
   r.data.announcement.items.length >= 4 &&
   r.data.announcement.items.every((i) => i.en && i.zh),
   JSON.stringify(r.data.announcement && r.data.announcement.version));
