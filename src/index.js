@@ -1379,10 +1379,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-clear-fix',
+    version: 'hub-2026-12-24-courses-ai',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Four new learning courses: Hardware Factory Orders, Furniture Factory Orders, Customers, and Follow-up Calls & NPS — real-page video lessons with tests and certificates. Assign them per person in Settings > Learning; nobody is assigned automatically. The AI assistant (star button) also knows the new features now: ask it how to order hardware, add a customer, calculate NPS, or what to say on a follow-up call. New AI analysis: tap the star and ask about overdue follow-ups and open low scores, hardware/furniture delivery and balance risks, customers who have not ordered for a long time, which customers to contact first, NPS trend, payment risk, abnormal orders, or sales trend — calculated from real uploaded data, amounts only with payment permission. Customer Management home has just a one-line reminder bar (important / long-time-no-order / cross-sell counts — tap to see the list), the customer list shows at most one small tag by the name (overdue balance first), and each customer page has one small line under the basic details; detailed analysis comes from asking the AI which customers to contact first. Sales trend lives only in the AI assistant — ask "Sales trend" for the four factories last-6-months mini bars, up/down and best sellers; no sales card on any page and the choose-factory page stays clean. Saving a garment/hardware/furniture order may show an anomaly reminder (price/quantity/delivery date/missing details) — go back and check, or confirm and save anyway; it never blocks saving.',
+        zh: '学习网站新增四门课：五金厂下单、家具厂下单、客户管理、电话回访与NPS，真实页面视频教学，带考试和证书。在设置→学习里逐人派课，不会自动派。AI助手（星星按钮）也学会新功能了：可以问它五金怎么下单、客户怎么添加、NPS怎么算、回访电话怎么说。AI分析也加上了：点星星问「待回访逾期和低分未处理」「五金家具交货和尾款风险」「客户多久没下单了」「哪些客户先联系」「NPS趋势」「回款风险」「异常订单」「销量趋势」，服务器按真实数据算、按权限显示金额。客户管理首页只有一行提醒条（重要客户X · 好久没下单X · 可介绍其他厂X，点开才看名单），客户列表名字旁最多一个小标签（尾款逾期优先），客户页基本资料卡底部一行小字（下单次数、最近下单、买过什么可介绍什么），详细分析点AI问「哪些客户先联系」才展开；销量趋势只在AI助手里，点星星问「销量趋势」看四厂近6个月小柱状图、升降和最好卖产品，页面上不加销量卡、选工厂页保持干净；三厂下单保存时单价/数量/交货日期/电话地址订金有异常会弹提醒，可返回检查也可确认继续保存，绝不拦截。',
+      },
       {
         en: 'Fixed: after an admin clears data in the Hub, the Orders / Customers pages now pull the latest server data as soon as they open, so cleared customers and orders no longer linger from the on-device cache. Old pending uploads from before a clear are dropped instead of reviving cleared data. If you still see old entries, tap Refresh / Pull once.',
         zh: '已修复：管理员在工作台清空数据后，订单/客户页面一打开就会拉服务器最新数据，已清空的客户和订单不会再留在本机缓存里显示。清空前的旧待上传会被丢掉，不会把已清空的数据传回来复活。如果还看到旧数据，点一次「刷新拉取」。',
@@ -1434,10 +1438,14 @@ const ANNOUNCEMENTS = {
     ],
   },
   learn: {
-    version: 'learn-2026-12-20',
+    version: 'learn-2026-12-24-courses',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Four new courses are here: Hardware Factory Orders, Furniture Factory Orders, Customers, and Follow-up Calls & NPS. The videos show the real pages step by step — how to order, add customers, make follow-up calls, and what NPS means and how it is calculated. Admins assign the new courses per person in Hub Settings > Learning; nobody is assigned automatically.',
+        zh: '新增四门课：五金厂下单、家具厂下单、客户管理、电话回访与NPS。视频用真实页面一步步演示怎么下单、怎么录客户、回访电话怎么说、NPS是什么怎么算。新课由管理员在工作台设置→学习里逐人派，不会自动派给任何人。',
+      },
       {
         en: 'The Learning site has a new unified look: same entry cards, icons and navy/gold colours throughout.',
         zh: '学习网站换了统一新版面：入口卡、图标、藏青金黄配色全站一致。',
@@ -7713,6 +7721,10 @@ const LEARN_COURSES = [
         duration_seconds: 103, video_key: 'learn/videos/procurement-zh.mp4' },
     ] },
   { id: 'fsa', title_zh: 'FSA稽核', title_en: 'FSA Audit', duration_seconds: 173 },
+  { id: 'hardware', title_zh: '五金厂下单', title_en: 'Hardware Factory Orders', duration_seconds: 268 },
+  { id: 'furniture', title_zh: '家具厂下单', title_en: 'Furniture Factory Orders', duration_seconds: 261 },
+  { id: 'customers', title_zh: '客户管理', title_en: 'Customers', duration_seconds: 265 },
+  { id: 'nps', title_zh: '电话回访与NPS', title_en: 'Follow-up Calls & NPS', duration_seconds: 283 },
 ];
 const LEARN_COURSE_BY_ID = Object.fromEntries(LEARN_COURSES.map((c) => [c.id, c]));
 const LEARN_QUIZ_SIZE = 10;
@@ -7871,6 +7883,94 @@ const LEARN_QUESTIONS = {
     {"id": "fsa-q19", "question_zh": "电视通报什么时候播，播什么？", "question_en": "When is the TV notice shown and what does it show?", "options": [{"zh": "当晚播，只播分数", "en": "Same night, score only"}, {"zh": "第二天早上播，姓名、座位号、照片和原因", "en": "Next morning; name, seat number, photo and reason"}, {"zh": "月底播排名", "en": "Month end, rankings"}, {"zh": "不播", "en": "Never shown"}], "answer": 1},
     {"id": "fsa-q20", "question_zh": "扣分影响什么，奖金档位以什么为准？", "question_en": "What do deductions affect, and what decides the bonus levels?", "options": [{"zh": "扣计件工资，档位口头定", "en": "Piece-rate pay; levels decided verbally"}, {"zh": "只影响奖金，档位以 FSA 系统设置为准", "en": "Bonus only; levels follow the FSA system settings"}, {"zh": "扣底薪", "en": "Base salary"}, {"zh": "什么都不影响", "en": "Nothing"}], "answer": 1},
   ],
+  "hardware": [
+    {"id": "hardware-q1", "question_zh": "五金厂下单从哪里进？", "question_en": "Where do you start a hardware order?", "options": [{"zh": "工作台→订单下单→五金厂", "en": "Hub → Place Order → Hardware Factory"}, {"zh": "仓储系统", "en": "Warehouse"}, {"zh": "采购", "en": "Procurement"}, {"zh": "学习网站", "en": "Learning site"}], "answer": 0},
+    {"id": "hardware-q2", "question_zh": "五金厂页面有哪四个入口？", "question_en": "What are the four entries on the Hardware page?", "options": [{"zh": "入库/出库/查货/记录", "en": "Inbound/Outbound/Check/Records"}, {"zh": "新客户下单/老客户下单/产品库/查订单", "en": "New Customer / Existing Customer / Product Library / Search Orders"}, {"zh": "扣分/记录/排名/通报", "en": "Deduct/Records/Ranking/Notice"}, {"zh": "只有查订单", "en": "Search Orders only"}], "answer": 1},
+    {"id": "hardware-q3", "question_zh": "新客户下单保存客户后，客户会自动进客户管理。", "question_en": "After saving a new customer on an order, the customer is added to Customer Management automatically.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
+    {"id": "hardware-q4", "question_zh": "老客户下单的好处是什么？", "question_en": "Why use Existing Customer Order for a returning customer?", "options": [{"zh": "价格自动减半", "en": "Price is halved"}, {"zh": "不用填数量", "en": "No quantity needed"}, {"zh": "搜客户带出资料和历史订单，不用重填", "en": "Search loads their details and order history"}, {"zh": "不用上传", "en": "No upload needed"}], "answer": 2},
+    {"id": "hardware-q5", "question_zh": "产品库选了产品会怎样？", "question_en": "What happens when you pick a product from the library?", "options": [{"zh": "自动带出名称规格等资料，还可以改", "en": "Name, spec and other details fill in and can still be edited"}, {"zh": "订单直接提交", "en": "Order submits itself"}, {"zh": "库存被扣掉", "en": "Stock is deducted"}, {"zh": "客户被删除", "en": "Customer is deleted"}], "answer": 0},
+    {"id": "hardware-q6", "question_zh": "产品库没有这个产品、你又有权限时怎么办？", "question_en": "The product is not in the library and you have permission. What do you do?", "options": [{"zh": "不能下单", "en": "You cannot order"}, {"zh": "在产品库新增产品，或下单时手填并勾保存到产品库", "en": "Add it in the Product Library, or type it on the order and tick Save to Product Library"}, {"zh": "打电话给客户", "en": "Call the customer"}, {"zh": "随便选一个别的", "en": "Pick any other product"}], "answer": 1},
+    {"id": "hardware-q7", "question_zh": "类别、材质、颜色、表面处理、单位怎么填？", "question_en": "How do you fill category, material, colour, surface treatment and unit?", "options": [{"zh": "只能手打", "en": "Type only"}, {"zh": "只能选不能改", "en": "Select only, cannot change"}, {"zh": "下拉选择，也可以选自定义自己填", "en": "Pick from the dropdown, or choose Custom and type your own"}, {"zh": "不用填", "en": "Leave blank"}], "answer": 2},
+    {"id": "hardware-q8", "question_zh": "下拉选项不够用，想长期加一个新材质，在哪里加？", "question_en": "Where do you add a new material option for everyone?", "options": [{"zh": "工作台设置→基础资料→下单选项→五金厂", "en": "Hub Settings → Master Data → Order Options → Hardware"}, {"zh": "仓储系统", "en": "Warehouse"}, {"zh": "客户页", "en": "Customer page"}, {"zh": "不能加", "en": "It cannot be added"}], "answer": 0},
+    {"id": "hardware-q9", "question_zh": "一单里现货和定制可以混在一起吗？", "question_en": "Can one order mix in-stock and custom items?", "options": [{"zh": "可以，每行选现货或定制", "en": "Yes, choose per line"}, {"zh": "不可以", "en": "No"}, {"zh": "只能全是定制", "en": "Custom only"}, {"zh": "只能全是现货", "en": "Stock only"}], "answer": 0},
+    {"id": "hardware-q10", "question_zh": "数量和单价填好后金额怎么办？", "question_en": "After quantity and unit price, what about the amount?", "options": [{"zh": "自己用计算器算", "en": "Calculate it yourself"}, {"zh": "系统自动算每行金额和总金额", "en": "The system calculates line and total amounts"}, {"zh": "客户算", "en": "The customer calculates"}, {"zh": "不用金额", "en": "No amount needed"}], "answer": 1},
+    {"id": "hardware-q11", "question_zh": "订金在下单时填了，之后录付款要注意什么？", "question_en": "Deposit was entered on the order. What when recording payments later?", "options": [{"zh": "订金再录一次", "en": "Record the deposit again"}, {"zh": "订金已算第一笔付款，不要重复录", "en": "Deposit already counts as the first payment; do not record it twice"}, {"zh": "把订金删掉", "en": "Delete the deposit"}, {"zh": "不用管", "en": "Ignore it"}], "answer": 1},
+    {"id": "hardware-q12", "question_zh": "图纸和样品照片怎么加到订单？", "question_en": "How do you add drawings and sample photos?", "options": [{"zh": "发微信给老板", "en": "Send by chat to the boss"}, {"zh": "点添加附件图片/文件，拍照或选相册，可多张", "en": "Tap Add Photos / Files, camera or album, multiple allowed"}, {"zh": "打印出来贴上", "en": "Print and stick them on"}, {"zh": "不能加", "en": "Cannot add"}], "answer": 1},
+    {"id": "hardware-q13", "question_zh": "附件照片保存后马上就传到服务器了吗？", "question_en": "Are attachment photos sent to the server immediately after saving?", "options": [{"zh": "是，实时上传", "en": "Yes, real-time"}, {"zh": "不是，先存本机，点一键上传才传", "en": "No, saved on device first, sent on Upload"}, {"zh": "照片不用传", "en": "Photos never upload"}, {"zh": "关机才传", "en": "Sent when phone is off"}], "answer": 1},
+    {"id": "hardware-q14", "question_zh": "保存订单后别人看不到，最常见原因是什么？", "question_en": "Others cannot see your saved order. Most common reason?", "options": [{"zh": "没点一键上传服务器", "en": "You have not tapped Upload to server"}, {"zh": "手机没电", "en": "Phone battery"}, {"zh": "客户没付款", "en": "Customer has not paid"}, {"zh": "订单太小", "en": "Order too small"}], "answer": 0},
+    {"id": "hardware-q15", "question_zh": "刷新拉取是做什么的？", "question_en": "What does Refresh / Pull do?", "options": [{"zh": "上传自己的数据", "en": "Uploads your data"}, {"zh": "删除订单", "en": "Deletes orders"}, {"zh": "拉服务器最新数据下来合并", "en": "Pulls the latest server data and merges it"}, {"zh": "重启手机", "en": "Restarts the phone"}], "answer": 2},
+    {"id": "hardware-q16", "question_zh": "五金下单页面会显示库存数量吗？", "question_en": "Does the hardware order page show stock quantities?", "options": [{"zh": "会", "en": "Yes"}, {"zh": "不会，仓储系统是制衣厂用的，五金不显示库存", "en": "No. Warehouse is for the garment factory; hardware shows no stock"}, {"zh": "只显示红色", "en": "Only in red"}, {"zh": "付了订金才显示", "en": "Only after deposit"}], "answer": 1},
+    {"id": "hardware-q17", "question_zh": "交了一部分货，订单状态应该是什么？", "question_en": "Part of the order is delivered. What status?", "options": [{"zh": "已交货", "en": "Delivered"}, {"zh": "部分交货，记已交和剩余数量", "en": "Partially Delivered, record delivered and remaining quantities"}, {"zh": "待处理", "en": "Pending"}, {"zh": "已取消", "en": "Cancelled"}], "answer": 1},
+    {"id": "hardware-q18", "question_zh": "什么时候才能标已交货？", "question_en": "When can an order be marked Delivered?", "options": [{"zh": "付了订金", "en": "Deposit paid"}, {"zh": "开始生产", "en": "Production started"}, {"zh": "全部交完", "en": "Everything has been delivered"}, {"zh": "客户打电话", "en": "Customer called"}], "answer": 2},
+    {"id": "hardware-q19", "question_zh": "交货时客户签字怎么留底？", "question_en": "How do you keep the customer's delivery signature?", "options": [{"zh": "交货签字拍照上传到订单", "en": "Photograph the signed delivery note and attach it to the order"}, {"zh": "不用留", "en": "No need"}, {"zh": "记在脑子里", "en": "Remember it"}, {"zh": "发朋友圈", "en": "Post it"}], "answer": 0},
+    {"id": "hardware-q20", "question_zh": "报价/订单确认单有什么用？", "question_en": "What is the quotation / order confirmation for?", "options": [{"zh": "给客户确认产品数量价格再生产", "en": "Customer confirms items, quantities and price before production"}, {"zh": "内部扣分", "en": "Internal deductions"}, {"zh": "查库存", "en": "Stock check"}, {"zh": "派课程", "en": "Assigning courses"}], "answer": 0},
+  ],
+  "furniture": [
+    {"id": "furniture-q1", "question_zh": "家具厂下单从哪里进？", "question_en": "Where do you start a furniture order?", "options": [{"zh": "工作台→订单下单→家具厂", "en": "Hub → Place Order → Furniture Factory"}, {"zh": "FSA稽核", "en": "FSA Audit"}, {"zh": "仓储", "en": "Warehouse"}, {"zh": "采购", "en": "Procurement"}], "answer": 0},
+    {"id": "furniture-q2", "question_zh": "家具厂页面四个入口是？", "question_en": "The four entries on the Furniture page are?", "options": [{"zh": "新客户/老客户/产品库/查订单", "en": "New / Existing Customer / Product Library / Search Orders"}, {"zh": "入库/出库/查货/记录", "en": "Inbound/Outbound/Check/Records"}, {"zh": "扣分/排名/通报/记录", "en": "Deduct/Ranking/Notice/Records"}, {"zh": "只有产品库", "en": "Product Library only"}], "answer": 0},
+    {"id": "furniture-q3", "question_zh": "家具每行哪些字段可以下拉加自定义？", "question_en": "Which furniture fields are dropdown plus Custom?", "options": [{"zh": "类别、板材/木材、颜色、面料/皮料、单位", "en": "Category, board/wood, colour, fabric/leather, unit"}, {"zh": "客户电话", "en": "Customer phone"}, {"zh": "交货日期", "en": "Delivery date"}, {"zh": "订金", "en": "Deposit"}], "answer": 0},
+    {"id": "furniture-q4", "question_zh": "长宽高尺寸在哪里填？", "question_en": "Where do length, width and height go?", "options": [{"zh": "备注里随便写", "en": "Anywhere in remarks"}, {"zh": "每行尺寸栏，写清长宽高", "en": "The size field on each line, with L x W x H"}, {"zh": "客户名称里", "en": "In the customer name"}, {"zh": "不用填", "en": "Leave blank"}], "answer": 1},
+    {"id": "furniture-q5", "question_zh": "定制要求应该怎么写？", "question_en": "How should custom requirements be written?", "options": [{"zh": "写清客户要的改动，如颜色、尺寸、款式细节", "en": "Clearly: changes wanted, colour, size, style details"}, {"zh": "写一个字：好", "en": "One word: good"}, {"zh": "不用写，工厂猜", "en": "Leave blank, factory guesses"}, {"zh": "写客户电话", "en": "Write the phone number"}], "answer": 0},
+    {"id": "furniture-q6", "question_zh": "送货安装要在哪里选？", "question_en": "Where do you choose delivery and installation?", "options": [{"zh": "下单时选是否送货安装，写清地址", "en": "On the order: choose delivery/installation and write the address"}, {"zh": "交货后补", "en": "After delivery"}, {"zh": "客户自己想", "en": "Customer decides alone"}, {"zh": "不用选", "en": "No need"}], "answer": 0},
+    {"id": "furniture-q7", "question_zh": "产品库选了沙发，资料带出来后还能改吗？", "question_en": "After picking a sofa from the library, can you edit the details?", "options": [{"zh": "能，按这个客户的要求改", "en": "Yes, adjust for this customer"}, {"zh": "不能", "en": "No"}, {"zh": "改了产品库就删了", "en": "Editing deletes the library"}, {"zh": "要管理员密码", "en": "Needs admin password"}], "answer": 0},
+    {"id": "furniture-q8", "question_zh": "新款家具产品库没有，有权限时怎么办？", "question_en": "New furniture not in the library and you have permission?", "options": [{"zh": "在产品库新增，或下单手填勾保存到产品库", "en": "Add in Product Library, or type on order and tick Save to Product Library"}, {"zh": "不能卖", "en": "Cannot sell it"}, {"zh": "用五金产品代替", "en": "Use a hardware product"}, {"zh": "等明年", "en": "Wait a year"}], "answer": 0},
+    {"id": "furniture-q9", "question_zh": "现货桌子和定制沙发能下在同一单吗？", "question_en": "Can a stock table and a custom sofa be on one order?", "options": [{"zh": "可以，每行选现货或定制", "en": "Yes, choose per line"}, {"zh": "不可以", "en": "No"}, {"zh": "要分两个客户", "en": "Two customers needed"}, {"zh": "只能定制", "en": "Custom only"}], "answer": 0},
+    {"id": "furniture-q10", "question_zh": "数量单价填好，金额和尾款怎么算？", "question_en": "How are amount and balance calculated?", "options": [{"zh": "手算", "en": "By hand"}, {"zh": "系统自动算总金额，减已付订金/付款得尾款", "en": "System totals it; balance is total minus deposit/payments"}, {"zh": "客户算", "en": "Customer calculates"}, {"zh": "不用算", "en": "No need"}], "answer": 1},
+    {"id": "furniture-q11", "question_zh": "家具照片和图纸怎么加？", "question_en": "How do you add furniture photos and drawings?", "options": [{"zh": "点添加附件图片/文件，拍照或选相册多张", "en": "Add Photos / Files, camera or album, multiple"}, {"zh": "只能加一张", "en": "One only"}, {"zh": "发给客户就行", "en": "Send to customer only"}, {"zh": "不能加", "en": "Cannot"}], "answer": 0},
+    {"id": "furniture-q12", "question_zh": "没网的时候能下家具单吗？", "question_en": "Can you place a furniture order with no network?", "options": [{"zh": "不能", "en": "No"}, {"zh": "能，先存本机，有网点一键上传", "en": "Yes, saved on device first, upload when online"}, {"zh": "只能打电话", "en": "Phone only"}, {"zh": "要等月底", "en": "Wait till month end"}], "answer": 1},
+    {"id": "furniture-q13", "question_zh": "保存后没点上传，会发生什么？", "question_en": "Saved but not uploaded. What happens?", "options": [{"zh": "别人看不到这单", "en": "Others cannot see the order"}, {"zh": "自动上传", "en": "It uploads automatically"}, {"zh": "订单删除", "en": "Order is deleted"}, {"zh": "客户收到通知", "en": "Customer is notified"}], "answer": 0},
+    {"id": "furniture-q14", "question_zh": "没上传前清浏览器数据有什么风险？", "question_en": "Risk of clearing browser data before uploading?", "options": [{"zh": "没风险", "en": "None"}, {"zh": "本机没上传的订单会丢", "en": "Un-uploaded orders on the device are lost"}, {"zh": "手机变快", "en": "Phone gets faster"}, {"zh": "客户更满意", "en": "Customer happier"}], "answer": 1},
+    {"id": "furniture-q15", "question_zh": "家具下单显示库存吗？", "question_en": "Does furniture ordering show stock?", "options": [{"zh": "显示", "en": "Yes"}, {"zh": "不显示，仓储是制衣厂用的", "en": "No, warehouse is for garments"}, {"zh": "只显示沙发", "en": "Sofas only"}, {"zh": "周末显示", "en": "Weekends only"}], "answer": 1},
+    {"id": "furniture-q16", "question_zh": "查订单里能看到什么？", "question_en": "What can you see in Search Orders?", "options": [{"zh": "订单状态、交货日期、已交/剩余、付款", "en": "Status, delivery date, delivered/remaining, payments"}, {"zh": "员工分数", "en": "Staff scores"}, {"zh": "采购单", "en": "Purchase orders"}, {"zh": "课程", "en": "Courses"}], "answer": 0},
+    {"id": "furniture-q17", "question_zh": "先交了2张桌子、还剩2张，状态是？", "question_en": "2 of 4 tables delivered. Status?", "options": [{"zh": "已交货", "en": "Delivered"}, {"zh": "部分交货", "en": "Partially Delivered"}, {"zh": "待处理", "en": "Pending"}, {"zh": "已取消", "en": "Cancelled"}], "answer": 1},
+    {"id": "furniture-q18", "question_zh": "全部家具交完并签字后应该？", "question_en": "All furniture delivered and signed. Then?", "options": [{"zh": "标已交货，签字照片传到订单", "en": "Mark Delivered and attach the signature photo"}, {"zh": "删订单", "en": "Delete the order"}, {"zh": "重新下单", "en": "Order again"}, {"zh": "不用管", "en": "Ignore"}], "answer": 0},
+    {"id": "furniture-q19", "question_zh": "老客户再来买家具，最好怎么下单？", "question_en": "Returning furniture customer: best way to order?", "options": [{"zh": "老客户下单搜客户，带资料和历史", "en": "Existing Customer: search loads details and history"}, {"zh": "新建一个客户", "en": "Create a duplicate customer"}, {"zh": "用别人的名字", "en": "Use another name"}, {"zh": "不下单", "en": "Do not order"}], "answer": 0},
+    {"id": "furniture-q20", "question_zh": "下拉里没有客户要的面料怎么办？", "question_en": "The fabric the customer wants is not in the dropdown?", "options": [{"zh": "选自定义自己填", "en": "Choose Custom and type it"}, {"zh": "随便选一个", "en": "Pick any"}, {"zh": "不能下单", "en": "Cannot order"}, {"zh": "改客户要求", "en": "Change the customer's request"}], "answer": 0},
+  ],
+  "customers": [
+    {"id": "customers-q1", "question_zh": "客户管理从哪里进？", "question_en": "Where is Customer Management?", "options": [{"zh": "工作台→客户管理", "en": "Hub → Customers"}, {"zh": "订单下单里面", "en": "Inside Place Order"}, {"zh": "仓储", "en": "Warehouse"}, {"zh": "FSA", "en": "FSA"}], "answer": 0},
+    {"id": "customers-q2", "question_zh": "客户列表可以怎么找客户？", "question_en": "How do you find a customer in the list?", "options": [{"zh": "搜索名字/电话/公司，也可按分类区域状态筛选", "en": "Search name/phone/company, filter by category/area/status"}, {"zh": "只能一页页翻", "en": "Page by page only"}, {"zh": "打电话问", "en": "Call and ask"}, {"zh": "不能找", "en": "Cannot"}], "answer": 0},
+    {"id": "customers-q3", "question_zh": "客户页上面和下面分别是什么？", "question_en": "What is at the top and bottom of a customer page?", "options": [{"zh": "上面基本资料，下面分类订单", "en": "Basic details on top, orders by category below"}, {"zh": "上面订单，下面照片", "en": "Orders on top, photos below"}, {"zh": "上面分数，下面工资", "en": "Scores on top, wages below"}, {"zh": "只有电话", "en": "Phone only"}], "answer": 0},
+    {"id": "customers-q4", "question_zh": "客户页订单分类有哪几个？", "question_en": "Which order categories are on the customer page?", "options": [{"zh": "全部/制衣/五金/家具/外贸", "en": "All / Garment / Hardware / Furniture / Foreign Trade"}, {"zh": "只有制衣", "en": "Garment only"}, {"zh": "男装/女装", "en": "Men/Women"}, {"zh": "大单/小单", "en": "Big/Small"}], "answer": 0},
+    {"id": "customers-q5", "question_zh": "客户页里哪类订单排在前面？", "question_en": "Which orders come first on the customer page?", "options": [{"zh": "已交货的", "en": "Delivered"}, {"zh": "未完成的置顶", "en": "Unfinished orders first"}, {"zh": "最贵的", "en": "Most expensive"}, {"zh": "最旧的", "en": "Oldest"}], "answer": 1},
+    {"id": "customers-q6", "question_zh": "线下跑客户还没下单，能先录进系统吗？", "question_en": "Can you add an offline prospect before they order?", "options": [{"zh": "能，添加客户录潜在客户资料", "en": "Yes, Add Customer for prospects"}, {"zh": "不能，下单后才行", "en": "No, only after ordering"}, {"zh": "只能录公司", "en": "Companies only"}, {"zh": "要老板录", "en": "Boss only"}], "answer": 0},
+    {"id": "customers-q7", "question_zh": "添加客户必填哪几项？", "question_en": "Which fields are required when adding a customer?", "options": [{"zh": "名称、电话、区域、感兴趣分类", "en": "Name, phone, area, interested categories"}, {"zh": "只有名称", "en": "Name only"}, {"zh": "只有照片", "en": "Photo only"}, {"zh": "全部都要填满", "en": "Every field"}], "answer": 0},
+    {"id": "customers-q8", "question_zh": "感兴趣分类可以多选吗？", "question_en": "Can interested categories be multi-selected?", "options": [{"zh": "可以，制衣五金家具外贸可多选", "en": "Yes, garment/hardware/furniture/foreign trade multi-select"}, {"zh": "只能选一个", "en": "One only"}, {"zh": "不能选", "en": "Cannot select"}, {"zh": "系统随机", "en": "Random"}], "answer": 0},
+    {"id": "customers-q9", "question_zh": "添加客户还可以录什么？", "question_en": "What else can you record for a prospect?", "options": [{"zh": "联系人、WhatsApp、地址、类型、拜访日期、备注、门店/名片照片", "en": "Contact, WhatsApp, address, type, visit date, notes, shop/name-card photos"}, {"zh": "员工分数", "en": "Staff scores"}, {"zh": "库存", "en": "Stock"}, {"zh": "课程成绩", "en": "Course results"}], "answer": 0},
+    {"id": "customers-q10", "question_zh": "录入时提示客户重复，应该怎么办？", "question_en": "Duplicate customer warning: what do you do?", "options": [{"zh": "优先用已有客户，确认是不同客户才强制新建", "en": "Use the existing customer first; force-create only if truly different"}, {"zh": "马上强制新建", "en": "Force-create at once"}, {"zh": "删掉旧客户", "en": "Delete the old one"}, {"zh": "关掉页面", "en": "Close the page"}], "answer": 0},
+    {"id": "customers-q11", "question_zh": "客户状态有哪些？", "question_en": "What customer statuses are there?", "options": [{"zh": "潜在/已拜访/有兴趣/已报价/已下单", "en": "Potential / Visited / Interested / Quoted / Ordered"}, {"zh": "好/坏", "en": "Good/Bad"}, {"zh": "大/小", "en": "Big/Small"}, {"zh": "新/旧", "en": "New/Old"}], "answer": 0},
+    {"id": "customers-q12", "question_zh": "下次跟进日期有什么用？", "question_en": "What is the next follow-up date for?", "options": [{"zh": "提醒自己什么时候再联系这个客户", "en": "Reminds you when to contact the customer again"}, {"zh": "交货日期", "en": "Delivery date"}, {"zh": "生日", "en": "Birthday"}, {"zh": "没用", "en": "Useless"}], "answer": 0},
+    {"id": "customers-q13", "question_zh": "宣传导出是做什么的？", "question_en": "What is Marketing Export for?", "options": [{"zh": "按分类区域状态筛客户，导出同意接收宣传的名单", "en": "Filter by category/area/status and export customers who agreed to marketing"}, {"zh": "自动群发消息", "en": "Auto-send bulk messages"}, {"zh": "删客户", "en": "Delete customers"}, {"zh": "查库存", "en": "Check stock"}], "answer": 0},
+    {"id": "customers-q14", "question_zh": "宣传导出会导出不同意接收宣传的客户吗？", "question_en": "Does Marketing Export include customers who did not agree?", "options": [{"zh": "会，全部导出", "en": "Yes, everyone"}, {"zh": "不会，只导同意的，不要联系的也排除", "en": "No, only consenting customers; do-not-contact excluded"}, {"zh": "只导不同意的", "en": "Only non-consenting"}, {"zh": "随机", "en": "Random"}], "answer": 1},
+    {"id": "customers-q15", "question_zh": "导出名单后系统会自动发宣传吗？", "question_en": "After export, does the system send marketing automatically?", "options": [{"zh": "会", "en": "Yes"}, {"zh": "不会，自己看名单决定发不发", "en": "No, you review the list and decide"}, {"zh": "半夜自动发", "en": "Sends at midnight"}, {"zh": "客户自己发", "en": "Customers send it"}], "answer": 1},
+    {"id": "customers-q16", "question_zh": "外贸在系统里怎么处理？", "question_en": "How is foreign trade handled?", "options": [{"zh": "只在客户管理分类里，订单下单没有外贸模块", "en": "Customer category only; no foreign-trade ordering module"}, {"zh": "有外贸下单页", "en": "There is a foreign-trade order page"}, {"zh": "不能录外贸客户", "en": "Cannot add trade customers"}, {"zh": "算进五金", "en": "Counted as hardware"}], "answer": 0},
+    {"id": "customers-q17", "question_zh": "客户资料保存后别人马上能看到吗？", "question_en": "After saving a customer, can others see it immediately?", "options": [{"zh": "能，实时", "en": "Yes, real-time"}, {"zh": "不能，要点一键上传服务器", "en": "No, tap Upload to server first"}, {"zh": "第二天自动", "en": "Next day"}, {"zh": "只有老板能看", "en": "Boss only"}], "answer": 1},
+    {"id": "customers-q18", "question_zh": "没网能录客户吗？", "question_en": "Can you add a customer offline?", "options": [{"zh": "能，先存本机，有网上传", "en": "Yes, on device first, upload when online"}, {"zh": "不能", "en": "No"}, {"zh": "只能录名字", "en": "Name only"}, {"zh": "要去办公室", "en": "Office only"}], "answer": 0},
+    {"id": "customers-q19", "question_zh": "新客户下单时填的客户，之后在哪里能找到？", "question_en": "A customer created during ordering can later be found where?", "options": [{"zh": "客户管理里", "en": "In Customer Management"}, {"zh": "找不到", "en": "Nowhere"}, {"zh": "仓储里", "en": "Warehouse"}, {"zh": "FSA里", "en": "FSA"}], "answer": 0},
+    {"id": "customers-q20", "question_zh": "客户电话和WhatsApp录错了怎么办？", "question_en": "Wrong phone/WhatsApp recorded. What do you do?", "options": [{"zh": "在客户页编辑改对，再上传", "en": "Edit on the customer page, fix it, upload"}, {"zh": "新建一个客户", "en": "Create another customer"}, {"zh": "不用管", "en": "Ignore"}, {"zh": "删掉客户", "en": "Delete the customer"}], "answer": 0},
+  ],
+  "nps": [
+    {"id": "nps-q1", "question_zh": "订单什么时候进待回访？", "question_en": "When does an order enter Pending Follow-ups?", "options": [{"zh": "下单时", "en": "At ordering"}, {"zh": "全部交货后", "en": "After full delivery"}, {"zh": "付订金后", "en": "After deposit"}, {"zh": "月底", "en": "Month end"}], "answer": 1},
+    {"id": "nps-q2", "question_zh": "回访默认什么时候提醒？", "question_en": "When is the follow-up reminder by default?", "options": [{"zh": "交货当天", "en": "Delivery day"}, {"zh": "交货后2天", "en": "2 days after delivery"}, {"zh": "交货后30天", "en": "30 days after"}, {"zh": "不提醒", "en": "Never"}], "answer": 1},
+    {"id": "nps-q3", "question_zh": "NPS问的是什么？", "question_en": "What does the NPS question ask?", "options": [{"zh": "客户多愿意把我们推荐给朋友或同行，0到10分", "en": "How likely to recommend us to a friend or business, 0 to 10"}, {"zh": "产品价格", "en": "Product price"}, {"zh": "员工分数", "en": "Staff score"}, {"zh": "库存数量", "en": "Stock quantity"}], "answer": 0},
+    {"id": "nps-q4", "question_zh": "9到10分叫什么？", "question_en": "What are scores 9-10 called?", "options": [{"zh": "不满意", "en": "Detractors"}, {"zh": "中立", "en": "Passives"}, {"zh": "推荐者", "en": "Promoters"}, {"zh": "无效", "en": "Invalid"}], "answer": 2},
+    {"id": "nps-q5", "question_zh": "7到8分叫什么？", "question_en": "What are scores 7-8 called?", "options": [{"zh": "推荐者", "en": "Promoters"}, {"zh": "中立", "en": "Passives"}, {"zh": "不满意", "en": "Detractors"}, {"zh": "满分", "en": "Full marks"}], "answer": 1},
+    {"id": "nps-q6", "question_zh": "0到6分叫什么？", "question_en": "What are scores 0-6 called?", "options": [{"zh": "不满意", "en": "Detractors"}, {"zh": "中立", "en": "Passives"}, {"zh": "推荐者", "en": "Promoters"}, {"zh": "没意见", "en": "No opinion"}], "answer": 0},
+    {"id": "nps-q7", "question_zh": "NPS怎么算？", "question_en": "How is NPS calculated?", "options": [{"zh": "平均分乘10", "en": "Average score x 10"}, {"zh": "推荐占比减不满意占比", "en": "Promoter % minus detractor %"}, {"zh": "总分除以人数", "en": "Total divided by people"}, {"zh": "最高分减最低分", "en": "Highest minus lowest"}], "answer": 1},
+    {"id": "nps-q8", "question_zh": "10个回访：6个推荐、2个中立、2个不满意，NPS是多少？", "question_en": "10 follow-ups: 6 promoters, 2 passives, 2 detractors. NPS?", "options": [{"zh": "60", "en": "60"}, {"zh": "40", "en": "40"}, {"zh": "20", "en": "20"}, {"zh": "6", "en": "6"}], "answer": 1},
+    {"id": "nps-q9", "question_zh": "NPS的范围是多少？", "question_en": "What is the NPS range?", "options": [{"zh": "0到10", "en": "0 to 10"}, {"zh": "0到100", "en": "0 to 100"}, {"zh": "-100到100", "en": "-100 to 100"}, {"zh": "1到5", "en": "1 to 5"}], "answer": 2},
+    {"id": "nps-q10", "question_zh": "个人NPS和整体NPS区别是？", "question_en": "Personal NPS vs overall NPS?", "options": [{"zh": "个人看单个客户，整体看每个厂全部回访", "en": "Personal is one customer; overall is all follow-ups per factory"}, {"zh": "没区别", "en": "No difference"}, {"zh": "个人是员工的", "en": "Personal is staff"}, {"zh": "整体是客户的", "en": "Overall is customer"}], "answer": 0},
+    {"id": "nps-q11", "question_zh": "看NPS时为什么要一起看回访单数？", "question_en": "Why check the number of follow-ups with NPS?", "options": [{"zh": "单数少时分数波动大", "en": "Few follow-ups means the score swings a lot"}, {"zh": "单数越多分越高", "en": "More follow-ups, higher score"}, {"zh": "不用看", "en": "No need"}, {"zh": "单数是价格", "en": "Count is price"}], "answer": 0},
+    {"id": "nps-q12", "question_zh": "电话开场应该怎么说？", "question_en": "How should the call open?", "options": [{"zh": "直接问分数", "en": "Ask the score at once"}, {"zh": "自我介绍、说明哪张订单、问现在方便吗", "en": "Introduce yourself, mention the order, ask if now is a good time"}, {"zh": "先报价", "en": "Quote first"}, {"zh": "问客户工资", "en": "Ask their salary"}], "answer": 1},
+    {"id": "nps-q13", "question_zh": "问NPS分数时要注意什么？", "question_en": "When asking the NPS score, remember to?", "options": [{"zh": "提醒客户给10分", "en": "Tell them to give 10"}, {"zh": "不要引导分数，让客户自己打", "en": "Do not lead the score; let the customer choose"}, {"zh": "只问满意吗", "en": "Only ask satisfied or not"}, {"zh": "替客户填8分", "en": "Fill in 8 for them"}], "answer": 1},
+    {"id": "nps-q14", "question_zh": "客户给了分数后接着问什么？", "question_en": "After the score, what do you ask next?", "options": [{"zh": "主要原因是什么，原话记录", "en": "The main reason, recorded in their own words"}, {"zh": "要不要再买", "en": "Buy more?"}, {"zh": "家里几口人", "en": "Family size"}, {"zh": "不用再问", "en": "Nothing"}], "answer": 0},
+    {"id": "nps-q15", "question_zh": "质量、交期、服务、价格怎么打分？", "question_en": "How are quality, delivery, service and price scored?", "options": [{"zh": "0到10分", "en": "0 to 10"}, {"zh": "1到5分逐项问", "en": "1 to 5, asked one by one"}, {"zh": "对或错", "en": "True or false"}, {"zh": "不用问", "en": "Skip them"}], "answer": 1},
+    {"id": "nps-q16", "question_zh": "客户说有问题，售后要问什么？", "question_en": "Customer had a problem. Ask about after-sales?", "options": [{"zh": "售后处理满不满意、问题解决没", "en": "How was after-sales handling, and is it solved now?"}, {"zh": "谁的错", "en": "Whose fault?"}, {"zh": "要不要赔钱", "en": "Compensation?"}, {"zh": "不用问", "en": "Skip"}], "answer": 0},
+    {"id": "nps-q17", "question_zh": "客户给低分，电话里应该怎么做？", "question_en": "Customer gives a low score. On the call you should?", "options": [{"zh": "争辩，证明我们没错", "en": "Argue that we are right"}, {"zh": "道歉不争辩，问能否让经理跟进", "en": "Apologise, do not argue, ask if a manager may follow up"}, {"zh": "挂电话", "en": "Hang up"}, {"zh": "改成高分", "en": "Change it to high"}], "answer": 1},
+    {"id": "nps-q18", "question_zh": "客户很忙没时间完整回访怎么办？", "question_en": "Customer is busy. What do you do?", "options": [{"zh": "先只问NPS分数和原因保存，约回电", "en": "Ask score and reason only, save, arrange a callback"}, {"zh": "强行问完", "en": "Force all questions"}, {"zh": "自己编答案", "en": "Make up answers"}, {"zh": "删掉回访", "en": "Delete the follow-up"}], "answer": 0},
+    {"id": "nps-q19", "question_zh": "联系不上客户怎么处理？", "question_en": "Cannot reach the customer. What then?", "options": [{"zh": "记一次未联系，三次联系不上不计入NPS", "en": "Record an attempt; after three, it does not count in NPS"}, {"zh": "记0分", "en": "Record 0"}, {"zh": "记10分", "en": "Record 10"}, {"zh": "不用记", "en": "Record nothing"}], "answer": 0},
+    {"id": "nps-q20", "question_zh": "调查提交后想改分数怎么办？低分关闭要什么？", "question_en": "Change a submitted score? Closing a low score needs?", "options": [{"zh": "直接改；低分不用处理", "en": "Edit directly; low scores need nothing"}, {"zh": "改分走审批；低分填处理结果才能关闭", "en": "Score changes need approval; low scores need a handling result to close"}, {"zh": "删掉重填；低分自动关闭", "en": "Delete and redo; low closes itself"}, {"zh": "打电话给客户改", "en": "Customer edits it"}], "answer": 1},
+  ],
 };
 const LEARN_CHECKPOINTS = {
   "overview": [
@@ -7920,6 +8020,38 @@ const LEARN_CHECKPOINTS = {
     {"id": "fsa-cp4", "question_zh": "组长包庇、偷布料扣几分？", "question_en": "Covering up or stealing fabric: how many points?", "options": [{"zh": "扣 5 分", "en": "Minus 5"}, {"zh": "扣 20 分", "en": "Minus 20"}, {"zh": "扣 2 分", "en": "Minus 2"}], "answer": 1, "at_seconds": 80},
     {"id": "fsa-cp5", "question_zh": "座位自检表什么时候签？", "question_en": "When is the seat self-check form signed?", "options": [{"zh": "只早上", "en": "Morning only"}, {"zh": "早上和下午都签", "en": "Morning and afternoon"}, {"zh": "不用签", "en": "Never"}], "answer": 1, "at_seconds": 110},
     {"id": "fsa-cp6", "question_zh": "电视通报什么时候播？", "question_en": "When is the TV notice shown?", "options": [{"zh": "第二天早上", "en": "The next morning"}, {"zh": "当晚", "en": "Same night"}, {"zh": "月底", "en": "Month end"}], "answer": 0, "at_seconds": 135},
+  ],
+  "hardware": [
+    {"id": "hardware-cp1", "question_zh": "五金下单从哪里进？", "question_en": "Where do you start?", "options": [{"zh": "订单下单→五金厂", "en": "Place Order → Hardware"}, {"zh": "仓储", "en": "Warehouse"}, {"zh": "采购", "en": "Procurement"}], "answer": 0, "at_seconds": 40},
+    {"id": "hardware-cp2", "question_zh": "材质下拉没有想要的怎么办？", "question_en": "Material not in dropdown?", "options": [{"zh": "选自定义自己填", "en": "Choose Custom and type"}, {"zh": "随便选", "en": "Pick any"}, {"zh": "不能下单", "en": "Cannot order"}], "answer": 0, "at_seconds": 75},
+    {"id": "hardware-cp3", "question_zh": "附件照片怎么加？", "question_en": "How to add photos?", "options": [{"zh": "添加附件图片/文件，拍照或选相册", "en": "Add Photos / Files, camera or album"}, {"zh": "发微信", "en": "Chat app"}, {"zh": "不能加", "en": "Cannot"}], "answer": 0, "at_seconds": 110},
+    {"id": "hardware-cp4", "question_zh": "保存后别人看不到为什么？", "question_en": "Why can't others see it?", "options": [{"zh": "没点一键上传", "en": "Not uploaded yet"}, {"zh": "订单太小", "en": "Too small"}, {"zh": "没付款", "en": "Not paid"}], "answer": 0, "at_seconds": 145},
+    {"id": "hardware-cp5", "question_zh": "交了一部分状态是？", "question_en": "Part delivered status?", "options": [{"zh": "已交货", "en": "Delivered"}, {"zh": "部分交货", "en": "Partially Delivered"}, {"zh": "待处理", "en": "Pending"}], "answer": 1, "at_seconds": 180},
+    {"id": "hardware-cp6", "question_zh": "五金显示库存吗？", "question_en": "Does hardware show stock?", "options": [{"zh": "显示", "en": "Yes"}, {"zh": "不显示", "en": "No"}], "answer": 1, "at_seconds": 209},
+  ],
+  "furniture": [
+    {"id": "furniture-cp1", "question_zh": "家具下单从哪里进？", "question_en": "Where do you start?", "options": [{"zh": "订单下单→家具厂", "en": "Place Order → Furniture"}, {"zh": "FSA", "en": "FSA"}, {"zh": "仓储", "en": "Warehouse"}], "answer": 0, "at_seconds": 39},
+    {"id": "furniture-cp2", "question_zh": "板材面料怎么填？", "question_en": "Board and fabric fields?", "options": [{"zh": "下拉加自定义", "en": "Dropdown plus Custom"}, {"zh": "只能手打", "en": "Type only"}, {"zh": "不用填", "en": "Skip"}], "answer": 0, "at_seconds": 73},
+    {"id": "furniture-cp3", "question_zh": "尺寸要写什么？", "question_en": "What size details?", "options": [{"zh": "长宽高写清", "en": "Length, width, height clearly"}, {"zh": "大概就行", "en": "Roughly"}, {"zh": "不用写", "en": "Skip"}], "answer": 0, "at_seconds": 107},
+    {"id": "furniture-cp4", "question_zh": "送货安装在哪里选？", "question_en": "Delivery/installation chosen where?", "options": [{"zh": "下单时选", "en": "On the order"}, {"zh": "交货后", "en": "After delivery"}, {"zh": "不用选", "en": "No need"}], "answer": 0, "at_seconds": 141},
+    {"id": "furniture-cp5", "question_zh": "没网能下单吗？", "question_en": "Order offline?", "options": [{"zh": "能，先存本机再上传", "en": "Yes, device first, upload later"}, {"zh": "不能", "en": "No"}], "answer": 0, "at_seconds": 175},
+    {"id": "furniture-cp6", "question_zh": "全部交完签字后？", "question_en": "All delivered and signed?", "options": [{"zh": "标已交货，传签字照片", "en": "Mark Delivered, attach signature photo"}, {"zh": "删订单", "en": "Delete order"}, {"zh": "不用管", "en": "Ignore"}], "answer": 0, "at_seconds": 204},
+  ],
+  "customers": [
+    {"id": "customers-cp1", "question_zh": "客户管理从哪里进？", "question_en": "Where is Customers?", "options": [{"zh": "工作台→客户管理", "en": "Hub → Customers"}, {"zh": "订单下单里", "en": "Inside Place Order"}, {"zh": "仓储", "en": "Warehouse"}], "answer": 0, "at_seconds": 40},
+    {"id": "customers-cp2", "question_zh": "客户页下面是什么？", "question_en": "Bottom of customer page?", "options": [{"zh": "分类订单", "en": "Orders by category"}, {"zh": "工资", "en": "Wages"}, {"zh": "库存", "en": "Stock"}], "answer": 0, "at_seconds": 74},
+    {"id": "customers-cp3", "question_zh": "添加客户必填？", "question_en": "Required fields?", "options": [{"zh": "名称电话区域感兴趣分类", "en": "Name, phone, area, categories"}, {"zh": "只有名称", "en": "Name only"}, {"zh": "只有照片", "en": "Photo only"}], "answer": 0, "at_seconds": 109},
+    {"id": "customers-cp4", "question_zh": "感兴趣分类能多选吗？", "question_en": "Multi-select categories?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能", "en": "No"}], "answer": 0, "at_seconds": 143},
+    {"id": "customers-cp5", "question_zh": "重复客户怎么办？", "question_en": "Duplicate warning?", "options": [{"zh": "优先用已有", "en": "Use existing first"}, {"zh": "马上新建", "en": "Create at once"}, {"zh": "删旧的", "en": "Delete old"}], "answer": 0, "at_seconds": 178},
+    {"id": "customers-cp6", "question_zh": "宣传导出导谁？", "question_en": "Marketing Export includes?", "options": [{"zh": "同意接收宣传的", "en": "Those who agreed"}, {"zh": "全部人", "en": "Everyone"}, {"zh": "不同意的", "en": "Non-consenting"}], "answer": 0, "at_seconds": 207},
+  ],
+  "nps": [
+    {"id": "nps-cp1", "question_zh": "什么时候进待回访？", "question_en": "When pending follow-up?", "options": [{"zh": "全部交货后", "en": "After full delivery"}, {"zh": "下单时", "en": "At ordering"}, {"zh": "月底", "en": "Month end"}], "answer": 0, "at_seconds": 42},
+    {"id": "nps-cp2", "question_zh": "9到10分是？", "question_en": "Scores 9-10 are?", "options": [{"zh": "推荐者", "en": "Promoters"}, {"zh": "中立", "en": "Passives"}, {"zh": "不满意", "en": "Detractors"}], "answer": 0, "at_seconds": 79},
+    {"id": "nps-cp3", "question_zh": "NPS怎么算？", "question_en": "NPS formula?", "options": [{"zh": "推荐占比减不满意占比", "en": "Promoter % minus detractor %"}, {"zh": "平均分", "en": "Average"}, {"zh": "总分", "en": "Total"}], "answer": 0, "at_seconds": 116},
+    {"id": "nps-cp4", "question_zh": "问分数要注意？", "question_en": "Asking the score?", "options": [{"zh": "不要引导分数", "en": "Do not lead the score"}, {"zh": "提醒给10分", "en": "Ask for 10"}, {"zh": "替客户填", "en": "Fill it yourself"}], "answer": 0, "at_seconds": 153},
+    {"id": "nps-cp5", "question_zh": "客户忙怎么办？", "question_en": "Customer busy?", "options": [{"zh": "先问分数和原因，约回电", "en": "Score and reason first, arrange callback"}, {"zh": "强行问完", "en": "Force it"}, {"zh": "编答案", "en": "Make it up"}], "answer": 0, "at_seconds": 190},
+    {"id": "nps-cp6", "question_zh": "三次联系不上？", "question_en": "Three failed attempts?", "options": [{"zh": "不计入NPS", "en": "Does not count in NPS"}, {"zh": "记0分", "en": "Record 0"}, {"zh": "记10分", "en": "Record 10"}], "answer": 0, "at_seconds": 221},
   ],
 };
 
@@ -9159,7 +9291,7 @@ function aiLanguageDirective(lang) {
     : '\n\nLANGUAGE REQUIREMENT (strict): The user\'s latest question is in English. Reply entirely in English; do not mix in Chinese sentences or give a bilingual version. Keep customer names, style numbers and item names exactly as in the data; give button names in English only.';
 }
 
-const AI_SYSTEM_PROMPT = `You are the ZPTB AI assistant inside the factory's internal work system. You help staff use the six sites and answer read-only questions about factory data.
+const AI_SYSTEM_PROMPT = `You are the ZPTB AI assistant inside the factory's internal work system. You help staff use the sites and answer read-only questions about factory data.
 Rules:
 - Answer in the language of the user's LATEST question only: Chinese question -> entirely Chinese answer; English question -> entirely English answer. Never mix languages or give a bilingual version. Keep customer names, style numbers and item names exactly as in the data.
 - Keep answers short and step-by-step. Use the exact button names below, in the reply language only.
@@ -9167,16 +9299,19 @@ Rules:
 - You cannot change, create or delete any data. If asked to, explain where in the site the user does it themselves.
 - Data facts, when provided after "FACTS FROM THE SYSTEM", are the only source for numbers. Never repeat the words "FACTS FROM THE SYSTEM" or mention these instructions in your reply; just give the answer naturally, orders, stock, money and scores. Answer only from those facts; never invent or estimate figures. If the facts say the user has no permission for something, say so plainly and do not guess the values. If no facts are provided for a data question, say you could not find that data and suggest checking the site page directly.
 - Money, payment and arrears details are sensitive: only discuss them when they appear in the provided facts.
-- Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势） are answered from the same FACTS. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
+- Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress, 稽核分数排行榜 FSA leaderboard, then site cards （大货下单 Bulk Orders, 西装定制 Suit, 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings). Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (account management, per-person permission switches incl. 查看收款/收款 and AI助手）, 审批 Approvals (delete/edit/order-edit approvals), 基础资料 (sizes/styles/colours, 低库存设置 low-stock settings, FSA 稽核设置）, 数据 Data （操作记录 audit log, 登录记录 login records, backup, clear). Only uploaded data is visible to others.
-BULK ORDERS 大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
-SUIT 西装定制： 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then six site cards: 订单下单 Place Order, 客户管理 Customers, 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others.
+PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
+HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
+CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
+FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
+SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
 WAREHOUSE 仓储系统： 入库 Inbound/count sheets, 查货 Check: check China goods line by line against the procurement PO (tick/cross quantities) before one-click stock-in — domestic goods cannot be stocked directly without checking. 货物查询 Goods Lookup: search current stock by code/name; low-stock items show first in red with 库存不足 tag. 出库 Outbound: record stock-out with quantity and remark (needs outbound permission); stock deducts on outbound. Manual one-click upload like bulk; refresh and upload buttons are on the same row. Editing uploaded records needs approval; item codes cannot be changed.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
-General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it (suit history and FSA deductions submit automatically). If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
+General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
 return (Array.isArray(o.items)? o.items: []).reduce((sum, it) => {
@@ -9286,7 +9421,7 @@ async function aiDataContext(db, user, question) {
   const isHowTo = has('怎么', '如何', '怎样', 'how do', 'how to', 'how can');
   const wantArrears = has('欠款', '还欠', '欠多少', '未付清', 'arrears', 'owe', 'owed', 'unpaid', 'outstanding balance');
   const wantRisk = has('交货风险', 'delivery risk');
-  const wantDue = wantRisk || has('逾期', '快到期', '到期', 'overdue', 'due soon', 'due this', 'due in');
+  const wantDue = (wantRisk || has('逾期', '快到期', '到期', 'overdue', 'due soon', 'due this', 'due in')) && !has('待回访逾期', '回访逾期', '跟进逾期', 'overdue follow', 'follow-up overdue', 'followup overdue');
   const wantOrders = has('未交货', '没交货', 'undelivered', '哪些订单', '订单列表', 'which orders', 'open orders', 'pending orders');
   const wantQuote = has('报价参考', '报价', 'quote reference', 'price reference', '单价参考', '历史单价');
   const wantAnomaly = has('异常订单', '异常', 'abnormal order', 'unusual order');
@@ -9297,12 +9432,27 @@ async function aiDataContext(db, user, question) {
   const wantFsaTrend = has('扣分趋势', '哪类问题', '哪个组', 'deduction trend', 'fsa trend');
   const wantFsa = wantFsaTrend ||
     has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
+  const wantHardware = has('五金', 'hardware');
+  const wantFurniture = has('家具', 'furniture');
+  const wantFollowupRisk = has('待回访逾期', '回访逾期', '还没回访', '没打回访', '低分未处理', '低分还没', '低分待处理', 'overdue follow', 'follow-up overdue', 'followup overdue', 'open low score', 'unhandled low');
+  const wantFactoryRisk = (wantHardware || wantFurniture) && has('风险', '尾款', 'risk', 'balance');
+  const wantDormant = has('多久没下单', '没下单', '好久没', '长期没', '沉睡', '跟进日期已过', '跟进逾期', '哪些客户先联系', '先联系哪些', '客户价值', '重要客户', '可介绍', '交叉介绍', 'dormant', 'not ordered', 'no order for', 'which customers first', 'contact first', 'cross-sell', 'cross sell', 'important customers');
+  const wantNpsTrend = has('nps趋势', 'nps trend');
+  const wantPaymentRisk = has('回款风险', '回款慢', '欠款风险', 'payment risk', 'collection risk', 'slow payment');
+  const wantSales = has('销量趋势', '销售趋势', '卖得最好', '最好卖', 'sales trend', 'best selling', 'best-selling', 'top products');
+  const wantAnalysis = wantFollowupRisk || wantFactoryRisk || wantDormant ||
+    wantNpsTrend || wantPaymentRisk || wantSales;
+  const wantCustomers = has('客户名单', '多少客户', '几个客户', '潜在客户', 'customer list', 'how many customers', 'prospects');
+  const wantNpsData = has('nps是多少', 'nps多少', '现在的nps', '目前nps', '整体nps', 'current nps', 'nps now', '待回访有', '多少待回访', 'pending follow');
+  const wantFactoryData = (wantHardware || wantFurniture) && !wantFactoryRisk &&
+    has('订单', '未交货', '欠款', '到期', '逾期', '多少', '几个', '列表', 'order', 'undelivered', 'overdue', 'due', 'how many', 'list');
   const anyIntent = wantArrears || wantDue || wantOrders || wantQuote ||
-    wantAnomaly || wantStock || wantFsa;
+    wantAnomaly || wantStock || wantFsa || wantFactoryData || wantCustomers || wantNpsData || wantAnalysis;
   if (!anyIntent) return '';
   if (isHowTo && !wantRisk && !wantQuote && !wantAnomaly && !wantStale &&
-      !wantReplenish && !wantFsaTrend && !wantArrears && !wantDue &&
-      !wantOrders && !wantStock && !wantFsa) return '';
+      !wantReplenish && !wantFsaTrend && !wantArrears && !wantDue && !wantAnalysis &&
+      !wantOrders && !wantStock && !wantFsa && !wantCustomers && !wantNpsData &&
+      !(wantFactoryData && has('多少', '几个', '列表', 'how many', 'list', 'undelivered', '未交货'))) return '';
   const parts = [];
   const today = new Date().toISOString().slice(0, 10);
 
@@ -9624,6 +9774,508 @@ async function aiDataContext(db, user, question) {
                 .map((r) => `${r.emp_no} ${r.name}${r.team ? ' (' + r.team + ')' : ''} | this month -${r.deducted}, last month -${prevByNo[r.emp_no]}`).join('\n')
             : '\nNobody was deducted 10+ pts in both months.'));
       }
+    }
+  }
+
+  // Hardware / furniture orders, customers and NPS facts (read-only,
+  // permission-checked; tables are lazy-created so tolerate absence).
+  if (wantFactoryData || wantCustomers || wantNpsData) {
+    const admin = user.role === 'admin';
+    const facPerm = (f) => admin || hasPerm(user.permissions, 'factory', f + '_view');
+    const canPay = admin || hasPerm(user.permissions, 'factory', 'payment_view') || aiCanSeePay(user);
+    try {
+      if (wantFactoryData) {
+        const facs = [];
+        if (wantHardware) facs.push('hardware');
+        if (wantFurniture) facs.push('furniture');
+        for (const f of facs) {
+          if (!facPerm(f)) {
+            parts.push(`The user has NO permission to view ${f} factory orders. Do not give any ${f} order or money figures.`);
+            continue;
+          }
+          const res = await db.prepare(
+            'SELECT data FROM factory_orders WHERE deleted = 0 AND factory = ?').bind(f).all();
+          const rows = (res.results || []).map((r) => parseDataObject(r.data)).filter(Boolean);
+          const open = rows.filter((o) => o.status !== 'delivered' && o.status !== 'cancelled')
+            .sort((a, b) => String(a.delivery_date || '9999').localeCompare(String(b.delivery_date || '9999')));
+          const lines = open.slice(0, 15).map((o) => {
+            const total = (Array.isArray(o.items) ? o.items : [])
+              .reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.unit_price) || 0), 0);
+            const paid = (Array.isArray(o.payments) ? o.payments : [])
+              .reduce((sum, x) => sum + (Number(x.converted != null ? x.converted : x.amount) || 0), 0);
+            return `${o.order_no || o.id} | customer ${o.customer_name || o.company || '-'} | delivery ${o.delivery_date || '-'} | status ${o.status || 'pending'}` +
+              (canPay ? ` | total ${o.currency || 'ZMW'} ${Math.round(total)} | balance ${Math.round(total - paid)}` : '');
+          });
+          parts.push(`${f} factory undelivered orders: ${open.length} of ${rows.length} total (today ${today}).` +
+            (lines.length ? '\n' + lines.join('\n') : '\nNone open.') +
+            (canPay ? '' : '\nMoney figures are hidden: the user has no payment-view permission.'));
+        }
+      }
+      if (wantCustomers || wantNpsData) {
+        if (!admin && !hasPerm(user.permissions, 'crm', 'view')) {
+          parts.push('The user has NO permission to view customers/NPS. Do not give customer or NPS figures.');
+        } else {
+          if (wantCustomers) {
+            const res = await db.prepare('SELECT data FROM crm_customers WHERE deleted = 0').all();
+            const custs = (res.results || []).map((r) => parseDataObject(r.data)).filter(Boolean);
+            const byStatus = {};
+            for (const c of custs) byStatus[c.status || 'potential'] = (byStatus[c.status || 'potential'] || 0) + 1;
+            parts.push(`Customers in Customer Management: ${custs.length} total. By status: ` +
+              Object.keys(byStatus).map((k) => `${k} ${byStatus[k]}`).join(', ') + '.');
+          }
+          if (wantNpsData) {
+            const res = await db.prepare('SELECT data FROM crm_surveys WHERE deleted = 0').all();
+            const svs = (res.results || []).map((r) => parseDataObject(r.data)).filter(Boolean);
+            const scored = svs.filter((v) => v && v.nps != null && v.contact_result !== 'unreachable');
+            const byFac = {};
+            for (const v of scored) {
+              const f = v.factory || 'garment';
+              byFac[f] = byFac[f] || { n: 0, prom: 0, detr: 0 };
+              byFac[f].n++;
+              if (Number(v.nps) >= 9) byFac[f].prom++;
+              else if (Number(v.nps) <= 6) byFac[f].detr++;
+            }
+            const facLines = Object.keys(byFac).map((f) => {
+              const x = byFac[f];
+              const nps = x.n ? Math.round((x.prom - x.detr) / x.n * 100) : null;
+              return `${f}: NPS ${nps} from ${x.n} follow-up(s) (${x.prom} promoters, ${x.detr} detractors)`;
+            });
+            const pending = svs.filter((v) => v && v.nps == null && v.contact_result !== 'unreachable').length;
+            const lowOpen = scored.filter((v) => Number(v.nps) <= 6 && v.low_status === 'open').length;
+            parts.push('Overall NPS by factory (promoter % - detractor %):\n' +
+              (facLines.length ? facLines.join('\n') : 'No scored follow-ups yet.') +
+              `\nPending follow-up surveys recorded: ${pending}. Low scores (<=6) still open: ${lowOpen}.`);
+          }
+        }
+      }
+    } catch (e) {
+      parts.push('Customer/factory data could not be loaded; suggest checking the Customers or Orders page directly. Do not invent figures.');
+    }
+  }
+  // ---- AI analysis pack: overdue follow-ups / low scores, hardware &
+  // furniture delivery+balance risk, dormant & priority customers,
+  // NPS trend, payment risk, factory-order anomalies, sales trend.
+  // Server-computed from uploaded rows only; read-only; amounts only
+  // with payment permission; small samples are labelled, never padded.
+  if (wantAnalysis || wantAnomaly) {
+    const adminA = user.role === 'admin';
+    const crmView = adminA || hasPerm(user.permissions, 'crm', 'view');
+    const crmSurvey = adminA || hasPerm(user.permissions, 'crm', 'survey');
+    const facView = (f) => adminA || hasPerm(user.permissions, 'factory', f + '_view');
+    const bulkView = adminA || hasPerm(user.permissions, 'bulk', 'view');
+    const suitView = adminA || hasPerm(user.permissions, 'suit', 'view');
+    const canPayA = adminA || hasPerm(user.permissions, 'factory', 'payment_view') ||
+      hasPerm(user.permissions, 'crm', 'amount_view') || aiCanSeePay(user);
+    const loadRows = async (table, where = '') => {
+      try {
+        const res = await db.prepare(`SELECT id, data FROM ${table} WHERE deleted = 0 ${where}`).all();
+        return (res.results || []).map((r) => {
+          const o = parseDataObject(r.data);
+          if (o && !o.id) o.id = r.id;
+          return o;
+        }).filter(Boolean);
+      } catch { return []; }
+    };
+    const dayMs = 86400000;
+    const todayMs = Date.parse(today + 'T00:00:00Z');
+    const dateOnly = (v) => {
+      const ms = parseDateMs(v);
+      return ms == null ? '' : new Date(ms).toISOString().slice(0, 10);
+    };
+    const daysBetween = (from, toMs) => {
+      const ms = parseDateMs(from);
+      return ms == null ? null : Math.floor((toMs - Date.parse(dateOnly(from) + 'T00:00:00Z')) / dayMs);
+    };
+    const median = (arr) => {
+      const a = arr.filter((n) => Number.isFinite(n)).sort((x, y) => x - y);
+      if (!a.length) return null;
+      const m = Math.floor(a.length / 2);
+      return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+    };
+    const itemQtyOf = (it) => {
+      if (it && it.sizes && typeof it.sizes === 'object') {
+        return Object.keys(it.sizes).reduce((sum, k) => sum + (Number(it.sizes[k]) || 0), 0);
+      }
+      return Number(it && (it.qty != null ? it.qty : it.quantity)) || 0;
+    };
+    const orderTotalOf = (o) => {
+      const items = Array.isArray(o.items) ? o.items : [];
+      const t = items.reduce((sum, it) => sum + itemQtyOf(it) * (Number(it.unit_price) || 0), 0);
+      return t || Number(o.total) || Number(o.amount) || Number(o.price) || 0;
+    };
+    const orderPaidOf = (o) => {
+      const pays = Array.isArray(o.payments) ? o.payments : [];
+      if (pays.length) return pays.reduce((sum, x) => sum + (Number(x.converted != null ? x.converted : x.amount) || 0), 0);
+      return Number(o.deposit) || 0;
+    };
+    const custNameOf = (o, custById) => {
+      const c = o.customer_id ? custById.get(o.customer_id) : null;
+      return o.customer_name || o.company || (c && (c.name || c.company)) || '-';
+    };
+    const clerkOf = (o) => o.responsible_clerk || o.owner_name || o.owner ||
+      o.created_by_name || o.created_by || o.assigned_to || '-';
+    const noneNote = 'None found. Say plainly there is none right now; do not invent any.';
+    try {
+      const [customers, surveys, factoryOrders, bulkOrders, suitOrders] = await Promise.all([
+        loadRows('crm_customers'), loadRows('crm_surveys'),
+        loadRows('factory_orders'), loadRows('bulk_orders'), loadRows('suit_orders'),
+      ]);
+      const custById = new Map(customers.map((c) => [c.id, c]));
+      const contacted = new Set(surveys
+        .filter((v) => v.contact_result === 'contacted')
+        .map((v) => `${v.order_source}:${v.order_id}`));
+      const allOrders = [
+        ...bulkOrders.map((o) => ({ o, factory: 'garment', source: 'bulk' })),
+        ...factoryOrders.map((o) => ({ o, factory: o.factory || 'hardware', source: 'factory' })),
+      ];
+      const visibleOrder = (factory) => factory === 'garment' ? bulkView : facView(factory);
+
+      if (wantFollowupRisk) {
+        if (!crmView && !crmSurvey) {
+          parts.push('The user has NO permission to view customers/follow-ups. Do not give follow-up or low-score names or figures.');
+        } else {
+          const overdue = [];
+          for (const { o, factory, source } of allOrders) {
+            if (o.status !== 'delivered' || o.status === 'cancelled') continue;
+            if (contacted.has(`${source}:${o.id}`) || contacted.has(`${factory}:${o.id}`)) continue;
+            const dueRaw = o.survey_due_date ||
+              (parseDateMs(o.delivered_at || o.delivery_date) != null
+                ? new Date(parseDateMs(o.delivered_at || o.delivery_date) + 2 * dayMs).toISOString().slice(0, 10)
+                : '');
+            if (!dueRaw) continue;
+            const od = daysBetween(dueRaw, todayMs);
+            if (od != null && od >= 1) {
+              overdue.push({ o, factory, due: dateOnly(dueRaw), od });
+            }
+          }
+          overdue.sort((a, b) => b.od - a.od);
+          const lowOpen = surveys
+            .filter((v) => v.contact_result === 'contacted' && Number(v.nps) <= 6 &&
+              v.low_status !== 'closed' && !String(v.low_handling || '').trim())
+            .sort((a, b) => Number(a.nps) - Number(b.nps));
+          parts.push(
+            `Overdue follow-ups (delivered, due date = delivery + 2 days, still not called; today ${today}): ${overdue.length}.` +
+            (overdue.length ? '\n' + overdue.slice(0, 20).map(({ o, factory, due, od }) =>
+              `${factory} | ${o.order_no || o.id} | customer ${custNameOf(o, custById)} | due ${due} | OVERDUE ${od} day(s) | responsible clerk ${clerkOf(o)}`).join('\n') +
+              (overdue.length > 20 ? `\n...and ${overdue.length - 20} more not listed.` : '')
+              : ' ' + noneNote) +
+            `\nOpen low scores (NPS <= 6, no handling result recorded, not closed): ${lowOpen.length}.` +
+            (lowOpen.length ? '\n' + lowOpen.slice(0, 20).map((v) => {
+              const c = v.customer_id ? custById.get(v.customer_id) : null;
+              return `${v.factory || '-'} | customer ${(c && (c.name || c.company)) || v.customer_name || '-'} | order ${v.order_no || v.order_id || '-'} | NPS ${v.nps} | ${dateOnly(v.created_at || v.updated_at) || '-'} | clerk ${clerkOf(v)}${v.reason ? ' | reason: ' + v.reason : ''}`;
+            }).join('\n') : ' ' + noneNote));
+        }
+      }
+
+      if (wantFactoryRisk) {
+        for (const f of ['hardware', 'furniture']) {
+          if ((f === 'hardware' && !wantHardware && wantFurniture) ||
+              (f === 'furniture' && !wantFurniture && wantHardware)) continue;
+          if (!facView(f)) {
+            parts.push(`The user has NO permission to view ${f} factory orders. Do not give any ${f} risk or money figures.`);
+            continue;
+          }
+          const rows = factoryOrders.filter((o) => (o.factory || 'hardware') === f && o.status !== 'cancelled');
+          const undelivered = rows.filter((o) => o.status !== 'delivered');
+          const risk = undelivered.map((o) => ({ o, d: aiDaysFrom(today, dateOnly(o.delivery_date)) }))
+            .filter((x) => x.d !== null && x.d <= 3)
+            .sort((a, b) => a.d - b.d);
+          const balOverdue = rows.filter((o) => o.status === 'delivered')
+            .map((o) => {
+              const balance = Math.round((orderTotalOf(o) - orderPaidOf(o)) * 100) / 100;
+              const base = o.delivered_at || o.delivery_date;
+              const od = daysBetween(base, todayMs);
+              return { o, balance, od };
+            })
+            .filter((x) => x.balance > 0.005 && x.od != null && x.od >= 1)
+            .sort((a, b) => b.od - a.od);
+          const line = (o, extra) => `${o.order_no || o.id} | customer ${custNameOf(o, custById)} | delivery ${dateOnly(o.delivery_date) || '-'} | status ${o.status || 'pending'} | clerk ${clerkOf(o)}${extra || ''}`;
+          parts.push(
+            `${f} delivery & balance risk (today ${today}): undelivered overdue or due within 3 days: ${risk.length}; delivered with balance still owing past delivery: ${balOverdue.length}.` +
+            (risk.length ? '\nDELIVERY RISK:\n' + risk.slice(0, 15).map(({ o, d }) =>
+              line(o, d < 0 ? ` | OVERDUE by ${-d} day(s)` : ` | due in ${d} day(s)`)).join('\n') : '\nNo delivery risk orders. ' + noneNote) +
+            (balOverdue.length ? '\nBALANCE OVERDUE:\n' + balOverdue.slice(0, 15).map(({ o, balance, od }) =>
+              line(o, ` | balance overdue ${od} day(s)` + (canPayA ? ` | still owing ${o.currency || 'ZMW'} ${balance}` : ''))).join('\n')
+              : '\nNo delivered orders with overdue balance. ' + noneNote) +
+            (canPayA ? '' : '\nMoney amounts are hidden: the user has no payment-view permission. Do not give amounts.'));
+        }
+      }
+
+      // Per-customer order history (permission-filtered) shared by the
+      // dormant/priority and payment-risk sections.
+      const custHistory = () => {
+        const map = new Map();
+        for (const c of customers) {
+          map.set(c.id, { c, orders: [], total: 0, lastMs: 0, factories: new Set(),
+            owing: 0, overdueBal: [], payDays: [] });
+        }
+        for (const { o, factory } of allOrders) {
+          if (o.status === 'cancelled' || !visibleOrder(factory)) continue;
+          let h = o.customer_id ? map.get(o.customer_id) : null;
+          if (!h && o.crm_customer_id) h = map.get(o.crm_customer_id);
+          if (!h) continue;
+          const total = orderTotalOf(o);
+          const balance = Math.round((total - orderPaidOf(o)) * 100) / 100;
+          const createdMs = parseDateMs(o.created_at || o.order_date || o.date) || 0;
+          h.orders.push(o); h.total += total; h.factories.add(factory);
+          if (createdMs > h.lastMs) h.lastMs = createdMs;
+          if (balance > 0.005) {
+            h.owing += balance;
+            if (o.status === 'delivered') {
+              const od = daysBetween(o.delivered_at || o.delivery_date, todayMs);
+              if (od != null && od >= 1) h.overdueBal.push({ o, factory, balance, od });
+            }
+          } else if (total > 0 && Array.isArray(o.payments) && o.payments.length && createdMs) {
+            const lastPayMs = Math.max(...o.payments.map((x) =>
+              parseDateMs(x.date || x.created_at) || 0));
+            if (lastPayMs >= createdMs) h.payDays.push(Math.round((lastPayMs - createdMs) / dayMs));
+          }
+        }
+        return [...map.values()];
+      };
+
+      if (wantDormant) {
+        if (!crmView) {
+          parts.push('The user has NO permission to view customers. Do not give customer names or figures.');
+        } else {
+          const hist = custHistory();
+          const buyers = hist.filter((h) => h.orders.length);
+          const totals = buyers.map((h) => h.total).sort((a, b) => b - a);
+          const topCut = totals.length ? totals[Math.max(0, Math.ceil(totals.length * 0.25) - 1)] : Infinity;
+          const rows = hist.map((h) => {
+            const dormantDays = h.lastMs ? Math.floor((todayMs - Date.parse(dateOnly(h.lastMs) + 'T00:00:00Z')) / dayMs) : null;
+            const important = h.orders.length >= 3 ||
+              (canPayA && h.orders.length >= 2 && h.total >= topCut && h.total > 0);
+            const bought = ['garment', 'hardware', 'furniture'].filter((f) => h.factories.has(f));
+            const cross = h.orders.length && bought.length < 3
+              ? ['garment', 'hardware', 'furniture'].filter((f) => !h.factories.has(f)) : [];
+            const nextFu = h.c.next_followup_date || h.c.next_follow_up || '';
+            const fuOd = nextFu ? daysBetween(nextFu, todayMs) : null;
+            const prospectOverdue = !h.orders.length && fuOd != null && fuOd >= 1 &&
+              (h.c.status || 'potential') !== 'ordered';
+            return { h, dormantDays, important, bought, cross, nextFu, fuOd, prospectOverdue,
+              dormant: dormantDays != null && dormantDays >= 90 };
+          });
+          const important = rows.filter((r) => r.important);
+          const dormant = rows.filter((r) => r.dormant).sort((a, b) => b.dormantDays - a.dormantDays);
+          const crossRows = rows.filter((r) => r.cross.length);
+          const prospect = rows.filter((r) => r.prospectOverdue).sort((a, b) => b.fuOd - a.fuOd);
+          const priority = rows
+            .filter((r) => r.dormant || r.prospectOverdue || (r.important && r.cross.length))
+            .map((r) => ({ r, score: (r.important ? 4 : 0) + (r.dormant ? 3 : 0) +
+              (r.prospectOverdue ? 3 : 0) + (r.cross.length ? 1 : 0) }))
+            .sort((a, b) => b.score - a.score || (b.r.dormantDays || 0) - (a.r.dormantDays || 0))
+            .slice(0, 15);
+          const fmtRow = (r) => {
+            const c = r.h.c;
+            const reasons = [];
+            if (r.important) reasons.push('important customer');
+            if (r.dormant) reasons.push(`no order for ${r.dormantDays} day(s), last order ${dateOnly(r.h.lastMs)}`);
+            if (r.cross.length) reasons.push(`bought ${r.bought.join('/') || 'none'}, can introduce ${r.cross.join('/')}`);
+            if (r.prospectOverdue) reasons.push(`prospect follow-up date ${dateOnly(r.nextFu)} passed ${r.fuOd} day(s) ago`);
+            return `${c.name || c.company || '-'}${c.company && c.name ? ' / ' + c.company : ''} | orders ${r.h.orders.length}` +
+              (canPayA && r.h.total ? ` | cumulative ${Math.round(r.h.total)}` : '') +
+              ` | ${reasons.join('; ')} | clerk ${c.assigned_to || c.owner_name || c.owner || '-'}`;
+          };
+          parts.push(
+            `Customer value / dormant / cross-sell (today ${today}; dormant = ordered before but no new order for 90+ days): ` +
+            `important ${important.length}, dormant ${dormant.length}, can-introduce-other-factory ${crossRows.length}, prospect follow-up date passed ${prospect.length}. ` +
+            'Staff decide who to visit or send promotions to; never auto-contact customers.' +
+            (priority.length ? '\nCONTACT FIRST (priority order, with reasons):\n' +
+              priority.map(({ r }) => fmtRow(r)).join('\n') : '\n' + noneNote) +
+            (canPayA ? '' : '\nCumulative amounts are hidden: no payment-view permission. Do not give amounts.'));
+        }
+      }
+
+      if (wantPaymentRisk) {
+        if (!crmView) {
+          parts.push('The user has NO permission to view customers. Do not give customer or money figures.');
+        } else if (!canPayA) {
+          parts.push('The user has NO payment-view permission. Do not give any amounts, owing figures or customer money details; only tell them to confirm payment status with the person in charge （请与负责人确认收款）.');
+        } else {
+          const hist = custHistory().filter((h) => h.owing > 0.005 || h.overdueBal.length);
+          const rows = hist.map((h) => {
+            const maxOd = h.overdueBal.length ? Math.max(...h.overdueBal.map((x) => x.od)) : 0;
+            const avgPay = h.payDays.length
+              ? Math.round(h.payDays.reduce((a, b) => a + b, 0) / h.payDays.length) : null;
+            const risk = (h.overdueBal.length && maxOd >= 30) ? 'high'
+              : (h.overdueBal.length || (avgPay != null && avgPay > 30)) ? 'medium' : 'low';
+            const deposit = risk === 'high' ? 50 : risk === 'medium' ? 30 : 20;
+            return { h, maxOd, avgPay, risk, deposit };
+          }).sort((a, b) => b.maxOd - a.maxOd || b.h.owing - a.h.owing);
+          parts.push(
+            `Payment/collection risk (today ${today}): ${rows.length} customer(s) with money still owing. ` +
+            'Suggested deposit percentages are suggestions only; the human decides.' +
+            (rows.length ? '\n' + rows.slice(0, 15).map(({ h, maxOd, avgPay, risk, deposit }) =>
+              `${h.c.name || h.c.company || '-'} | owing ${Math.round(h.owing * 100) / 100} | overdue balance orders ${h.overdueBal.length}` +
+              (maxOd ? `, longest ${maxOd} day(s)` : '') +
+              ` | average payment days ${avgPay == null ? 'no fully-paid history' : avgPay} | risk ${risk} | suggested deposit ${deposit}% (suggestion only)`).join('\n')
+              : '\n' + noneNote));
+        }
+      }
+
+      if (wantNpsTrend) {
+        if (!crmView && !crmSurvey) {
+          parts.push('The user has NO permission to view customers/NPS. Do not give NPS figures.');
+        } else {
+          const scored = surveys.filter((v) => v.contact_result === 'contacted' &&
+            typeof v.nps === 'number' && Number.isFinite(v.nps));
+          const curFrom = todayMs - 30 * dayMs;
+          const prevFrom = todayMs - 60 * dayMs;
+          const bucket = (list) => {
+            const cur = list.filter((v) => (parseDateMs(v.created_at || v.updated_at) || 0) >= curFrom);
+            const prev = list.filter((v) => {
+              const ms = parseDateMs(v.created_at || v.updated_at) || 0;
+              return ms >= prevFrom && ms < curFrom;
+            });
+            const npsOf = (a) => a.length
+              ? Math.round((a.filter((v) => v.nps >= 9).length -
+                  a.filter((v) => v.nps <= 6).length) / a.length * 100) : null;
+            return { curN: cur.length, prevN: prev.length, cur: npsOf(cur), prev: npsOf(prev) };
+          };
+          const fmt = (label, b) => {
+            const small = b.curN < 5 || b.prevN < 5;
+            const delta = (b.cur != null && b.prev != null)
+              ? ` | change ${b.cur - b.prev >= 0 ? '+' : ''}${b.cur - b.prev}` : ' | no previous-period comparison';
+            return `${label}: last 30 days NPS ${b.cur == null ? 'no data' : b.cur} from ${b.curN} follow-up(s); ` +
+              `previous 30 days NPS ${b.prev == null ? 'no data' : b.prev} from ${b.prevN}${delta}` +
+              (small ? ' | SMALL SAMPLE: say the count is small and this is for reference only, do not draw firm conclusions' : '');
+          };
+          const lines = [];
+          for (const f of ['garment', 'hardware', 'furniture', 'foreign_trade']) {
+            lines.push(fmt(f, bucket(scored.filter((v) => (v.factory || 'garment') === f))));
+          }
+          const owners = [...new Set(scored.map((v) => v.owner_name || v.owner || '').filter(Boolean))];
+          for (const name of owners.slice(0, 10)) {
+            lines.push(fmt('clerk ' + name, bucket(scored.filter((v) => (v.owner_name || v.owner) === name))));
+          }
+          parts.push('NPS trend (last 30 days vs previous 30 days; personal = by responsible clerk, plus each category):\n' +
+            (scored.length ? lines.join('\n') : 'No scored follow-ups yet. ' + noneNote));
+        }
+      }
+
+      if (wantAnomaly) {
+        const flagged = [];
+        for (const f of ['hardware', 'furniture']) {
+          if (!facView(f)) continue;
+          const rows = factoryOrders.filter((o) => (o.factory || 'hardware') === f && o.status !== 'cancelled');
+          const priceHist = new Map(); const qtyHist = new Map();
+          const keyOf = (o, it) => it.product_id || String(it.name || '').trim().toLowerCase();
+          for (const o of rows) {
+            for (const it of (Array.isArray(o.items) ? o.items : [])) {
+              const k = keyOf(o, it); if (!k) continue;
+              if (Number(it.unit_price) > 0) {
+                if (!priceHist.has(k)) priceHist.set(k, []);
+                priceHist.get(k).push({ id: o.id, price: Number(it.unit_price) });
+              }
+              if (itemQtyOf(it) > 0) {
+                if (!qtyHist.has(k)) qtyHist.set(k, []);
+                qtyHist.get(k).push({ id: o.id, qty: itemQtyOf(it) });
+              }
+            }
+          }
+          for (const o of rows) {
+            const reasons = [];
+            const d = aiDaysFrom(today, dateOnly(o.delivery_date));
+            if (o.status !== 'delivered' && d !== null && d < 0) reasons.push(`delivery date passed ${-d} day(s), not delivered`);
+            if (!o.phone && !o.customer_phone && !o.whatsapp) reasons.push('no phone filled');
+            if (!o.delivery_address) reasons.push('no delivery address filled');
+            if (orderTotalOf(o) > 0 && orderPaidOf(o) <= 0) reasons.push('no deposit/payment recorded');
+            for (const it of (Array.isArray(o.items) ? o.items : [])) {
+              const k = keyOf(o, it); if (!k) continue;
+              const prices = (priceHist.get(k) || []).filter((x) => x.id !== o.id).map((x) => x.price);
+              const medP = prices.length >= 3 ? median(prices) : null;
+              if (medP && Number(it.unit_price) > 0 &&
+                  Math.abs(Number(it.unit_price) - medP) / medP > 0.2) {
+                reasons.push(`"${it.name || k}" unit price ${it.unit_price} vs historical median ${Math.round(medP * 100) / 100} (over 20% ${Number(it.unit_price) > medP ? 'higher' : 'lower'})`);
+              }
+              const qtys = (qtyHist.get(k) || []).filter((x) => x.id !== o.id).map((x) => x.qty);
+              const medQ = qtys.length >= 3 ? median(qtys) : null;
+              if (medQ && itemQtyOf(it) > medQ * 3) {
+                reasons.push(`"${it.name || k}" quantity ${itemQtyOf(it)} is over 3x historical median ${medQ}`);
+              }
+            }
+            if (reasons.length) flagged.push({ o, f, reasons });
+          }
+        }
+        parts.push(`Hardware/furniture abnormal-order check (price over 20% from historical median / qty over 3x median, only when at least 3 historical samples; delivery passed; missing phone/address/deposit): ${flagged.length} flagged.` +
+          (flagged.length ? '\n' + flagged.slice(0, 15).map(({ o, f, reasons }) =>
+            `${f} | ${o.order_no || o.id} | customer ${custNameOf(o, custById)} | ${reasons.join('; ')}`).join('\n')
+            : ' ' + noneNote));
+      }
+
+      if (wantSales) {
+        const months = [];
+        const base = new Date(todayMs);
+        for (let i = 5; i >= 0; i--) {
+          const d = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() - i, 1));
+          months.push(d.toISOString().slice(0, 7));
+        }
+        const cats = [
+          { key: 'garment', label: 'Garment 制衣', ok: bulkView, rows: bulkOrders },
+          { key: 'hardware', label: 'Hardware 五金', ok: facView('hardware'),
+            rows: factoryOrders.filter((o) => (o.factory || 'hardware') === 'hardware') },
+          { key: 'furniture', label: 'Furniture 家具', ok: facView('furniture'),
+            rows: factoryOrders.filter((o) => o.factory === 'furniture') },
+          { key: 'suit', label: 'Suit 西装', ok: suitView, rows: suitOrders },
+        ];
+        const sections = [];
+        for (const cat of cats) {
+          if (!cat.ok) {
+            sections.push(`${cat.label}: NO permission to view. Do not give figures.`);
+            continue;
+          }
+          const rows = cat.rows.filter((o) => o.status !== 'cancelled');
+          const per = months.map((m) => ({ m, orders: 0, qty: 0, amount: 0 }));
+          const best = new Map();
+          for (const o of rows) {
+            const mk = dateOnly(o.created_at || o.order_date || o.date).slice(0, 7);
+            const idx = months.indexOf(mk);
+            const items = Array.isArray(o.items) ? o.items : [];
+            const qty = items.length ? items.reduce((sum, it) => sum + itemQtyOf(it), 0)
+              : (Number(o.quantity || o.qty || o.pieces) || 1);
+            if (idx >= 0) {
+              per[idx].orders++; per[idx].qty += qty; per[idx].amount += orderTotalOf(o);
+              for (const it of items) {
+                const name = String(it.category || it.style || it.name || it.style_no || '').trim();
+                if (!name) continue;
+                const b = best.get(name) || { name, qty: 0, orders: 0 };
+                b.qty += itemQtyOf(it); b.orders++;
+                best.set(name, b);
+              }
+              if (!items.length && cat.key === 'suit') {
+                const name = String(o.garments || o.items_text || 'Suit').trim();
+                const b = best.get(name) || { name, qty: 0, orders: 0 };
+                b.qty += qty; b.orders++;
+                best.set(name, b);
+              }
+            }
+          }
+          const monthsWithData = per.filter((x) => x.orders > 0).length;
+          const maxOrders = Math.max(1, ...per.map((x) => x.orders));
+          const bar = (n) => '█'.repeat(Math.max(0, Math.round(n / maxOrders * 10))) || '·';
+          const last = per[per.length - 1], prev = per[per.length - 2];
+          const last3 = per.slice(3).reduce((s2, x) => s2 + x.orders, 0);
+          const prev3 = per.slice(0, 3).reduce((s2, x) => s2 + x.orders, 0);
+          const top = [...best.values()].sort((a, b) => b.qty - a.qty || b.orders - a.orders).slice(0, 3);
+          sections.push(
+            `${cat.label} sales, last 6 months (orders / qty${canPayA ? ' / amount' : ''}):\n` +
+            per.map((x) => `${x.m} ${bar(x.orders)} ${x.orders} order(s), qty ${x.qty}` +
+              (canPayA ? `, amount ${Math.round(x.amount)}` : '')).join('\n') +
+            `\nThis month vs last month orders: ${last.orders} vs ${prev.orders} (${last.orders - prev.orders >= 0 ? '+' : ''}${last.orders - prev.orders}); last 3 months vs previous 3: ${last3} vs ${prev3} (${last3 - prev3 >= 0 ? '+' : ''}${last3 - prev3}).` +
+            (top.length ? `\nBest sellers (last 6 months, by quantity): ` +
+              top.map((b, i) => `${i + 1}. ${b.name} qty ${b.qty} in ${b.orders} order line(s)`).join('; ') + '.'
+              : '\nNo best-seller data in the last 6 months.') +
+            (monthsWithData < 3
+              ? `\nSMALL DATA: only ${monthsWithData} month(s) with orders. Say data is still little and the trend is for reference only; do not invent forecasts.`
+              : ''));
+        }
+        parts.push('Sales trend by factory (uploaded orders only; copy the text bars into the answer):\n' +
+          sections.join('\n\n') +
+          (canPayA ? '' : '\nAmounts are hidden: no payment-view permission. Only give order counts and quantities.'));
+      }
+    } catch (e) {
+      parts.push('Analysis data could not be loaded; suggest checking the Customers or Orders page directly. Do not invent figures.');
     }
   }
   return parts.join('\n\n');
