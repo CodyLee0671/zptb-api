@@ -1379,10 +1379,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-progress',
+    version: 'hub-2026-12-24-bigscreen',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'The office TV big screen now rotates four separate categories — Garment, Hardware, Furniture and Suit orders — never mixed, each page titled by factory. Hardware and Furniture order forms also have a clear Add Photos / Files button for drawings and sample photos (camera or album, saved on device, sent on Upload).',
+        zh: '办公室电视大屏现在按制衣、五金、家具、西装四类分开轮流播放，不混在一起，每页写清哪个厂。五金、家具下单也加了明显的「添加附件图片/文件」按钮，图纸样品照片可拍照或选相册，先存本机点上传才传。',
+      },
       {
         en: 'Hub home Order Progress now has four boxes — Garment, Hardware, Furniture and Suit undelivered orders — each with its own count, due dates and red/yellow urgency colours. Tap an order to open that factory\'s order lookup. You only see the factories you have permission for.',
         zh: '工作台首页订单进度现在是四个框：制衣厂、五金厂、家具厂、西装定制未交货订单，每框有数量、交货日期和红黄到期提醒，点订单进对应工厂查订单。只显示你有权限看的工厂。',
