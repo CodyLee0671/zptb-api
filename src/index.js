@@ -227,7 +227,12 @@ function defaultPermissions(role) {
       fsa: { view: true, deduct: true, manage: true, employees: true, standards: true },
       ai: { chat: true },
       // v22 approval permissions: five approval types, per person.
-      approve: { delete: true, edit: true, bulk_edit: true, bulk_delete: true, payment_delete: true },
+      // v33 adds factory_edit / factory_delete /
+      // factory_payment_delete / survey_edit.
+      approve: { delete: true, edit: true, bulk_edit: true, bulk_delete: true, payment_delete: true, factory_edit: true, factory_delete: true, factory_payment_delete: true, survey_edit: true },
+      // v33 hardware/furniture factory orders + CRM/NPS surveys.
+      factory: { hardware_view: true, hardware_create: true, hardware_edit: true, furniture_view: true, furniture_create: true, furniture_edit: true, product_manage: true, payment_view: true, payment_add: true, export: true },
+      crm: { view: true, create: true, edit: true, survey: true, export: true, amount_view: true },
       admin: { users: true, permissions: true, approveDelete: true, clear: true },
     };
   }
@@ -263,7 +268,12 @@ function defaultPermissions(role) {
     ai: { chat: false },
     // v22: approval switches are opt-in; derivation for accounts
     // stored before this key existed is in parsePermissions.
-    approve: { delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false },
+    approve: { delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false, factory_edit: false, factory_delete: false, factory_payment_delete: false, survey_edit: false },
+    // v33: factory/CRM switches are opt-in in the stored shape;
+    // duty derivation for accounts stored before these keys
+    // existed is in parsePermissions.
+    factory: { hardware_view: false, hardware_create: false, hardware_edit: false, furniture_view: false, furniture_create: false, furniture_edit: false, product_manage: false, payment_view: false, payment_add: false, export: false },
+    crm: { view: false, create: false, edit: false, survey: false, export: false, amount_view: false },
     admin: { users: false, permissions: false, approveDelete: false, clear: false },
   };
 }
@@ -345,6 +355,33 @@ function validateLearnPermInput(permissions) {
     }
   }
 }
+// v33 duty derivation for the factory/CRM sections, applied only
+// when the stored JSON has no explicit factory/crm object (every
+// account created before v33). 老板 / 文员A run all three factories
+// and the customer pool, so both sections open fully; 文员 / 文员B /
+// 采购 / 程序员 work the customer pool and surveys but see no
+// amounts, cannot export, and get no factory-order access until an
+// admin ticks it. An explicitly stored object is authoritative.
+function deriveFactoryCrmPermissions(out, parsed, duty) {
+  const fullAccess = duty === '老板' || duty === '文员A';
+  const clerkLike = ['文员', '文员B', '采购', '程序员'].includes(duty);
+  const factoryStored = parsed ? parsed.factory : null;
+  if (!factoryStored || typeof factoryStored !== 'object' || Array.isArray(factoryStored)) {
+    if (fullAccess) for (const k of Object.keys(out.factory)) out.factory[k] = true;
+  }
+  const crmStored = parsed ? parsed.crm : null;
+  if (!crmStored || typeof crmStored !== 'object' || Array.isArray(crmStored)) {
+    if (fullAccess) {
+      for (const k of Object.keys(out.crm)) out.crm[k] = true;
+    } else if (clerkLike) {
+      out.crm.view = true;
+      out.crm.create = true;
+      out.crm.edit = true;
+      out.crm.survey = true;
+      // amount_view / export stay false for clerk-like duties.
+    }
+  }
+}
 function parsePermissions(raw, role, duty = '') {
   let parsed = null;
   try {
@@ -366,9 +403,21 @@ function parsePermissions(raw, role, duty = '') {
     if (!adminOut.bulk.payment_view) adminOut.bulk.payment_add = false;
     // v22: admins always hold every approval permission.
     for (const k of Object.keys(adminOut.approve)) adminOut.approve[k] = true;
+    // v33: admins always hold every factory/CRM permission.
+    for (const k of Object.keys(adminOut.factory)) adminOut.factory[k] = true;
+    for (const k of Object.keys(adminOut.crm)) adminOut.crm[k] = true;
     return adminOut;
   }
-  if (Object.keys(parsed).length === 0) return blankPermissions();
+  if (Object.keys(parsed).length === 0) {
+    // Empty stored shape: stay blank for the legacy sections, but
+    // the v33 factory/CRM + approval derivation still applies by
+    // duty (there is no explicit object to be authoritative).
+    const blank = blankPermissions();
+    deriveFactoryCrmPermissions(blank, parsed, duty);
+    const derived = duty === '老板' || duty === '文员A';
+    for (const k of Object.keys(blank.approve)) blank.approve[k] = derived;
+    return blank;
+  }
   // Stored staff permissions are authoritative: missing keys are
   // false, never auto-completed from the broad staff defaults. The
   // one legacy exception is warehouse.outbound — accounts created
@@ -428,6 +477,9 @@ function parsePermissions(raw, role, duty = '') {
   // on (their previous approval rights), everyone else off. An
   // explicitly stored boolean always wins, so an admin can turn a
   // single approval type off for a bulk.approve holder in the hub.
+  // v33 factory/CRM sections: derive from duty when no explicit
+  // object is stored (see deriveFactoryCrmPermissions).
+  deriveFactoryCrmPermissions(out, parsed, duty);
   const approveDerived = out.bulk.approve === true || duty === '老板' || duty === '文员A';
   const approveStored = parsed.approve;
   for (const k of Object.keys(out.approve)) {
@@ -674,6 +726,39 @@ async function ensureAuxTables(db) {
     db.prepare(`CREATE TABLE IF NOT EXISTS notification_prefs (
       user_id TEXT PRIMARY KEY, prefs_json TEXT NOT NULL DEFAULT '{}',
       updated_at INTEGER NOT NULL)`),
+    // v33 CRM + hardware/furniture factory orders + NPS surveys +
+    // their approval queue (document-per-entity, data is JSON).
+    db.prepare(`CREATE TABLE IF NOT EXISTS crm_customers (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_crm_customers_updated ON crm_customers(updated_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS factory_products (
+      id TEXT PRIMARY KEY, factory TEXT NOT NULL, data TEXT NOT NULL,
+      updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+      updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_products_factory ON factory_products(factory, deleted)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS factory_orders (
+      id TEXT PRIMARY KEY, factory TEXT NOT NULL, customer_id TEXT,
+      data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_orders_factory ON factory_orders(factory, deleted)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_orders_customer ON factory_orders(customer_id)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS crm_surveys (
+      id TEXT PRIMARY KEY, customer_id TEXT, order_source TEXT,
+      order_id TEXT, factory TEXT, data TEXT NOT NULL,
+      updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+      updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_crm_surveys_order ON crm_surveys(order_source, order_id)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_crm_surveys_factory ON crm_surveys(factory, deleted)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS factory_approval_requests (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, factory TEXT,
+      order_id TEXT, survey_id TEXT, old_data TEXT, new_data TEXT,
+      reason TEXT, requested_by TEXT NOT NULL,
+      requested_by_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_approvals_status ON factory_approval_requests(status, created_at)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_approvals_requester ON factory_approval_requests(requested_by, created_at)'),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -944,6 +1029,8 @@ function requireAdminPerm(user, key) {
 const APPROVE_LABELS = {
   delete: '删除审批', edit: '修改审批', bulk_edit: '订单修改审批',
   bulk_delete: '大货删除审批', payment_delete: '付款删除审批',
+  factory_edit: '工厂订单修改审批', factory_delete: '工厂订单删除审批',
+  factory_payment_delete: '工厂付款删除审批', survey_edit: '调查修改审批',
 };
 function hasApprove(user, key) {
   return user.role === 'admin' || hasPerm(user.permissions, 'approve', key);
@@ -1242,6 +1329,7 @@ const NOTIFICATION_CATEGORIES = ['approval', 'low_stock', 'procurement', 'learn'
 function notificationCategory(type) {
   const s = String(type || '');
   if (s.endsWith('_request') || s.endsWith('_decision')) return 'approval';
+  if (s === 'factory_approval') return 'approval';
   if (s === 'low_stock') return 'low_stock';
   if (s === 'po_new') return 'procurement';
   if (s === 'learn_deadline') return 'learn';
@@ -1291,29 +1379,25 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-21',
+    version: 'hub-2026-12-24',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
       {
-        en: 'The Workbench, Bulk Orders, Custom Tailoring, Warehouse, Procurement and FSA now share one look: same entry cards, icons and navy/gold colours, and the Upload to Server card is at the top of every site.',
-        zh: '工作台、大货、西装、仓储、采购、FSA统一新版面：入口卡、图标、藏青金黄配色都一样，上传服务器都在最上面。',
+        en: 'Orders now cover all three factories: place garment, hardware and furniture orders from the Orders page, each with its own products, delivery tracking and payments.',
+        zh: '下单现在覆盖三个厂：制衣、五金、家具订单都在订单页下，各有产品、交货进度和收款记录。',
       },
       {
-        en: 'Work alerts (approvals, low stock, purchase orders) now only notify in the Workbench. Please open the Workbench once so notifications line up again — no need to re-enable them.',
-        zh: '工作通知（审批、低库存、采购单）现在只在工作台提醒。请把工作台打开登录一次，通知就重新对上，不用重新开启。',
+        en: 'New Customer Management: one shared customer list for all three factories, with follow-up surveys and NPS scores after delivery. Low scores alert the boss and admin right away.',
+        zh: '新增客户管理：三个厂共用一份客户名单，交货后做回访调查和 NPS 评分，低分会马上通知老板和管理员。',
       },
       {
-        en: 'Clerk B can now view purchase orders, receive purchase-order alerts, and pull purchase orders when checking China goods in Warehouse (view only).',
-        zh: '文员B现在能查看采购单、收采购单提醒，仓储查货时能拉到采购单（只查看）。',
+        en: 'Order edits, deletes and survey score changes that need approval are waiting in Orders > Pending Approvals. Approvers decide there; applicants get a bell notification with the result.',
+        zh: '需要审批的订单修改、删除和调查分数修改，都在订单页的「待审批」里。审批人在那里处理，申请人会收到铃铛通知结果。',
       },
       {
-        en: 'PDA scanner head now scans straight into the page — no need to tap the input box first. Open the PDA app and let it update to the latest version.',
-        zh: '巴枪扫码头现在扫码直达页面，不用先点输入框。打开巴枪软件，让它自动更新到最新版。',
-      },
-      {
-        en: 'The scan pages are simpler: a status bar shows the scanner head is connected, with short prompts like Scan Person Code, Scan Book Code and Scan Bag Code.',
-        zh: '扫码页更简洁：状态条显示扫码头已连接，提示简短，如扫取货人码、扫册子码、扫袋子码。',
+        en: 'The Custom Tailoring (suit) entry has moved inside the Garment Factory section of the Orders page.',
+        zh: '西装定制入口已搬到订单页的「制衣厂」里面。',
       },
     ],
   },
@@ -1885,6 +1969,11 @@ const BACKUP_TABLES = [
   ['learn_quiz_attempts', 'SELECT * FROM learn_quiz_attempts', false],
   ['learn_certificates', 'SELECT * FROM learn_certificates', false],
   ['learn_deadline_alerts', 'SELECT * FROM learn_deadline_alerts', false],
+  ['crm_customers', 'SELECT id, data, updated_at, deleted, updated_by FROM crm_customers', false],
+  ['factory_products', 'SELECT id, factory, data, updated_at, deleted, updated_by FROM factory_products', false],
+  ['factory_orders', 'SELECT id, factory, customer_id, data, updated_at, deleted, updated_by FROM factory_orders', false],
+  ['crm_surveys', 'SELECT id, customer_id, order_source, order_id, factory, data, updated_at, deleted, updated_by FROM crm_surveys', false],
+  ['factory_approval_requests', 'SELECT * FROM factory_approval_requests', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -4607,6 +4696,1483 @@ async function handleDecidePaymentDeleteRequest(req, env, user, requestId, appro
   return json({ request: publicPaymentDeleteRequest(updated, orderNo) }, 200, req);
 }
 
+// ---------- CRM + hardware/furniture factory orders (v33) ----------
+//
+// One shared customer pool (crm_customers) for the garment /
+// hardware / furniture factories plus foreign trade
+// (foreign_trade is a customer/NPS category only — no order
+// module), product libraries + orders for
+// the two new factories (garment orders stay in bulk_orders /
+// suit_orders), post-delivery NPS surveys (crm_surveys) for all
+// four categories, and one approval queue (factory_approval_requests) for
+// protected order edits, order/payment deletes and survey score
+// edits. Rows are document-per-entity like the rest of the system:
+// the full object lives in `data` JSON, with factory/customer/order
+// columns duplicated for filtering. Amounts are masked server-side
+// in bootstrap for accounts without factory.payment_view and
+// without crm.amount_view — never only hidden by the UI.
+
+const FACTORY_ORDER_FACTORIES = ['hardware', 'furniture'];
+const CRM_FACTORIES = ['garment', 'hardware', 'furniture', 'foreign_trade'];
+const FACTORY_ORDER_STATUSES = [
+  'pending',
+  'producing',
+  'ready',
+  'partial',
+  'delivered',
+  'cancelled',
+];
+const SURVEY_ORDER_SOURCES = ['bulk', 'suit', 'hardware', 'furniture', 'foreign_trade'];
+const SURVEY_CONTACT_RESULTS = ['contacted', 'no_answer', 'wrong_number', 'refused'];
+const FACTORY_APPROVAL_KINDS = {
+  order_edit: 'factory_edit',
+  order_delete: 'factory_delete',
+  payment_delete: 'factory_payment_delete',
+  survey_edit: 'survey_edit',
+};
+
+function factoryPerm(user, key) {
+  return user.role === 'admin' || hasPerm(user.permissions, 'factory', key);
+}
+function crmPerm(user, key) {
+  return user.role === 'admin' || hasPerm(user.permissions, 'crm', key);
+}
+function canSeeAmounts(user) {
+  return factoryPerm(user, 'payment_view') || crmPerm(user, 'amount_view');
+}
+function requireFactoryPerm(user, key) {
+  if (!factoryPerm(user, key)) {
+    throw new HttpError(403, 'forbidden', `missing permission factory.${key}`);
+  }
+}
+function requireCrmPerm(user, key) {
+  if (!crmPerm(user, key)) {
+    throw new HttpError(403, 'forbidden', `missing permission crm.${key}`);
+  }
+}
+function round2(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? Math.round(v * 100) / 100 : 0;
+}
+function numOr(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+function cloneObj(o) {
+  return o && typeof o === 'object' ? JSON.parse(JSON.stringify(o)) : o;
+}
+// Accepts epoch ms, epoch seconds, 'YYYY-MM-DD' or an ISO datetime.
+function parseDateMs(v) {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    return v < 1e11 ? v * 1000 : v;
+  }
+  if (typeof v === 'string' && v.trim()) {
+    const s = v.trim();
+    const t = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00Z' : s);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+// delivered_at + N days, keeping the caller's representation
+// (date string stays a date string, epoch stays epoch).
+function addDaysValue(v, days) {
+  const ms = parseDateMs(v);
+  const out = (ms == null ? Date.now() : ms) + days * 24 * 60 * 60 * 1000;
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e11 ? Math.floor(out / 1000) : out;
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim())) {
+    return new Date(out).toISOString().slice(0, 10);
+  }
+  if (typeof v === 'string' && v.trim()) return new Date(out).toISOString();
+  return out;
+}
+function todayDateString() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+async function crmTableRow(db, table, id) {
+  const row = await db.prepare(`SELECT * FROM ${table} WHERE id =?`).bind(id).first();
+  if (!row || row.deleted === 1) return null;
+  const data = parseDataObject(row.data);
+  if (!data) return null;
+  data.id = row.id;
+  return { row, data };
+}
+async function crmTableList(db, table) {
+  const res = await db
+    .prepare(`SELECT * FROM ${table} WHERE deleted = 0 ORDER BY updated_at DESC LIMIT 5000`)
+    .all();
+  const out = [];
+  for (const row of res.results || []) {
+    const data = parseDataObject(row.data);
+    if (!data) continue;
+    data.id = row.id;
+    out.push(data);
+  }
+  return out;
+}
+// A client-supplied id is kept when free (optimistic UI); on a
+// clash the server mints a fresh one instead of overwriting.
+async function freshIdIfTaken(db, table, id) {
+  const row = await db.prepare(`SELECT id FROM ${table} WHERE id =?`).bind(id).first();
+  return row ? crypto.randomUUID() : id;
+}
+async function saveCrmCustomer(db, customer, user) {
+  customer.updated_at = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO crm_customers (id, data, updated_at, deleted, updated_by)
+VALUES (?,?,?, 0,?)
+ON CONFLICT(id) DO UPDATE SET data = excluded.data,
+updated_at = excluded.updated_at, deleted = 0,
+updated_by = excluded.updated_by`,
+    )
+    .bind(customer.id, JSON.stringify(customer), customer.updated_at, user.id)
+    .run();
+  return customer;
+}
+async function saveFactoryProduct(db, product, user) {
+  product.updated_at = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO factory_products (id, factory, data, updated_at, deleted, updated_by)
+VALUES (?,?,?,?, 0,?)
+ON CONFLICT(id) DO UPDATE SET factory = excluded.factory,
+data = excluded.data, updated_at = excluded.updated_at,
+deleted = 0, updated_by = excluded.updated_by`,
+    )
+    .bind(product.id, product.factory, JSON.stringify(product), product.updated_at, user.id)
+    .run();
+  return product;
+}
+async function saveFactoryOrder(db, order, user) {
+  order.updated_at = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO factory_orders (id, factory, customer_id, data, updated_at, deleted, updated_by)
+VALUES (?,?,?,?,?, 0,?)
+ON CONFLICT(id) DO UPDATE SET factory = excluded.factory,
+customer_id = excluded.customer_id, data = excluded.data,
+updated_at = excluded.updated_at, deleted = 0,
+updated_by = excluded.updated_by`,
+    )
+    .bind(
+      order.id,
+      order.factory,
+      order.customer_id || null,
+      JSON.stringify(order),
+      order.updated_at,
+      user.id,
+    )
+    .run();
+  return order;
+}
+async function saveCrmSurvey(db, survey, user) {
+  survey.updated_at = Date.now();
+  await db
+    .prepare(
+      `INSERT INTO crm_surveys (id, customer_id, order_source, order_id, factory, data, updated_at, deleted, updated_by)
+VALUES (?,?,?,?,?,?,?, 0,?)
+ON CONFLICT(id) DO UPDATE SET customer_id = excluded.customer_id,
+order_source = excluded.order_source, order_id = excluded.order_id,
+factory = excluded.factory, data = excluded.data,
+updated_at = excluded.updated_at, deleted = 0,
+updated_by = excluded.updated_by`,
+    )
+    .bind(
+      survey.id,
+      survey.customer_id || null,
+      survey.order_source || null,
+      survey.order_id || null,
+      survey.factory || null,
+      JSON.stringify(survey),
+      survey.updated_at,
+      user.id,
+    )
+    .run();
+  return survey;
+}
+
+// ----- customers -----
+
+function normalizePhoneKey(v) {
+  let d = String(v || '').replace(/\D/g, '');
+  // +260 977… / 0977… / 977… are the same Zambian number.
+  if (d.length > 9) d = d.slice(-9);
+  return d;
+}
+function normalizeNameKey(v) {
+  return String(v || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s\-_.,'’"()（）[\]]+/g, '');
+}
+function findDuplicateCustomers(customers, candidate, excludeId = null) {
+  const phones = new Set(
+    [candidate.phone, candidate.whatsapp].map(normalizePhoneKey).filter(Boolean),
+  );
+  const name = normalizeNameKey(candidate.name);
+  const company = normalizeNameKey(candidate.company);
+  return customers.filter((c) => {
+    if (excludeId && c.id === excludeId) return false;
+    const cPhones = [c.phone, c.whatsapp].map(normalizePhoneKey).filter(Boolean);
+    if (cPhones.some((p) => phones.has(p))) return true;
+    if (name && normalizeNameKey(c.name) === name) return true;
+    if (company && normalizeNameKey(c.company) === company) return true;
+    return false;
+  });
+}
+// Mutates `customer` into its stored shape. `source: 'order'` is
+// the auto-create path from an order form: area may be blank and
+// interested_factories defaults to that order's factory.
+function prepareCustomer(input, body, user, existing = null) {
+  const now = Date.now();
+  const c = { ...(existing ? cloneObj(existing) : {}), ...cloneObj(input) };
+  c.id = existing
+    ? existing.id
+    : typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim()
+      : crypto.randomUUID();
+  c.name = String(c.name || '').trim();
+  c.phone = String(c.phone || '').trim();
+  c.area = String(c.area || '').trim();
+  const source = c.source || (body && body.source) || '';
+  const sourceFactory = c.factory || (body && body.factory) || '';
+  let interested = Array.isArray(c.interested_factories)
+    ? c.interested_factories.filter((f) => CRM_FACTORIES.includes(f))
+    : CRM_FACTORIES.includes(c.interested_factories)
+      ? [c.interested_factories]
+      : [];
+  if (!interested.length && source === 'order' && CRM_FACTORIES.includes(sourceFactory)) {
+    interested = [sourceFactory];
+  }
+  c.interested_factories = interested;
+  if (!c.name) throw new HttpError(400, 'invalid_request', 'customer name is required');
+  if (!c.phone) throw new HttpError(400, 'invalid_request', 'customer phone is required');
+  if (source !== 'order' && !c.area) {
+    throw new HttpError(400, 'invalid_request', 'customer area is required');
+  }
+  if (!interested.length) {
+    throw new HttpError(400, 'invalid_request', 'customer interested_factories is required');
+  }
+  c.status = c.status || 'potential';
+  c.owner = c.owner || user.username;
+  c.owner_id = c.owner_id || user.id;
+  c.owner_name = c.owner_name || c.owner;
+  c.created_at = (existing && existing.created_at) || c.created_at || now;
+  c.updated_at = now;
+  delete c.force;
+  return c;
+}
+function duplicateCustomerError(duplicates) {
+  const err = new HttpError(
+    409,
+    'duplicate_customer',
+    'a customer with the same phone or name/company already exists',
+  );
+  err.extra = { duplicates };
+  return err;
+}
+
+async function handleCreateCrmCustomer(req, env, user) {
+  requireCrmPerm(user, 'create');
+  const body = await readJson(req);
+  const input = body.customer;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'customer must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const customer = prepareCustomer(input, body, user);
+  customer.id = await freshIdIfTaken(env.DB, 'crm_customers', customer.id);
+  const force = body.force === true || input.force === true;
+  if (!force) {
+    const duplicates = findDuplicateCustomers(
+      await crmTableList(env.DB, 'crm_customers'),
+      customer,
+    );
+    if (duplicates.length) throw duplicateCustomerError(duplicates);
+  }
+  await saveCrmCustomer(env.DB, customer, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'crm_customer_create',
+    tableName: 'crm_customers',
+    rowId: customer.id,
+    detail: customer.name,
+  });
+  return json({ ok: true, customer }, 201, req);
+}
+
+async function handlePatchCrmCustomer(req, env, user, customerId) {
+  requireCrmPerm(user, 'edit');
+  const body = await readJson(req);
+  const input = body.customer;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'customer must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'crm_customers', customerId);
+  if (!found) throw new HttpError(404, 'not_found', 'customer not found');
+  const customer = prepareCustomer(input, body, user, found.data);
+  const force = body.force === true || input.force === true;
+  if (!force) {
+    const duplicates = findDuplicateCustomers(
+      await crmTableList(env.DB, 'crm_customers'),
+      customer,
+      customerId,
+    );
+    if (duplicates.length) throw duplicateCustomerError(duplicates);
+  }
+  await saveCrmCustomer(env.DB, customer, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'crm_customer_edit',
+    tableName: 'crm_customers',
+    rowId: customer.id,
+    detail: customer.name,
+  });
+  return json({ ok: true, customer }, 200, req);
+}
+
+// POST /api/crm/export {filters:{factory,area,type,status,consent_only}}
+// Marketing export: do_not_contact customers are always excluded.
+async function handleCrmExport(req, env, user) {
+  requireCrmPerm(user, 'export');
+  const body = await readJson(req).catch(() => ({}));
+  const filters = body.filters && typeof body.filters === 'object' ? body.filters : body;
+  await ensureAuxTables(env.DB);
+  const customers = await crmTableList(env.DB, 'crm_customers');
+  const consentOf = (c) => [c.consent, c.marketing_consent, c.consent_marketing, c.agree_marketing].some((v) => v === true || v === 'yes' || v === 1);
+  // Categories are multi-select on the customer
+  // (interested_factories: garment / hardware / furniture /
+  // foreign_trade) and multi-select in the filter: a customer
+  // matches when any selected category is in their list.
+  // filters.factory accepts one category or an array;
+  // filters.factories / filters.interested_factories are aliases.
+  const selectedFactories = []
+    .concat(filters.factory || [], filters.factories || [], filters.interested_factories || [])
+    .filter((f) => CRM_FACTORIES.includes(f));
+  const rows = customers
+    .filter((c) => !(c.do_not_contact === true || c.status === 'do_not_contact'))
+    .filter(
+      (c) =>
+        !selectedFactories.length ||
+        (Array.isArray(c.interested_factories) &&
+          c.interested_factories.some((f) => selectedFactories.includes(f))),
+    )
+    .filter(
+      (c) =>
+        !filters.area ||
+        String(c.area || '')
+          .toLowerCase()
+          .includes(String(filters.area).toLowerCase()),
+    )
+    .filter(
+      (c) =>
+        !filters.type || String(c.type || '').toLowerCase() === String(filters.type).toLowerCase(),
+    )
+    .filter((c) => !filters.status || c.status === filters.status)
+    .filter((c) => !filters.consent_only || consentOf(c))
+    .map((c) => ({
+      name: c.name || '',
+      company: c.company || '',
+      contact: c.contact || '',
+      phone: c.phone || '',
+      whatsapp: c.whatsapp || '',
+      area: c.area || '',
+      type: c.type || '',
+      status: c.status || '',
+      interested_factories: Array.isArray(c.interested_factories) ? c.interested_factories : [],
+      consent: consentOf(c),
+    }));
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'crm_export',
+    tableName: 'crm_customers',
+    rowId: null,
+    detail: `${rows.length} rows`,
+  });
+  return json({ ok: true, rows }, 200, req);
+}
+
+// ----- factory products -----
+
+function prepareFactoryProduct(input, user, existing = null) {
+  const now = Date.now();
+  const p = { ...(existing ? cloneObj(existing) : {}), ...cloneObj(input) };
+  p.id = existing
+    ? existing.id
+    : typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim()
+      : crypto.randomUUID();
+  if (!FACTORY_ORDER_FACTORIES.includes(p.factory)) {
+    throw new HttpError(400, 'invalid_request', 'product factory must be hardware or furniture');
+  }
+  if (p.reference_price !== undefined && p.reference_price !== null) {
+    p.reference_price = round2(numOr(p.reference_price));
+  }
+  if (p.active === undefined) p.active = true;
+  p.created_at = (existing && existing.created_at) || p.created_at || now;
+  p.updated_at = now;
+  p.created_by = p.created_by || user.id;
+  p.created_by_name = p.created_by_name || user.username;
+  return p;
+}
+
+async function handleCreateFactoryProduct(req, env, user) {
+  requireFactoryPerm(user, 'product_manage');
+  const body = await readJson(req);
+  const input = body.product;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'product must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const product = prepareFactoryProduct(input, user);
+  product.id = await freshIdIfTaken(env.DB, 'factory_products', product.id);
+  await saveFactoryProduct(env.DB, product, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'factory_product_create',
+    tableName: 'factory_products',
+    rowId: product.id,
+    detail: `${product.factory}: ${product.name || product.id}`,
+  });
+  return json({ ok: true, product }, 201, req);
+}
+
+async function handlePatchFactoryProduct(req, env, user, productId) {
+  requireFactoryPerm(user, 'product_manage');
+  const body = await readJson(req);
+  const input = body.product;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'product must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'factory_products', productId);
+  if (!found) throw new HttpError(404, 'not_found', 'product not found');
+  const product = prepareFactoryProduct(input, user, found.data);
+  await saveFactoryProduct(env.DB, product, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'factory_product_edit',
+    tableName: 'factory_products',
+    rowId: product.id,
+    detail: `${product.factory}: ${product.name || product.id}`,
+  });
+  return json({ ok: true, product }, 200, req);
+}
+
+// ----- factory orders -----
+
+function normalizeFactoryStatus(v) {
+  const aliases = {
+    待生产: 'pending',
+    生产中: 'producing',
+    待交货: 'ready',
+    部分交货: 'partial',
+    已交货: 'delivered',
+    已交付: 'delivered',
+    已取消: 'cancelled',
+  };
+  if (FACTORY_ORDER_STATUSES.includes(v)) return v;
+  return aliases[v] || 'pending';
+}
+function normalizeFactoryPayment(p, order, user) {
+  const pay = { ...(p && typeof p === 'object' ? cloneObj(p) : {}) };
+  pay.id = typeof pay.id === 'string' && pay.id.trim() ? pay.id.trim() : crypto.randomUUID();
+  pay.amount = round2(numOr(pay.amount));
+  pay.currency = pay.currency || order.currency || 'ZMW';
+  let rate = numOr(pay.rate, 0);
+  if (!(rate > 0)) rate = 1;
+  pay.rate = rate;
+  const converted =
+    pay.amount_converted !== undefined && pay.amount_converted !== null
+      ? pay.amount_converted
+      : pay.converted;
+  pay.amount_converted =
+    converted !== undefined && converted !== null
+      ? round2(numOr(converted))
+      : round2(pay.amount * rate);
+  pay.converted = pay.amount_converted;
+  pay.date = pay.date || todayDateString();
+  pay.created_at = pay.created_at || Date.now();
+  pay.received_by = pay.received_by || user.id;
+  pay.received_by_name = pay.received_by_name || user.username;
+  return pay;
+}
+// Server-side money/status truth: line amounts, total, paid,
+// balance and the delivered/partial derivation from delivered_qty.
+// autoDeposit only on create (or a deposit change with no payments
+// yet) so deleting the deposit payment never resurrects it.
+function recomputeFactoryOrder(order, user, { autoDeposit = false } = {}) {
+  order.currency = order.currency || 'ZMW';
+  const items = (Array.isArray(order.items) ? order.items : []).map((raw) => {
+    const item = { ...(raw && typeof raw === 'object' ? cloneObj(raw) : {}) };
+    item.qty = numOr(item.qty !== undefined ? item.qty : item.quantity);
+    item.unit_price = round2(numOr(item.unit_price !== undefined ? item.unit_price : item.price));
+    item.delivered_qty = numOr(
+      item.delivered_qty !== undefined ? item.delivered_qty : item.deliveredQty,
+    );
+    item.amount = round2(item.qty * item.unit_price);
+    return item;
+  });
+  order.items = items;
+  order.total = items.length
+    ? round2(items.reduce((sum, it) => sum + it.amount, 0))
+    : round2(numOr(order.total));
+  order.deposit = round2(numOr(order.deposit));
+  let payments = (Array.isArray(order.payments) ? order.payments : []).map((p) =>
+    normalizeFactoryPayment(p, order, user),
+  );
+  if (autoDeposit && order.deposit > 0 && payments.length === 0) {
+    payments = [
+      normalizeFactoryPayment(
+        {
+          amount: order.deposit,
+          currency: order.currency,
+          rate: 1,
+          amount_converted: order.deposit,
+          is_deposit: true,
+          method: order.deposit_method || '',
+          date: order.order_date || todayDateString(),
+        },
+        order,
+        user,
+      ),
+    ];
+  }
+  order.payments = payments;
+  const paid = round2(payments.reduce((sum, p) => sum + numOr(p.amount_converted), 0));
+  order.paid = paid;
+  order.paid_amount = paid;
+  order.balance = round2(order.total - paid);
+  const incoming = normalizeFactoryStatus(order.status);
+  const hasQty = items.some((it) => it.qty > 0);
+  const allDelivered =
+    items.length > 0 && hasQty && items.every((it) => it.delivered_qty >= it.qty);
+  const someDelivered = items.some((it) => it.delivered_qty > 0);
+  if (incoming === 'cancelled') order.status = 'cancelled';
+  else if (allDelivered) order.status = 'delivered';
+  else if (someDelivered) order.status = 'partial';
+  else order.status = incoming;
+  if (order.status === 'delivered') {
+    if (!order.delivered_at) order.delivered_at = Date.now();
+    if (!order.survey_due_date) {
+      order.survey_due_date = addDaysValue(order.delivered_at, 2);
+    }
+  }
+  if (order.delivery_date && !order.due_date) order.due_date = order.delivery_date;
+  if (order.due_date && !order.delivery_date) order.delivery_date = order.due_date;
+  return order;
+}
+function maskFactoryOrder(order) {
+  const o = cloneObj(order);
+  o.total = null;
+  o.deposit = null;
+  o.balance = null;
+  o.paid = null;
+  o.paid_amount = null;
+  o.payments = [];
+  o.items = (Array.isArray(o.items) ? o.items : []).map((it) => ({
+    ...it,
+    unit_price: null,
+    amount: null,
+  }));
+  return o;
+}
+function maskFactoryProduct(product) {
+  const p = cloneObj(product);
+  p.reference_price = null;
+  if ('price' in p) p.price = null;
+  return p;
+}
+async function notifyFollowup(env, order) {
+  const target = order.owner_id || order.created_by;
+  if (!target) return;
+  await notifyUser(env.DB, {
+    userId: target,
+    type: 'crm_followup',
+    title: '订单已交货，待回访 Follow-up due',
+    body:
+      `订单 ${order.order_no || order.id} 已交货，请回访客户做满意度调查。` +
+      (order.survey_due_date ? ` 回访日期：${order.survey_due_date}` : ''),
+    link: 'bulk',
+    tableName: 'factory_orders',
+  });
+}
+// Ordering moves the customer to 'ordered' and records the factory
+// interest, whichever stage they were at before.
+async function touchCustomerForOrder(env, order, user) {
+  try {
+    const found = await crmTableRow(env.DB, 'crm_customers', order.customer_id);
+    if (!found) return;
+    const c = found.data;
+    let changed = false;
+    if (['potential', 'visited', 'interested', 'quoted', ''].includes(c.status || '')) {
+      c.status = 'ordered';
+      changed = true;
+    }
+    const interested = Array.isArray(c.interested_factories) ? c.interested_factories : [];
+    if (!interested.includes(order.factory)) {
+      interested.push(order.factory);
+      c.interested_factories = interested;
+      changed = true;
+    }
+    if (changed) await saveCrmCustomer(env.DB, c, user);
+  } catch {
+    /* customer bookkeeping must not fail the order */
+  }
+}
+// Apply a full proposed order over the current one: recompute,
+// save, and on the delivered transition set the survey due date
+// (+2 days) and bell the responsible clerk.
+async function applyFactoryOrderUpdate(env, user, current, proposed) {
+  const wasDelivered = current.status === 'delivered';
+  const merged = {
+    ...cloneObj(current),
+    ...cloneObj(proposed),
+    id: current.id,
+    order_no: current.order_no || proposed.order_no,
+    created_at: current.created_at,
+  };
+  const depositChanged = round2(numOr(merged.deposit)) !== round2(numOr(current.deposit));
+  const order = recomputeFactoryOrder(merged, user, { autoDeposit: depositChanged });
+  const becameDelivered = !wasDelivered && order.status === 'delivered';
+  if (becameDelivered) {
+    order.survey_due_date = addDaysValue(order.delivered_at, 2);
+  }
+  await saveFactoryOrder(env.DB, order, user);
+  if (becameDelivered) await notifyFollowup(env, order);
+  await touchCustomerForOrder(env, order, user);
+  return order;
+}
+
+async function handleCreateFactoryOrder(req, env, user) {
+  const body = await readJson(req);
+  const input = body.order;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'order must be an object');
+  }
+  const factory = input.factory;
+  if (!FACTORY_ORDER_FACTORIES.includes(factory)) {
+    throw new HttpError(400, 'invalid_request', 'order factory must be hardware or furniture');
+  }
+  requireFactoryPerm(user, `${factory}_create`);
+  await ensureAuxTables(env.DB);
+  const customerId = input.customer_id || input.customerId || '';
+  if (!customerId) {
+    throw new HttpError(400, 'invalid_request', 'order customer_id is required');
+  }
+  const customer = await crmTableRow(env.DB, 'crm_customers', customerId);
+  if (!customer) throw new HttpError(400, 'invalid_request', 'customer not found');
+  const now = Date.now();
+  const order = { ...cloneObj(input) };
+  order.id =
+    typeof input.id === 'string' && input.id.trim()
+      ? await freshIdIfTaken(env.DB, 'factory_orders', input.id.trim())
+      : crypto.randomUUID();
+  order.factory = factory;
+  order.customer_id = customerId;
+  order.customer_name = order.customer_name || customer.data.name || '';
+  order.order_no =
+    order.order_no ||
+    `${factory === 'hardware' ? 'HW' : 'FU'}-${todayDateString().replace(/-/g, '')}-` +
+      crypto.randomUUID().slice(0, 4).toUpperCase();
+  order.owner = order.owner || user.username;
+  order.owner_id = order.owner_id || user.id;
+  order.owner_name = order.owner_name || order.owner;
+  order.created_by = order.created_by || user.id;
+  order.created_by_name = order.created_by_name || user.username;
+  order.created_at = order.created_at || now;
+  recomputeFactoryOrder(order, user, { autoDeposit: true });
+  await saveFactoryOrder(env.DB, order, user);
+  await touchCustomerForOrder(env, order, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'factory_order_create',
+    tableName: 'factory_orders',
+    rowId: order.id,
+    detail: `${factory} ${order.order_no}`,
+  });
+  return json({ ok: true, order }, 201, req);
+}
+
+function factoryItemProtectedSignature(items) {
+  return (Array.isArray(items) ? items : [])
+    .map((it) =>
+      [
+        it.product_id || it.productId || '',
+        it.product_name || it.name || '',
+        it.spec || it.specification || it.size || '',
+        numOr(it.qty !== undefined ? it.qty : it.quantity),
+        round2(numOr(it.unit_price !== undefined ? it.unit_price : it.price)),
+      ].join('|'),
+    )
+    .join(';;');
+}
+function factoryPaymentsSignature(payments) {
+  return (Array.isArray(payments) ? payments : [])
+    .map(
+      (p) =>
+        `${p.id || ''}:${round2(numOr(p.amount))}:${round2(
+          numOr(p.amount_converted !== undefined ? p.amount_converted : p.converted),
+        )}`,
+    )
+    .join(';;');
+}
+// Protected = money / commitment fields. Status, delivered_qty,
+// delivery_records, attachments and notes may change directly.
+function factoryOrderProtectedChanged(current, proposed) {
+  if ((current.customer_id || '') !== (proposed.customer_id || '')) return true;
+  if (current.factory !== proposed.factory) return true;
+  if ((current.currency || 'ZMW') !== (proposed.currency || 'ZMW')) return true;
+  const curDate = String(current.delivery_date || current.due_date || '');
+  const newDate = String(proposed.delivery_date || proposed.due_date || '');
+  if (curDate !== newDate) return true;
+  if (round2(numOr(current.deposit)) !== round2(numOr(proposed.deposit))) return true;
+  if (
+    factoryItemProtectedSignature(current.items) !== factoryItemProtectedSignature(proposed.items)
+  )
+    return true;
+  if (factoryPaymentsSignature(current.payments) !== factoryPaymentsSignature(proposed.payments))
+    return true;
+  const curItems = Array.isArray(current.items) ? current.items : [];
+  const newItems = Array.isArray(proposed.items) ? proposed.items : [];
+  if (
+    !curItems.length &&
+    !newItems.length &&
+    round2(numOr(current.total)) !== round2(numOr(proposed.total))
+  )
+    return true;
+  return false;
+}
+
+async function handlePatchFactoryOrder(req, env, user, orderId) {
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'factory_orders', orderId);
+  if (!found) throw new HttpError(404, 'not_found', 'order not found');
+  const current = found.data;
+  requireFactoryPerm(user, `${current.factory}_edit`);
+  const body = await readJson(req);
+  const input = body.order;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'order must be an object');
+  }
+  const proposed = { ...cloneObj(current), ...cloneObj(input), id: current.id };
+  proposed.customer_id = proposed.customer_id || proposed.customerId || current.customer_id;
+  // An editor without amount view only ever saw masked prices
+  // (null in bootstrap). A null/missing money field in their
+  // payload is the mask coming back and must not wipe the real
+  // value; a real number is an attempted protected change and
+  // goes through approval like anyone else's.
+  if (!canSeeAmounts(user)) {
+    const curItems = Array.isArray(current.items) ? current.items : [];
+    proposed.items = (Array.isArray(proposed.items) ? proposed.items : []).map((it, idx) => {
+      if (it.unit_price !== null && it.unit_price !== undefined) return it;
+      const match =
+        curItems.find(
+          (c) =>
+            (c.product_id && it.product_id && c.product_id === it.product_id) ||
+            ((c.product_name || c.name) &&
+              (c.product_name || c.name) === (it.product_name || it.name)),
+        ) || curItems[idx];
+      return match ? { ...it, unit_price: match.unit_price } : it;
+    });
+    if (proposed.total === null || proposed.total === undefined) {
+      proposed.total = current.total;
+    }
+    if (proposed.deposit === null || proposed.deposit === undefined) {
+      proposed.deposit = current.deposit;
+    }
+    const curPayments = Array.isArray(current.payments) ? current.payments : [];
+    const newPayments = Array.isArray(proposed.payments) ? proposed.payments : [];
+    if (curPayments.length &&
+        (!newPayments.length ||
+          newPayments.some((pay) => !pay || pay.amount === null || pay.amount === undefined))) {
+      proposed.payments = cloneObj(curPayments);
+    }
+  }
+  if (factoryOrderProtectedChanged(current, proposed) && !hasApprove(user, 'factory_edit')) {
+    const approval = await createFactoryApproval(env, user, {
+      kind: 'order_edit',
+      factory: current.factory,
+      order_id: current.id,
+      old_data: current,
+      new_data: proposed,
+      reason: typeof body.reason === 'string' ? body.reason : input.reason || null,
+    });
+    return json({ ok: true, approval_required: true, approval }, 202, req);
+  }
+  const order = await applyFactoryOrderUpdate(env, user, current, proposed);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'factory_order_edit',
+    tableName: 'factory_orders',
+    rowId: order.id,
+    detail: `${order.factory} ${order.order_no || order.id}: ${order.status}`,
+  });
+  return json({ ok: true, order }, 200, req);
+}
+
+async function handleAddFactoryPayment(req, env, user, orderId) {
+  requireFactoryPerm(user, 'payment_add');
+  const body = await readJson(req);
+  const input = body.payment;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'payment must be an object');
+  }
+  if (!(numOr(input.amount) > 0)) {
+    throw new HttpError(400, 'invalid_request', 'payment amount must be greater than 0');
+  }
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'factory_orders', orderId);
+  if (!found) throw new HttpError(404, 'not_found', 'order not found');
+  const order = cloneObj(found.data);
+  const payment = normalizeFactoryPayment(input, order, user);
+  order.payments = [...(Array.isArray(order.payments) ? order.payments : []), payment];
+  recomputeFactoryOrder(order, user);
+  await saveFactoryOrder(env.DB, order, user);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'factory_payment_add',
+    tableName: 'factory_orders',
+    rowId: order.id,
+    detail: `${order.order_no || order.id}: ${payment.amount} ${payment.currency}`,
+  });
+  return json({ ok: true, order, payment }, 201, req);
+}
+
+async function handleFactoryOrderDeleteRequest(req, env, user, orderId) {
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'factory_orders', orderId);
+  if (!found) throw new HttpError(404, 'not_found', 'order not found');
+  const order = found.data;
+  requireFactoryPerm(user, `${order.factory}_edit`);
+  const body = await readJson(req).catch(() => ({}));
+  const reason = typeof body.reason === 'string' ? body.reason : null;
+  if (hasApprove(user, 'factory_delete')) {
+    await env.DB.prepare(
+      'UPDATE factory_orders SET deleted = 1, updated_at =?, updated_by =? WHERE id =? AND deleted = 0',
+    )
+      .bind(Date.now(), user.id, orderId)
+      .run();
+    await logAudit(env.DB, {
+      userId: user.id,
+      username: user.username,
+      action: 'factory_order_delete',
+      tableName: 'factory_orders',
+      rowId: orderId,
+      detail: `${order.factory} ${order.order_no || orderId}`,
+    });
+    return json({ ok: true, deleted: true, order_id: orderId }, 200, req);
+  }
+  const approval = await createFactoryApproval(env, user, {
+    kind: 'order_delete',
+    factory: order.factory,
+    order_id: order.id,
+    old_data: order,
+    new_data: null,
+    reason,
+  });
+  return json({ ok: true, approval_required: true, approval }, 202, req);
+}
+
+async function deleteFactoryPayment(env, user, order, paymentId) {
+  const payments = Array.isArray(order.payments) ? order.payments : [];
+  const payment = payments.find((p) => p && String(p.id) === String(paymentId));
+  if (!payment) throw new HttpError(404, 'payment_not_found', 'payment not found on this order');
+  const next = cloneObj(order);
+  next.payments = payments.filter((p) => !(p && String(p.id) === String(paymentId)));
+  if (payment.is_deposit) next.deposit = 0;
+  recomputeFactoryOrder(next, user);
+  await saveFactoryOrder(env.DB, next, user);
+  return next;
+}
+
+async function handleFactoryPaymentDeleteRequest(req, env, user, orderId, paymentId) {
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'factory_orders', orderId);
+  if (!found) throw new HttpError(404, 'not_found', 'order not found');
+  const order = found.data;
+  requireFactoryPerm(user, `${order.factory}_edit`);
+  const payments = Array.isArray(order.payments) ? order.payments : [];
+  const payment = payments.find((p) => p && String(p.id) === String(paymentId));
+  if (!payment) throw new HttpError(404, 'payment_not_found', 'payment not found on this order');
+  const body = await readJson(req).catch(() => ({}));
+  const reason = typeof body.reason === 'string' ? body.reason : null;
+  if (hasApprove(user, 'factory_payment_delete')) {
+    const updated = await deleteFactoryPayment(env, user, order, paymentId);
+    await logAudit(env.DB, {
+      userId: user.id,
+      username: user.username,
+      action: 'factory_payment_delete',
+      tableName: 'factory_orders',
+      rowId: orderId,
+      detail: `${order.order_no || orderId}: ${payment.amount} ${payment.currency || ''}`,
+    });
+    return json({ ok: true, deleted: true, order: updated }, 200, req);
+  }
+  const approval = await createFactoryApproval(env, user, {
+    kind: 'payment_delete',
+    factory: order.factory,
+    order_id: order.id,
+    old_data: order,
+    new_data: { payment_id: String(paymentId), payment },
+    reason,
+  });
+  return json({ ok: true, approval_required: true, approval }, 202, req);
+}
+
+// ----- surveys / NPS -----
+
+function computeNps(surveys) {
+  const vals = (surveys || [])
+    .filter(
+      (s) =>
+        s.contact_result === 'contacted' && typeof s.nps === 'number' && Number.isFinite(s.nps),
+    )
+    .map((s) => s.nps);
+  if (!vals.length) return { nps: null, count: 0, average: null };
+  const promoters = vals.filter((v) => v >= 9).length;
+  const detractors = vals.filter((v) => v <= 6).length;
+  return {
+    nps: Math.round(((promoters - detractors) / vals.length) * 100),
+    count: vals.length,
+    average: round2(vals.reduce((a, b) => a + b, 0) / vals.length),
+  };
+}
+function prepareSurvey(input, user, existing = null) {
+  const now = Date.now();
+  const s = { ...(existing ? cloneObj(existing) : {}), ...cloneObj(input) };
+  s.id = existing
+    ? existing.id
+    : typeof input.id === 'string' && input.id.trim()
+      ? input.id.trim()
+      : crypto.randomUUID();
+  if (existing) {
+    // Identity never moves through an edit.
+    s.customer_id = existing.customer_id;
+    s.order_source = existing.order_source;
+    s.order_id = existing.order_id;
+    s.factory = existing.factory;
+  }
+  s.customer_id = String(s.customer_id || '').trim();
+  if (!s.customer_id) {
+    throw new HttpError(400, 'invalid_request', 'survey customer_id is required');
+  }
+  if (!SURVEY_ORDER_SOURCES.includes(s.order_source)) {
+    throw new HttpError(
+      400,
+      'invalid_request',
+      'survey order_source must be bulk, suit, hardware, furniture or foreign_trade',
+    );
+  }
+  if (!s.factory) {
+    s.factory = s.order_source === 'bulk' || s.order_source === 'suit' ? 'garment' : s.order_source;
+  }
+  if (!CRM_FACTORIES.includes(s.factory)) {
+    throw new HttpError(
+      400,
+      'invalid_request',
+      'survey factory must be garment, hardware, furniture or foreign_trade',
+    );
+  }
+  s.order_id = s.order_id === undefined || s.order_id === null ? '' : String(s.order_id);
+  if (!SURVEY_CONTACT_RESULTS.includes(s.contact_result)) {
+    throw new HttpError(
+      400,
+      'invalid_request',
+      'survey contact_result must be contacted, no_answer, wrong_number or refused',
+    );
+  }
+  s.attempts = Math.max(0, Math.floor(numOr(s.attempts, 1)));
+  if (s.contact_result === 'contacted') {
+    const nps = Number(s.nps);
+    if (
+      s.nps === undefined ||
+      s.nps === null ||
+      s.nps === '' ||
+      !Number.isInteger(nps) ||
+      nps < 0 ||
+      nps > 10
+    ) {
+      throw new HttpError(
+        400,
+        'invalid_request',
+        'survey nps must be an integer 0-10 when contacted',
+      );
+    }
+    s.nps = nps;
+  } else if (s.nps === undefined || s.nps === null || s.nps === '') {
+    s.nps = null;
+  } else {
+    const nps = Number(s.nps);
+    if (!Number.isInteger(nps) || nps < 0 || nps > 10) {
+      throw new HttpError(400, 'invalid_request', 'survey nps must be an integer 0-10');
+    }
+    s.nps = nps;
+  }
+  s.tags = Array.isArray(s.tags) ? s.tags : [];
+  s.ratings =
+    s.ratings && typeof s.ratings === 'object' && !Array.isArray(s.ratings) ? s.ratings : {};
+  for (const key of ['quality', 'delivery', 'service', 'price', 'after_sales']) {
+    if (s.ratings[key] !== undefined && s.ratings[key] !== null) {
+      const v = Number(s.ratings[key]);
+      if (!Number.isFinite(v) || v < 1 || v > 5) {
+        throw new HttpError(400, 'invalid_request', `survey ratings.${key} must be 1-5`);
+      }
+      s.ratings[key] = v;
+    }
+  }
+  s.has_issue = s.has_issue === true;
+  s.issue_resolved = s.issue_resolved === true;
+  s.unreachable = s.contact_result !== 'contacted' && s.attempts >= 3;
+  const isLow = s.contact_result === 'contacted' && typeof s.nps === 'number' && s.nps <= 6;
+  if (isLow) {
+    if (s.low_status !== 'closed') s.low_status = 'open';
+  } else if (s.low_status === 'open') {
+    s.low_status = null;
+  }
+  if (s.low_status !== 'open' && s.low_status !== 'closed') s.low_status = null;
+  if (s.low_status === 'closed' && !String(s.low_handling || '').trim()) {
+    throw new HttpError(
+      400,
+      'invalid_request',
+      'low_handling is required to close a low-score survey',
+    );
+  }
+  s.owner = s.owner || user.username;
+  s.owner_id = s.owner_id || user.id;
+  s.owner_name = s.owner_name || s.owner;
+  s.created_at = (existing && existing.created_at) || s.created_at || now;
+  s.updated_at = now;
+  return s;
+}
+async function notifyLowNps(env, survey) {
+  try {
+    const res = await env.DB.prepare('SELECT id, role, duty FROM users WHERE disabled = 0').all();
+    for (const r of res.results || []) {
+      if (r.role !== 'admin' && r.duty !== '老板') continue;
+      await notifyUser(env.DB, {
+        userId: r.id,
+        type: 'crm_low_nps',
+        title: '客户低分评价 Low NPS score',
+        body:
+          `${survey.factory} 订单 ${survey.order_id || ''} NPS ${survey.nps} 分` +
+          (survey.reason ? `：${survey.reason}` : '') +
+          '，请跟进处理。',
+        link: 'bulk',
+        tableName: 'crm_surveys',
+      });
+    }
+  } catch {
+    /* notifications must never break the request */
+  }
+}
+
+async function handleCreateCrmSurvey(req, env, user) {
+  requireCrmPerm(user, 'survey');
+  const body = await readJson(req);
+  const input = body.survey;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'survey must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const survey = prepareSurvey(input, user);
+  survey.id = await freshIdIfTaken(env.DB, 'crm_surveys', survey.id);
+  if (survey.order_id) {
+    const existing = (await crmTableList(env.DB, 'crm_surveys')).find(
+      (s) =>
+        s.order_source === survey.order_source &&
+        String(s.order_id) === String(survey.order_id) &&
+        s.contact_result === 'contacted',
+    );
+    if (existing) {
+      const err = new HttpError(
+        409,
+        'duplicate_survey',
+        'this order already has a contacted survey; edit it through approval',
+      );
+      err.extra = { survey: existing, duplicates: [existing] };
+      throw err;
+    }
+  }
+  await saveCrmSurvey(env.DB, survey, user);
+  if (survey.low_status === 'open') await notifyLowNps(env, survey);
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'crm_survey_create',
+    tableName: 'crm_surveys',
+    rowId: survey.id,
+    detail:
+      `${survey.factory} ${survey.order_source}:${survey.order_id} ${survey.contact_result}` +
+      (survey.nps !== null ? ` NPS ${survey.nps}` : ''),
+  });
+  return json({ ok: true, survey }, 201, req);
+}
+
+function surveyProtectedChanged(current, proposed) {
+  if ((current.nps ?? null) !== (proposed.nps ?? null)) return true;
+  if (String(current.reason || '') !== String(proposed.reason || '')) return true;
+  if (current.contact_result !== proposed.contact_result) return true;
+  if (JSON.stringify(current.ratings || {}) !== JSON.stringify(proposed.ratings || {})) return true;
+  return false;
+}
+
+async function handlePatchCrmSurvey(req, env, user, surveyId) {
+  if (!crmPerm(user, 'survey') && !hasApprove(user, 'survey_edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission crm.survey');
+  }
+  const body = await readJson(req);
+  const input = body.survey;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new HttpError(400, 'invalid_request', 'survey must be an object');
+  }
+  await ensureAuxTables(env.DB);
+  const found = await crmTableRow(env.DB, 'crm_surveys', surveyId);
+  if (!found) throw new HttpError(404, 'not_found', 'survey not found');
+  const current = found.data;
+  const proposed = prepareSurvey(input, user, current);
+  if (surveyProtectedChanged(current, proposed) && !hasApprove(user, 'survey_edit')) {
+    const approval = await createFactoryApproval(env, user, {
+      kind: 'survey_edit',
+      factory: current.factory,
+      order_id: current.order_id || null,
+      survey_id: current.id,
+      old_data: current,
+      new_data: proposed,
+      reason: typeof body.reason === 'string' ? body.reason : null,
+    });
+    return json({ ok: true, approval_required: true, approval }, 202, req);
+  }
+  await saveCrmSurvey(env.DB, proposed, user);
+  if (current.low_status !== 'open' && proposed.low_status === 'open') {
+    await notifyLowNps(env, proposed);
+  }
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: 'crm_survey_edit',
+    tableName: 'crm_surveys',
+    rowId: proposed.id,
+    detail: `${proposed.factory} ${proposed.order_source}:${proposed.order_id}`,
+  });
+  return json({ ok: true, survey: proposed }, 200, req);
+}
+
+// ----- approvals -----
+
+function publicFactoryApproval(row, user = null) {
+  const approval = {
+    ...row,
+    old_data: row.old_data ? parseDataObject(row.old_data) : null,
+    new_data: row.new_data ? parseDataObject(row.new_data) : null,
+  };
+  // The applicant without amount view only ever saw masked money;
+  // approvers see the full snapshot they are deciding on.
+  if (user && !canSeeAmounts(user) && !hasApprove(user, FACTORY_APPROVAL_KINDS[row.kind])) {
+    for (const key of ['old_data', 'new_data']) {
+      const data = approval[key];
+      if (data && (Array.isArray(data.items) || 'total' in data)) {
+        approval[key] = maskFactoryOrder(data);
+      }
+    }
+  }
+  return approval;
+}
+async function createFactoryApproval(
+  env,
+  user,
+  {
+    kind,
+    factory = null,
+    order_id = null,
+    survey_id = null,
+    old_data = null,
+    new_data = null,
+    reason = null,
+  },
+) {
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO factory_approval_requests
+(id, kind, factory, order_id, survey_id, old_data, new_data, reason,
+requested_by, requested_by_name, status, created_at, decided_by, decided_at)
+VALUES (?,?,?,?,?,?,?,?,?,?, 'pending',?, NULL, NULL)`,
+  )
+    .bind(
+      id,
+      kind,
+      factory,
+      order_id,
+      survey_id,
+      old_data ? JSON.stringify(old_data) : null,
+      new_data ? JSON.stringify(new_data) : null,
+      reason ? String(reason).slice(0, 1000) : null,
+      user.id,
+      user.username,
+      now,
+    )
+    .run();
+  const row = await env.DB.prepare('SELECT * FROM factory_approval_requests WHERE id =?')
+    .bind(id)
+    .first();
+  const labels = {
+    order_edit: '订单修改',
+    order_delete: '订单删除',
+    payment_delete: '付款删除',
+    survey_edit: '调查修改',
+  };
+  await notifyApprovers(env.DB, FACTORY_APPROVAL_KINDS[kind], {
+    type: 'factory_approval',
+    title: '有新的待审批 New approval request',
+    body:
+      `${user.username} 申请${labels[kind] || kind}` +
+      (factory ? `（${factory}）` : '') +
+      '，请在待审批里处理。',
+    link: 'bulk',
+    tableName: kind === 'survey_edit' ? 'crm_surveys' : 'factory_orders',
+    excludeIds: [user.id],
+  });
+  return publicFactoryApproval(row, user);
+}
+// Approvers see pending requests of the kinds they may decide;
+// applicants see their own requests in every state.
+async function listVisibleFactoryApprovals(env, user) {
+  const res = await env.DB.prepare(
+    'SELECT * FROM factory_approval_requests ORDER BY created_at DESC LIMIT 1000',
+  ).all();
+  return (res.results || [])
+    .filter(
+      (row) =>
+        row.requested_by === user.id ||
+        (row.status === 'pending' && hasApprove(user, FACTORY_APPROVAL_KINDS[row.kind])),
+    )
+    .map((row) => publicFactoryApproval(row, user));
+}
+
+async function handleListFactoryApprovals(req, env, user) {
+  await ensureAuxTables(env.DB);
+  const approvals = await listVisibleFactoryApprovals(env, user);
+  return json({ ok: true, approvals, count: approvals.length }, 200, req);
+}
+
+async function handleDecideFactoryApproval(req, env, user, approvalId) {
+  const body = await readJson(req);
+  let approve;
+  if (typeof body.approve === 'boolean') approve = body.approve;
+  else if (body.decision === 'approve' || body.action === 'approve') approve = true;
+  else if (body.decision === 'reject' || body.action === 'reject') approve = false;
+  else throw new HttpError(400, 'invalid_request', 'approve must be a boolean');
+  await ensureAuxTables(env.DB);
+  const row = await env.DB.prepare('SELECT * FROM factory_approval_requests WHERE id =?')
+    .bind(approvalId)
+    .first();
+  if (!row) throw new HttpError(404, 'not_found', 'approval not found');
+  const approveKey = FACTORY_APPROVAL_KINDS[row.kind];
+  if (!approveKey) throw new HttpError(400, 'invalid_request', 'unknown approval kind');
+  requireApprove(user, approveKey);
+  if (row.status !== 'pending') throw new HttpError(400, 'not_pending');
+  if (row.requested_by === user.id && user.role !== 'admin') {
+    throw new HttpError(403, 'forbidden', 'you cannot decide your own approval request');
+  }
+  let order = null;
+  let survey = null;
+  if (approve && row.kind === 'order_edit') {
+    const found = await crmTableRow(env.DB, 'factory_orders', row.order_id);
+    if (!found) throw new HttpError(404, 'not_found', 'order not found');
+    const current = found.data;
+    const proposed = parseDataObject(row.new_data) || {};
+    const snapshot = parseDataObject(row.old_data) || {};
+    // Payments added after the request survive; payments deleted
+    // after it do not come back from the stale snapshot (same rule
+    // as bulk edit approvals).
+    const snapshotIds = new Set(
+      (Array.isArray(snapshot.payments) ? snapshot.payments : [])
+        .filter((p) => p && p.id)
+        .map((p) => String(p.id)),
+    );
+    const currentPays = Array.isArray(current.payments) ? current.payments : [];
+    const currentIds = new Set(currentPays.filter((p) => p && p.id).map((p) => String(p.id)));
+    const proposedPays = Array.isArray(proposed.payments) ? proposed.payments : [];
+    proposed.payments = currentPays.concat(
+      proposedPays.filter(
+        (p) => p && p.id && !snapshotIds.has(String(p.id)) && !currentIds.has(String(p.id)),
+      ),
+    );
+    if (round2(numOr(current.deposit)) !== round2(numOr(snapshot.deposit))) {
+      proposed.deposit = current.deposit;
+    }
+    order = await applyFactoryOrderUpdate(env, user, current, proposed);
+  } else if (approve && row.kind === 'order_delete') {
+    await env.DB.prepare(
+      'UPDATE factory_orders SET deleted = 1, updated_at =?, updated_by =? WHERE id =? AND deleted = 0',
+    )
+      .bind(Date.now(), user.id, row.order_id)
+      .run();
+  } else if (approve && row.kind === 'payment_delete') {
+    const found = await crmTableRow(env.DB, 'factory_orders', row.order_id);
+    if (!found) throw new HttpError(404, 'not_found', 'order not found');
+    const newData = parseDataObject(row.new_data) || {};
+    order = await deleteFactoryPayment(env, user, found.data, newData.payment_id);
+  } else if (approve && row.kind === 'survey_edit') {
+    const found = await crmTableRow(env.DB, 'crm_surveys', row.survey_id);
+    if (!found) throw new HttpError(404, 'not_found', 'survey not found');
+    const proposed = prepareSurvey(parseDataObject(row.new_data) || {}, user, found.data);
+    await saveCrmSurvey(env.DB, proposed, user);
+    if (found.data.low_status !== 'open' && proposed.low_status === 'open') {
+      await notifyLowNps(env, proposed);
+    }
+    survey = proposed;
+  }
+  const now = Date.now();
+  const result = await env.DB.prepare(
+    `UPDATE factory_approval_requests SET status =?, decided_by =?, decided_at =?
+WHERE id =? AND status = 'pending'`,
+  )
+    .bind(approve ? 'approved' : 'rejected', user.id, now, approvalId)
+    .run();
+  if (!result?.meta?.changes) throw new HttpError(400, 'not_pending');
+  const updated = await env.DB.prepare('SELECT * FROM factory_approval_requests WHERE id =?')
+    .bind(approvalId)
+    .first();
+  await logAudit(env.DB, {
+    userId: user.id,
+    username: user.username,
+    action: approve ? 'factory_approval_approve' : 'factory_approval_reject',
+    tableName: row.kind === 'survey_edit' ? 'crm_surveys' : 'factory_orders',
+    rowId: row.order_id || row.survey_id,
+    detail: `${row.kind} (${approvalId})`,
+  });
+  await notifyUser(env.DB, {
+    userId: row.requested_by,
+    type: 'factory_approval',
+    title: approve ? '审批已通过 Approval approved' : '审批被驳回 Approval rejected',
+    body: `你申请的${row.kind}已${approve ? '通过' : '被驳回'}。`,
+    link: 'bulk',
+    tableName: row.kind === 'survey_edit' ? 'crm_surveys' : 'factory_orders',
+  });
+  const out = { ok: true, approval: publicFactoryApproval(updated, user) };
+  if (order) out.order = order;
+  if (survey) out.survey = survey;
+  return json(out, 200, req);
+}
+
+// ----- bootstrap -----
+
+async function handleCrmBootstrap(req, env, user) {
+  const anyFactoryView = factoryPerm(user, 'hardware_view') || factoryPerm(user, 'furniture_view');
+  if (!crmPerm(user, 'view') && !anyFactoryView && !hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission crm.view, factory view or bulk.view');
+  }
+  await ensureAuxTables(env.DB);
+  const [allCustomers, allProducts, allOrders, allSurveys] = await Promise.all([
+    crmTableList(env.DB, 'crm_customers'),
+    crmTableList(env.DB, 'factory_products'),
+    crmTableList(env.DB, 'factory_orders'),
+    crmTableList(env.DB, 'crm_surveys'),
+  ]);
+  const amountVisible = canSeeAmounts(user);
+  const canSeeCustomers =
+    crmPerm(user, 'view') ||
+    anyFactoryView ||
+    factoryPerm(user, 'hardware_create') ||
+    factoryPerm(user, 'furniture_create') ||
+    hasPerm(user.permissions, 'bulk', 'view');
+  const customers = canSeeCustomers ? allCustomers : [];
+  const products = allProducts
+    .filter((p) => factoryPerm(user, `${p.factory}_view`) || factoryPerm(user, 'product_manage'))
+    .map((p) => (amountVisible ? p : maskFactoryProduct(p)));
+  const visibleOrders = allOrders.filter((o) => factoryPerm(user, `${o.factory}_view`));
+  const orders = visibleOrders.map((o) => (amountVisible ? o : maskFactoryOrder(o)));
+  const surveys = crmPerm(user, 'view') || crmPerm(user, 'survey') ? allSurveys : [];
+  const approvals = await listVisibleFactoryApprovals(env, user);
+
+  const factoryNps = {};
+  for (const factory of CRM_FACTORIES) {
+    factoryNps[factory] = computeNps(allSurveys.filter((s) => s.factory === factory));
+  }
+  // Follow-ups: delivered factory orders whose survey is due and
+  // which have no contacted survey yet. CRM viewers cover all
+  // factories; factory viewers only their own.
+  const contactedKeys = new Set(
+    allSurveys
+      .filter((s) => s.contact_result === 'contacted')
+      .map((s) => `${s.order_source}:${s.order_id}`),
+  );
+  const followupScopeAll = crmPerm(user, 'view') || crmPerm(user, 'survey');
+  const nowMs = Date.now();
+  const pendingFollowups = allOrders.filter((o) => {
+    if (o.status !== 'delivered') return false;
+    if (!followupScopeAll && !factoryPerm(user, `${o.factory}_view`)) return false;
+    if (contactedKeys.has(`${o.factory}:${o.id}`)) return false;
+    const dueMs = parseDateMs(o.survey_due_date);
+    return dueMs == null || dueMs <= nowMs;
+  }).length;
+  const lowOpen = allSurveys.filter((s) => s.low_status === 'open').length;
+
+  let overdueBalances = [];
+  if (amountVisible) {
+    const customerById = new Map(allCustomers.map((c) => [c.id, c]));
+    const scopeAll = crmPerm(user, 'amount_view');
+    const todayStart = Date.parse(todayDateString() + 'T00:00:00Z');
+    overdueBalances = allOrders
+      .filter((o) => scopeAll || factoryPerm(user, `${o.factory}_view`))
+      .filter((o) => o.status !== 'cancelled' && numOr(o.balance) > 0)
+      .map((o) => {
+        const dueRaw = o.delivery_date || o.due_date || null;
+        const dueMs = parseDateMs(dueRaw);
+        if (dueMs == null) return null;
+        const dueStart = Date.parse(new Date(dueMs).toISOString().slice(0, 10) + 'T00:00:00Z');
+        const overdueDays = Math.floor((todayStart - dueStart) / (24 * 60 * 60 * 1000));
+        if (overdueDays < 1) return null;
+        const customer = customerById.get(o.customer_id);
+        return {
+          order_id: o.id,
+          factory: o.factory,
+          order_no: o.order_no || o.id,
+          customer_id: o.customer_id || '',
+          customer_name: o.customer_name || (customer ? customer.name || '' : ''),
+          balance: round2(numOr(o.balance)),
+          currency: o.currency || 'ZMW',
+          due_date: dueRaw,
+          overdue_days: overdueDays,
+          owner_name: o.owner_name || o.owner || '',
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.overdue_days - a.overdue_days);
+  }
+
+  return json(
+    {
+      ok: true,
+      customers,
+      products,
+      orders,
+      surveys,
+      approvals,
+      stats: {
+        factory_nps: factoryNps,
+        pending_followups: pendingFollowups,
+        low_open: lowOpen,
+        overdue_balances: overdueBalances,
+      },
+    },
+    200,
+    req,
+  );
+}
+
 // ---------- bulk orders: generic file upload (v10) ----------
 
 // Attachments and patterns are arbitrary files (renders, logos,
@@ -4641,8 +6207,22 @@ async function handleFileUpload(req, env, user) {
   const body = await readJson(req);
   // v16: evidence photos for FSA deductions upload with site:'fsa'
   // and need fsa.deduct; bulk attachments keep the bulk gate.
-  const site = body.site === 'fsa' ? 'fsa' : (body.site === 'bulk-style' ? 'bulk-style' : 'bulk');
-  if (site === 'fsa') {
+  const site = body.site === 'fsa' ? 'fsa'
+    : (body.site === 'bulk-style' ? 'bulk-style'
+    : (body.site === 'crm' ? 'crm'
+    : (body.site === 'factory' ? 'factory' : 'bulk')));
+  if (site === 'crm' || site === 'factory') {
+    // v33 customer/factory attachments: anyone who can create or
+    // edit customers or factory orders/products may attach files.
+    const canUpload = crmPerm(user, 'create') || crmPerm(user, 'edit') ||
+      factoryPerm(user, 'hardware_create') || factoryPerm(user, 'furniture_create') ||
+      factoryPerm(user, 'hardware_edit') || factoryPerm(user, 'furniture_edit') ||
+      factoryPerm(user, 'product_manage');
+    if (!canUpload) {
+      throw new HttpError(403, 'forbidden',
+        'missing permission crm.create/edit or factory create/edit/product_manage');
+    }
+  } else if (site === 'fsa') {
     if (!hasPerm(user.permissions, 'fsa', 'deduct')) {
       throw new HttpError(403, 'forbidden', 'missing permission fsa.deduct');
     }
@@ -4704,28 +6284,38 @@ async function handleFileUpload(req, env, user) {
   }
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'file_upload',
-    tableName: site === 'fsa' ? 'fsa_deductions' : (site === 'bulk-style' ? 'bulk_styles' : 'bulk_orders'), rowId: null, detail: objectKey,
+    tableName: site === 'fsa' ? 'fsa_deductions'
+      : (site === 'bulk-style' ? 'bulk_styles'
+      : (site === 'crm' ? 'crm_customers'
+      : (site === 'factory' ? 'factory_orders' : 'bulk_orders'))),
+    rowId: null, detail: objectKey,
   });
   return json({ key: objectKey, name, content_type: contentType, size: bytes.byteLength }, 201, req);
 }
 
 // GET /api/files/<key>
 async function handleFileDownload(req, env, user) {
-  const isFsaKey = new URL(req.url).pathname.includes('/api/files/files%2Ffsa%2F') ||
-    new URL(req.url).pathname.includes('/api/files/files/fsa/');
-  if (isFsaKey) {
-    if (!hasPerm(user.permissions, 'fsa', 'view')) {
-      throw new HttpError(403, 'forbidden', 'missing permission fsa.view');
-    }
-  } else if (!hasPerm(user.permissions, 'bulk', 'view')) {
-    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
-  }
   const url = new URL(req.url);
   let objectKey;
   try {
     objectKey = decodeURIComponent(url.pathname.slice('/api/files/'.length));
   } catch {
     throw new HttpError(400, 'invalid_request', 'invalid file key');
+  }
+  if (objectKey.startsWith('files/fsa/')) {
+    if (!hasPerm(user.permissions, 'fsa', 'view')) {
+      throw new HttpError(403, 'forbidden', 'missing permission fsa.view');
+    }
+  } else if (objectKey.startsWith('files/crm/') || objectKey.startsWith('files/factory/')) {
+    // v33 customer/factory attachments.
+    if (!crmPerm(user, 'view') && !factoryPerm(user, 'hardware_view') &&
+        !factoryPerm(user, 'furniture_view') &&
+        !hasPerm(user.permissions, 'bulk', 'view')) {
+      throw new HttpError(403, 'forbidden',
+        'missing permission crm.view, factory view or bulk.view');
+    }
+  } else if (!hasPerm(user.permissions, 'bulk', 'view')) {
+    throw new HttpError(403, 'forbidden', 'missing permission bulk.view');
   }
   if (!objectKey.startsWith('files/') || objectKey.includes('..') || objectKey.length > 512) {
     throw new HttpError(400, 'invalid_request', 'invalid file key');
@@ -7774,6 +9364,62 @@ export default {
       const paymentDeleteMatch = /^\/api\/bulk\/([^/]+)\/payments\/([^/]+)\/delete-request$/.exec(path);
       if (paymentDeleteMatch && method === 'POST') {
         return await handleCreatePaymentDeleteRequest(request, env, user, decodeURIComponent(paymentDeleteMatch[1]), decodeURIComponent(paymentDeleteMatch[2]));
+      }
+      // v33 CRM + hardware/furniture factory orders + NPS surveys.
+      // Fixed sub-paths before the :id patterns that could swallow
+      // them (different shapes, so order is belt-and-braces).
+      if (path === '/api/crm/bootstrap' && method === 'GET') {
+        return await handleCrmBootstrap(request, env, user);
+      }
+      if (path === '/api/crm/customers' && method === 'POST') {
+        return await handleCreateCrmCustomer(request, env, user);
+      }
+      const crmCustomerMatch = /^\/api\/crm\/customers\/([^/]+)$/.exec(path);
+      if (crmCustomerMatch && method === 'PATCH') {
+        return await handlePatchCrmCustomer(request, env, user, decodeURIComponent(crmCustomerMatch[1]));
+      }
+      if (path === '/api/crm/surveys' && method === 'POST') {
+        return await handleCreateCrmSurvey(request, env, user);
+      }
+      const crmSurveyMatch = /^\/api\/crm\/surveys\/([^/]+)$/.exec(path);
+      if (crmSurveyMatch && method === 'PATCH') {
+        return await handlePatchCrmSurvey(request, env, user, decodeURIComponent(crmSurveyMatch[1]));
+      }
+      if (path === '/api/crm/export' && method === 'POST') {
+        return await handleCrmExport(request, env, user);
+      }
+      if (path === '/api/factory/products' && method === 'POST') {
+        return await handleCreateFactoryProduct(request, env, user);
+      }
+      const factoryProductMatch = /^\/api\/factory\/products\/([^/]+)$/.exec(path);
+      if (factoryProductMatch && method === 'PATCH') {
+        return await handlePatchFactoryProduct(request, env, user, decodeURIComponent(factoryProductMatch[1]));
+      }
+      if (path === '/api/factory/orders' && method === 'POST') {
+        return await handleCreateFactoryOrder(request, env, user);
+      }
+      const factoryPaymentDeleteMatch = /^\/api\/factory\/orders\/([^/]+)\/payments\/([^/]+)\/delete-request$/.exec(path);
+      if (factoryPaymentDeleteMatch && method === 'POST') {
+        return await handleFactoryPaymentDeleteRequest(request, env, user, decodeURIComponent(factoryPaymentDeleteMatch[1]), decodeURIComponent(factoryPaymentDeleteMatch[2]));
+      }
+      const factoryPaymentMatch = /^\/api\/factory\/orders\/([^/]+)\/payments$/.exec(path);
+      if (factoryPaymentMatch && method === 'POST') {
+        return await handleAddFactoryPayment(request, env, user, decodeURIComponent(factoryPaymentMatch[1]));
+      }
+      const factoryOrderDeleteMatch = /^\/api\/factory\/orders\/([^/]+)\/delete-request$/.exec(path);
+      if (factoryOrderDeleteMatch && method === 'POST') {
+        return await handleFactoryOrderDeleteRequest(request, env, user, decodeURIComponent(factoryOrderDeleteMatch[1]));
+      }
+      const factoryOrderMatch = /^\/api\/factory\/orders\/([^/]+)$/.exec(path);
+      if (factoryOrderMatch && method === 'PATCH') {
+        return await handlePatchFactoryOrder(request, env, user, decodeURIComponent(factoryOrderMatch[1]));
+      }
+      if (path === '/api/factory/approvals' && method === 'GET') {
+        return await handleListFactoryApprovals(request, env, user);
+      }
+      const factoryApprovalDecideMatch = /^\/api\/factory\/approvals\/([^/]+)\/decide$/.exec(path);
+      if (factoryApprovalDecideMatch && method === 'POST') {
+        return await handleDecideFactoryApproval(request, env, user, decodeURIComponent(factoryApprovalDecideMatch[1]));
       }
       if (path === '/api/files' && method === 'POST') {
         return await handleFileUpload(request, env, user);

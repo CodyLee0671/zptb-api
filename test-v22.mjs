@@ -136,7 +136,7 @@ function check(name, cond, extra = '') {
 const bulkBase = { view: true, create: true, edit: true, approve: false, export: true, payment_view: true, payment_add: true };
 const withApprove = (approve, bulkExtra = {}) => JSON.stringify({ ...FULL_STAFF,
   bulk: { ...bulkBase, ...bulkExtra }, approve });
-const only = (key) => ({ delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false, [key]: true });
+const only = (key) => ({ delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false, factory_edit: false, factory_delete: false, factory_payment_delete: false, survey_edit: false, [key]: true });
 
 const bulkApprover = seedUser('bulkApprover', 'staff', PW, '文员B',
   JSON.stringify({ ...FULL_STAFF, bulk: { ...bulkBase, approve: true } }));
@@ -162,8 +162,8 @@ const tOnlyBulkDelete = await login(onlyBulkDelete);
 const tOnlyPayDel = await login(onlyPayDel);
 const tNoPayDel = await login(noPayDel);
 const me = async (token) => (await call('/api/auth/me', { token })).data.user.permissions;
-const ALL_ON = { delete: true, edit: true, bulk_edit: true, bulk_delete: true, payment_delete: true };
-const ALL_OFF = { delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false };
+const ALL_ON = { delete: true, edit: true, bulk_edit: true, bulk_delete: true, payment_delete: true, factory_edit: true, factory_delete: true, factory_payment_delete: true, survey_edit: true };
+const ALL_OFF = { delete: false, edit: false, bulk_edit: false, bulk_delete: false, payment_delete: false, factory_edit: false, factory_delete: false, factory_payment_delete: false, survey_edit: false };
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const notifCount = (userId, type) => sqlite.prepare(
   'SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND type = ?').get(userId, type).n;
