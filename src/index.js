@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.4';
+const ZPTB_VERSION = '2026.12.28.5';
 
 // ---------- small helpers ----------
 
@@ -806,6 +806,11 @@ async function ensureAuxTables(db) {
     db.prepare('CREATE INDEX IF NOT EXISTS idx_bulk_styles_active ON bulk_styles(active, style_no)'),
     // v20 AI assistant daily usage counter (rate limit, no content).
     db.prepare(`CREATE TABLE IF NOT EXISTS ai_usage (
+      user_id TEXT NOT NULL, day TEXT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, day))`),
+    // v42 goods-name auto-translate daily counter (separate from AI chat).
+    db.prepare(`CREATE TABLE IF NOT EXISTS translate_usage (
       user_id TEXT NOT NULL, day TEXT NOT NULL,
       count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, day))`),
@@ -1523,10 +1528,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.4',
+    version: 'hub-2026.12.28.5',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Goods name auto-translate (2026.12.28.5): in Warehouse > Goods Catalog > Add/Edit Goods, type the Chinese name and the English name fills in automatically after a short pause; type English and the Chinese name fills in. Anything you typed or edited yourself is never overwritten, and if translation fails you can still type it manually and save. The Workbench Pickup card now opens the Pickup screen directly (refresh stays on Pickup). Please refresh once and check the version is 2026.12.28.5.',
+        zh: '货品名自动翻译（2026.12.28.5）：仓储 > 货品资料 > 新增/修改货品里，输入中文名停顿一下，英文名会自动填；输入英文名，中文名也会自动填。自己手动填过或改过的内容不会被覆盖；翻译失败也可以手动填、照常保存。工作台「提货」卡现在直接进入提货界面，刷新也停在提货。请刷新一次，确认版本是 2026.12.28.5。',
+      },
       {
         en: 'Pickup moved to the Workbench (2026.12.28.4): the Workbench home now has a Pickup entry (camera scan the pickup code and each finished bag, then customer sign/photo; computer can type codes). Warehouse phone/computer home shows only Goods Catalog, Goods Lookup (search only), Stock Movements and Settings. Stock In, Issue, Count / Check, Today Records, Printer Settings, label reprint and lookup scanning show only inside the ZPTB PDA App. Labels now show long codes/names in full, book codes print from Goods Catalog with a photo box, and Warehouse Settings is a tidy menu. Please refresh once and check the version is 2026.12.28.4.',
         zh: '提货移到工作台（2026.12.28.4）：工作台首页新增「提货」入口（摄像头扫提货单码、逐袋扫成品袋、客户签字拍照；电脑可手动输码）。仓储手机/电脑主页只剩货品资料、仓库货物查询（只搜索）、出入库记录和设置。入库、领料、盘点查货、今日记录、打印机设置、标签补打和查询扫码只在巴枪 App 里显示。标签长货号/品名完整显示，册子码在货品资料里打印并带图片方框，仓储设置改成分类菜单。请刷新一次，确认版本是 2026.12.28.4。',
@@ -9436,7 +9445,7 @@ HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客�
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, PDA fix 2026.12.28.4): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings (booklet codes, personal cards, temporary issue grants, low stock, label reprint, exceptions/approvals, domestic check/count approvals; stock-in/issue/count scan tasks are only inside the PDA app; Pickup is the exception and stays on phone/computer for accounts with pickup permission (camera/manual scan, sign/photo), while Goods Lookup scanning is PDA-app only). PDA 巴枪 home has six cards — Stock In 入库 / Issue 领料 (return fabric/accessory are tabs inside Issue) / Pickup 提货 / Count / Check 盘点查货 (domestic check and stock count tabs) / Goods Lookup 仓库货物查询 / Today's Records 今日记录 — then Printer Settings as a flat bar and the version strip. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, PDA fix 2026.12.28.4): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings (booklet codes, personal cards, temporary issue grants, low stock, label reprint, exceptions/approvals, domestic check/count approvals; stock-in/issue/count scan tasks are only inside the PDA app; Pickup is the exception and stays on phone/computer for accounts with pickup permission (camera/manual scan, sign/photo), while Goods Lookup scanning is PDA-app only). PDA 巴枪 home has six cards — Stock In 入库 / Issue 领料 (return fabric/accessory are tabs inside Issue) / Pickup 提货 / Count / Check 盘点查货 (domestic check and stock count tabs) / Goods Lookup 仓库货物查询 / Today's Records 今日记录 — then Printer Settings as a flat bar and the version strip. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -10401,6 +10410,136 @@ detail: `site=${site} qlen=${question.length} facts=${facts? 'yes': 'no'} lang=$
 return json({ reply: reply.trim()}, 200, req);
 }
 
+
+// ---------- v42 goods-name auto-translate (2026.12.28.5) ----------
+// POST /api/warehouse-v2/translate-name {text, from:'zh'|'en'}
+// -> {translation, source:'dict'|'ai'}. Only for the Goods Catalog
+// add/edit form. A local garment dictionary answers common names
+// instantly (full coverage only); anything else goes to Workers AI.
+// The client never overwrites human-typed text; this endpoint only
+// returns a suggestion and writes nothing to business data.
+const GOODS_DICT = [
+  ['测试', 'Test'], ['钮扣', 'Buttons'], ['纽扣', 'Buttons'], ['扣子', 'Buttons'],
+  ['拉链', 'Zipper'], ['布料', 'Fabric'], ['面料', 'Fabric'], ['里布', 'Lining'],
+  ['衬布', 'Interlining'], ['衬里', 'Lining'], ['线', 'Thread'], ['缝线', 'Thread'],
+  ['松紧带', 'Elastic'], ['橡筋', 'Elastic'], ['魔术贴', 'Velcro'],
+  ['粘扣带', 'Velcro'], ['织带', 'Webbing'], ['包边带', 'Binding Tape'],
+  ['花边', 'Lace'], ['蕾丝', 'Lace'], ['丝带', 'Ribbon'], ['绳子', 'Cord'],
+  ['抽绳', 'Drawstring'], ['扣环', 'Buckle'], ['日字扣', 'Buckle'],
+  ['插扣', 'Side Release Buckle'], ['四合扣', 'Snap Buttons'],
+  ['暗扣', 'Snap Buttons'], ['子母扣', 'Snap Buttons'], ['铆钉', 'Rivets'],
+  ['气眼', 'Eyelets'], ['鸡眼', 'Eyelets'], ['拉链头', 'Zipper Pull'],
+  ['拉头', 'Zipper Pull'], ['商标', 'Label'], ['洗水标', 'Care Label'],
+  ['尺码标', 'Size Label'], ['吊牌', 'Hang Tag'], ['包装袋', 'Packing Bag'],
+  ['塑料袋', 'Plastic Bag'], ['纸箱', 'Carton'], ['海绵', 'Foam'],
+  ['垫肩', 'Shoulder Pads'], ['胸衬', 'Chest Canvas'], ['腰衬', 'Waistband Interlining'],
+  ['裤钩', 'Trouser Hook'], ['裙钩', 'Skirt Hook'], ['别针', 'Safety Pins'],
+  ['大头针', 'Pins'], ['针', 'Needles'], ['机针', 'Machine Needles'],
+  ['校服', 'School Uniform'], ['制服', 'Uniform'], ['西装', 'Suit'],
+  ['裤子', 'Trousers'], ['裙子', 'Skirt'], ['外套', 'Jacket'],
+  ['衬衫', 'Shirt'], ['T恤', 'T-Shirt'], [' polo衫', 'Polo Shirt'],
+  ['棉布', 'Cotton Fabric'], ['涤纶', 'Polyester'], ['尼龙', 'Nylon'],
+  ['牛仔布', 'Denim'], ['帆布', 'Canvas'], ['网布', 'Mesh Fabric'],
+  ['针织布', 'Knitted Fabric'], ['梭织布', 'Woven Fabric'],
+  ['藏青', 'Navy'], ['黑色', 'Black'], ['白色', 'White'], ['红色', 'Red'],
+  ['蓝色', 'Blue'], ['绿色', 'Green'], ['黄色', 'Yellow'], ['灰色', 'Grey'],
+  ['棕色', 'Brown'], ['粉色', 'Pink'], ['紫色', 'Purple'], ['橙色', 'Orange'],
+  ['辅料', 'Accessories'], ['成品', 'Finished Goods'], ['半成品', 'Semi-finished Goods'],
+];
+function goodsDictTranslate(text, from) {
+  const src = String(text || '').trim();
+  if (!src) return '';
+  if (from === 'zh') {
+    let rest = src.replace(/\s+/g, '');
+    const parts = [];
+    const sorted = [...GOODS_DICT].sort((a, b) => b[0].length - a[0].length);
+    while (rest) {
+      const hit = sorted.find(([zh]) => rest.startsWith(zh.trim()));
+      if (hit) { parts.push(hit[1]); rest = rest.slice(hit[0].trim().length); continue; }
+      const m = /^[0-9A-Za-z#.\-/]+/.exec(rest);
+      if (m) { parts.push(m[0]); rest = rest.slice(m[0].length); continue; }
+      return '';
+    }
+    return parts.join(' ');
+  }
+  let rest = ' ' + src.toLowerCase().replace(/\s+/g, ' ') + ' ';
+  const parts = [];
+  const sorted = [...GOODS_DICT].sort((a, b) => b[1].length - a[1].length);
+  while (rest.trim()) {
+    rest = rest.replace(/^\s+/, ' ');
+    const hit = sorted.find(([, en]) => rest.startsWith(' ' + en.toLowerCase() + ' ') ||
+      rest.startsWith(' ' + en.toLowerCase() + 's '));
+    if (hit) {
+      parts.push(hit[0].trim());
+      const used = rest.startsWith(' ' + hit[1].toLowerCase() + 's ')
+        ? hit[1].length + 3 : hit[1].length + 2;
+      rest = ' ' + rest.slice(used);
+      continue;
+    }
+    const m = /^ ([0-9#.\-/]+) /.exec(rest);
+    if (m) { parts.push(m[1]); rest = ' ' + rest.slice(m[0].length); continue; }
+    return '';
+  }
+  return parts.join('');
+}
+const TRANSLATE_DAILY_LIMIT = 300;
+async function handleTranslateGoodsName(req, env, user) {
+  if (user.role !== 'admin' && !wh2Perm(user, 'catalogEdit') && !wh2Perm(user, 'catalogManage')) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission warehouse2.catalogEdit （货品资料）');
+  }
+  const body = await readJson(req);
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  const from = body.from === 'en' ? 'en' : body.from === 'zh' ? 'zh' : '';
+  if (!text || text.length > 80 || !from) {
+    throw new HttpError(400, 'invalid_request', 'text (1-80 chars) and from zh/en are required');
+  }
+  const dict = goodsDictTranslate(text, from);
+  if (dict) return json({ translation: dict, source: 'dict' }, 200, req);
+  if (!env.AI || typeof env.AI.run !== 'function') {
+    throw new HttpError(503, 'translate_unavailable',
+      '自动翻译暂时不可用，请手动填写。Auto-translate is unavailable, please type it manually.');
+  }
+  await ensureAuxTables(env.DB);
+  const day = new Date().toISOString().slice(0, 10);
+  const usage = await env.DB.prepare(
+    'SELECT count FROM translate_usage WHERE user_id = ? AND day = ?')
+    .bind(user.id, day).first();
+  if (usage && Number(usage.count) >= TRANSLATE_DAILY_LIMIT) {
+    throw new HttpError(429, 'translate_rate_limited',
+      '今天的自动翻译次数已用完，请手动填写。Daily auto-translate limit reached, please type it manually.');
+  }
+  await env.DB.prepare(
+    `INSERT INTO translate_usage (user_id, day, count, updated_at) VALUES (?, ?, 1, ?)
+     ON CONFLICT(user_id, day) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at`)
+    .bind(user.id, day, Date.now()).run();
+  const target = from === 'zh' ? 'English' : 'Simplified Chinese';
+  let reply = '';
+  try {
+    const out = await env.AI.run(AI_MODEL, {
+      messages: [
+        { role: 'system', content: 'You translate short garment factory goods names (fabric and accessories) between Chinese and English. Reply with ONLY the translated name, no explanation, no quotes. Keep numbers, sizes and codes unchanged. Use common garment terms: 钮扣/纽扣=Buttons, 拉链=Zipper, 松紧带=Elastic, 衬布=Interlining, 魔术贴=Velcro.' },
+        { role: 'user', content: `Translate this goods name into ${target}: ${text}` },
+      ],
+      max_tokens: 60,
+    });
+    reply = typeof out === 'string' ? out
+      : (out && typeof out.response === 'string' ? out.response : '');
+  } catch {
+    throw new HttpError(503, 'translate_unavailable',
+      '自动翻译暂时不可用，请手动填写。Auto-translate is unavailable, please type it manually.');
+  }
+  reply = reply.split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+  reply = reply.replace(/^["'“”]+|["'“”]+$/g, '').trim().slice(0, 120);
+  const okShape = from === 'zh'
+    ? /[A-Za-z]/.test(reply) && !/[一-鿿]/.test(reply)
+    : /[一-鿿]/.test(reply);
+  if (!reply || !okShape) {
+    throw new HttpError(503, 'translate_unavailable',
+      '自动翻译暂时不可用，请手动填写。Auto-translate is unavailable, please type it manually.');
+  }
+  return json({ translation: reply, source: 'ai' }, 200, req);
+}
 
 // ---------- v41 warehouse v2 (2026.12.28.1) ----------
 //
@@ -13926,6 +14065,9 @@ export default {
       }
       if (path === '/api/warehouse-v2/cards' && method === 'POST') {
         return await handleWarehouseV2Cards(request, env, user);
+      }
+      if (path === '/api/warehouse-v2/translate-name' && method === 'POST') {
+        return await handleTranslateGoodsName(request, env, user);
       }
       if (path === '/api/sync/push' && method === 'POST') {
         return await handlePush(request, env, user);
