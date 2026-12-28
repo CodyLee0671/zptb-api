@@ -10498,23 +10498,56 @@ async function attTodaySummary(db, date) {
     }
     if (!updatedAt || r.updated_at > updatedAt) updatedAt = r.updated_at;
   }
+  // Real-data gate: the employee roster alone is NOT attendance
+  // data. A day only has data when something was actually
+  // registered for it — an active exception record covering the
+  // day (clerk-entered / clerk-confirmed / machine-derived), a
+  // clock import covering the day, or punches on the day. With
+  // none of those, nobody has taken attendance yet, so present
+  // must not default to the whole roster (has_data=false turns the
+  // four counts into null + display '--' below).
+  let importCount = 0, punchCount = 0;
   try {
     const imp = await db.prepare(
-      'SELECT MAX(created_at) AS m FROM attendance_imports WHERE dates LIKE ?',
+      `SELECT COUNT(*) AS n, MAX(created_at) AS m
+       FROM attendance_imports WHERE dates LIKE ?`,
     ).bind(`%"${date}"%`).first();
-    if (imp && imp.m && (!updatedAt || imp.m > updatedAt)) updatedAt = imp.m;
+    if (imp) {
+      importCount = Number(imp.n) || 0;
+      if (imp.m && (!updatedAt || imp.m > updatedAt)) updatedAt = imp.m;
+    }
   } catch { /* imports optional */ }
+  try {
+    const pun = await db.prepare(
+      `SELECT COUNT(*) AS n, MAX(created_at) AS m
+       FROM attendance_punches WHERE date = ?`,
+    ).bind(date).first();
+    if (pun) {
+      punchCount = Number(pun.n) || 0;
+      if (pun.m && (!updatedAt || pun.m > updatedAt)) updatedAt = pun.m;
+    }
+  } catch { /* punches optional */ }
+  const hasData = employees.length > 0 &&
+    ((res.results || []).length > 0 || importCount > 0 || punchCount > 0);
   // Exception-only model: everyone not absent / on full-day leave is
-  // present (late and half-day leave still count as present).
+  // present (late and half-day leave still count as present). With
+  // no record / import / punch for the day the four counts are null
+  // (display '--', has_data false) everywhere this summary is read —
+  // today-summary (TV), bootstrap (hub attendance page), AI — never
+  // the whole roster as present.
   const away = new Set([...absentEmps, ...fullLeaveEmps]);
-  return {
-    present: Math.max(0, employees.length - away.size),
-    late: lateEmps.size, leave: leaveEmps.size, absent: absentEmps.size,
+  const out = {
+    present: hasData ? Math.max(0, employees.length - away.size) : null,
+    late: hasData ? lateEmps.size : null,
+    leave: hasData ? leaveEmps.size : null,
+    absent: hasData ? absentEmps.size : null,
     incomplete: incompleteEmps.size, break_late: breakLateEmps.size,
     total_employees: employees.length,
-    has_data: employees.length > 0,
-    date, updated_at: updatedAt,
+    has_data: hasData,
+    date, updated_at: hasData ? updatedAt : null,
   };
+  if (!hasData) out.display = '--';
+  return out;
 }
 
 // GET /api/attendance/bootstrap?month=YYYY-MM
@@ -11186,8 +11219,10 @@ async function handleAttExport(req, env, user) {
   return json({ month, rows }, 200, req);
 }
 // GET /api/attendance/today-summary?date=YYYY-MM-DD
-// {present, late, leave, absent, date, updated_at} from the
-// clerk-confirmed finals (for the factory overview TV).
+// {present, late, leave, absent, has_data, date, updated_at} from
+// the clerk-confirmed finals (for the factory overview TV). No
+// record / import / punch that day -> the four counts are null
+// with display '--' and has_data false (never roster-as-present).
 async function handleAttTodaySummary(req, env, user) {
   requireAtt(user, 'view');
   const url = new URL(req.url);
@@ -11204,7 +11239,9 @@ async function handleAttTodaySummary(req, env, user) {
 }
 // TV / bare-GET variant: the factory-overview TV has no user account,
 // so GET without Authorization returns TODAY's four counts only
-// ({present, late, leave, absent, date, updated_at} — never names or
+// ({present, late, leave, absent, has_data, date, updated_at}, plus
+// display '--' and null counts when no attendance was taken today
+// — never names or
 // employee detail, and ?date= is ignored so past days cannot be
 // probed). A TV that sends its device headers must present a valid
 // device token; a bare GET is also accepted. Authenticated requests
@@ -11218,6 +11255,8 @@ async function handleAttTodaySummaryPublic(req, env) {
   const s = await attTodaySummary(env.DB, attToday());
   const res = json({
     present: s.present, late: s.late, leave: s.leave, absent: s.absent,
+    has_data: s.has_data,
+    ...(s.has_data ? {} : { display: '--' }),
     date: s.date, updated_at: s.updated_at,
     // v45 QC: today's real pass rates for the TV quality module
     // (aggregates only, null pass_rate until first registrations).
@@ -12572,9 +12611,16 @@ async function aiDataContext(db, user, question) {
     } else {
       try {
         const sum = await attTodaySummary(db, attToday());
-        parts.push(`Attendance today (${sum.date}, clerk-confirmed): present ${sum.present}, ` +
-          `late ${sum.late}, on leave ${sum.leave}, absent ${sum.absent}. ` +
-          'Exception-only system: normal attendance is not confirmed person by person.');
+        if (!sum.has_data) {
+          parts.push(`Attendance today (${sum.date}): no attendance has been ` +
+            'registered or imported yet today, so there are no present / ' +
+            'late / leave / absent figures. Do not invent them or assume ' +
+            'everyone is present.');
+        } else {
+          parts.push(`Attendance today (${sum.date}, clerk-confirmed): present ${sum.present}, ` +
+            `late ${sum.late}, on leave ${sum.leave}, absent ${sum.absent}. ` +
+            'Exception-only system: normal attendance is not confirmed person by person.');
+        }
       } catch {
         parts.push('Attendance figures could not be loaded; suggest checking the Attendance page directly. Do not invent figures.');
       }
@@ -17170,8 +17216,14 @@ async function tvOverviewData(db) {
     total_employees: attRaw.total_employees,
     updated_at: attRaw.updated_at,
   } : {
+    // No attendance taken today yet (no record / import / punch):
+    // the four counts are null with a '--' display, never the
+    // whole roster as present. total_employees stays the real
+    // roster size so the TV can still show how many staff there are.
     has_data: false, date, present: null, late: null, leave: null,
-    absent: null, total_employees: 0, display: '--', updated_at: null,
+    absent: null,
+    total_employees: attRaw ? attRaw.total_employees : 0,
+    display: '--', updated_at: null,
   };
   const [garmentRows, suitRows, hardwareRows, furnitureRows] = await Promise.all([
     tvLoadOrderRows(db, 'bulk_orders'),
