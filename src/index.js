@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.15';
+const ZPTB_VERSION = '2026.12.28.16';
 
 // ---------- small helpers ----------
 
@@ -1698,10 +1698,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.15',
+    version: 'hub-2026.12.28.16',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'QC group pass rates simplified (2026.12.28.16): on the QC home, Group 1-8 now show as simple two-column tiles with just the big percentage (e.g. Group 1 98%). Tap Today / This Month to switch. The factory pass rate stays at the top. Please refresh once and check the version is 2026.12.28.16.',
+        zh: '质检各组合格率简化（2026.12.28.16）：质检首页一组到八组改成两列小格，只显示大百分比（例如 Group 1 98%）。点「今日 / 本月」切换。全厂合格率保留在顶部。请刷新一次，确认版本是 2026.12.28.16。',
+      },
       {
         en: 'QC registration is live (2026.12.28.15): the Workbench home now has QC. Scan the fly-ticket QR code (or search by cutpart ID / style ID / style no. / bundle no. / part code), choose the group (Group 1-8 by default 一组-八组； picking a QC can fill the group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, and the system marks the first check and rechecks automatically. The QC home shows today\'s and this month\'s factory and per-group pass rates and how many bundles are not registered yet; Records lists registrations. Importing the cutpart table, QC settings (group names and which group each QC belongs to), monthly export and correcting/deleting records are for the boss, Clerk A and admins only. The factory overview TV quality module now shows the real pass rate. Please refresh once and check the version is 2026.12.28.15.',
         zh: '质检登记上线（2026.12.28.15）：工作台首页新增「质检」。扫飞票二维码（或按裁片ID、款式ID、款号、扎号、裁片代码搜索），选择组别（默认一组到八组；选 QC 可以自动带出所属组），只填不合格数——每扎件数来自导入的裁片表，初检和复检系统自动判断。质检首页显示今日和本月全厂、各组合格率和未登记扎数，「质检记录」可以查登记。导入裁片表、质检设置（组名和 QC 所属组）、月导出、修改/删除记录只限老板、文员A和管理员。工厂总览电视的质量模块现在显示真实合格率。请刷新一次，确认版本是 2026.12.28.15。',
