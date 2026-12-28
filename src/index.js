@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.14';
+const ZPTB_VERSION = '2026.12.28.15';
 
 // ---------- small helpers ----------
 
@@ -240,6 +240,8 @@ function defaultPermissions(role) {
       // (settings/audit/month export/past edits) is additionally
       // duty-gated to boss / Clerk A / admin on the server.
       attendance: { view: true, edit: true, history: true, import: true, manage: true },
+      // v45 QC 质检登记: view/register/records/import/manage.
+      qc: { view: true, register: true, records: true, import: true, manage: true },
       ai: { chat: true },
       // v22 approval permissions: five approval types, per person.
       // v33 adds factory_edit / factory_delete /
@@ -284,6 +286,9 @@ function defaultPermissions(role) {
     // v44 attendance: opt-in; duty derivation in parsePermissions
     // covers accounts stored before the attendance key existed.
     attendance: { view: false, edit: false, history: false, import: false, manage: false },
+    // v45 QC: opt-in; duty derivation in parsePermissions covers
+    // accounts stored before the qc key existed.
+    qc: { view: false, register: false, records: false, import: false, manage: false },
     // v20 AI assistant: opt-in; duty derivation in parsePermissions
     // (老板/文员A) covers accounts stored before the ai key existed.
     ai: { chat: false },
@@ -339,6 +344,16 @@ const ATTENDANCE_DUTY_PRESETS = {
   '文员B': { view: true, edit: true, history: true, import: false, manage: false },
   '文员A': { view: true, edit: true, history: true, import: true, manage: true },
   '老板': { view: true, edit: true, history: true, import: true, manage: true },
+};
+
+// v45 QC duty presets, applied ONLY when stored permissions have no
+// qc key at all. Clerks register and view; boss and Clerk A also
+// import the cutpart table and manage (settings/export/corrections).
+const QC_DUTY_PRESETS = {
+  '文员': { view: true, register: true, records: true, import: false, manage: false },
+  '文员B': { view: true, register: true, records: true, import: false, manage: false },
+  '文员A': { view: true, register: true, records: true, import: true, manage: true },
+  '老板': { view: true, register: true, records: true, import: true, manage: true },
 };
 
 function normalizePermissions(role, input, base = defaultPermissions(role)) {
@@ -539,6 +554,8 @@ function parsePermissions(raw, role, duty = '', username = '') {
     for (const k of Object.keys(blank.approve)) blank.approve[k] = derived;
     const attPreset = ATTENDANCE_DUTY_PRESETS[duty];
     if (attPreset) blank.attendance = { ...attPreset };
+    const qcPreset = QC_DUTY_PRESETS[duty];
+    if (qcPreset) blank.qc = { ...qcPreset };
     return blank;
   }
   // Stored staff permissions are authoritative: missing keys are
@@ -589,6 +606,10 @@ function parsePermissions(raw, role, duty = '', username = '') {
     // followed 查看考勤 then, keep that until an admin saves.
     out.attendance.history = out.attendance.view === true;
   }
+  if (!('qc' in parsed)) {
+    const preset = QC_DUTY_PRESETS[duty];
+    if (preset) out.qc = { ...preset };
+  }
   // v20 AI assistant: accounts stored before the ai key existed get
   // chat access only for 老板/文员A (admins handled above); everyone
   // else stays off until an admin ticks AI助手 in the hub, which
@@ -632,7 +653,7 @@ function parsePermissions(raw, role, duty = '', username = '') {
 function corsHeaders(req) {
   const origin = req.headers.get('Origin');
   const h = {
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, X-TV-Device, X-TV-Token, X-Attendance-Key, Range',
     // The learning site's video player reads these off 206 responses.
     'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
@@ -981,6 +1002,7 @@ async function ensureAuxTables(db) {
       rows INTEGER NOT NULL DEFAULT 0, inserted INTEGER NOT NULL DEFAULT 0,
       duplicates INTEGER NOT NULL DEFAULT 0, unmatched TEXT NOT NULL DEFAULT '[]',
       finalize INTEGER NOT NULL DEFAULT 0, dates TEXT NOT NULL DEFAULT '[]',
+      roster TEXT NOT NULL DEFAULT '[]',
       created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS attendance_audit (
@@ -991,6 +1013,36 @@ async function ensureAuxTables(db) {
       diff_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_created ON attendance_audit(created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_record ON attendance_audit(record_id, created_at)'),
+    // v45 QC 质检登记 (2026.12.28.15): imported cutpart bundles
+    // (one row per 扎, quantity = pieces in the bundle; sort_id is
+    // the raw import field, NOT the group) and registration records
+    // (defect qty only; group chosen at registration, first/recheck
+    // decided by the server). Customer/price/hwinfo never stored.
+    db.prepare(`CREATE TABLE IF NOT EXISTS qc_bundles (
+      cutpart_id INTEGER PRIMARY KEY,
+      goods_id INTEGER, goods_no TEXT NOT NULL DEFAULT '',
+      bundling INTEGER, part_code TEXT NOT NULL DEFAULT '',
+      part_name TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '',
+      size TEXT NOT NULL DEFAULT '', quantity INTEGER NOT NULL,
+      sort_id INTEGER, bed_no TEXT NOT NULL DEFAULT '',
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_bundles_goods_no ON qc_bundles(goods_no, bundling)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_bundles_goods_id ON qc_bundles(goods_id)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS qc_records (
+      id TEXT PRIMARY KEY, client_id TEXT UNIQUE,
+      cutpart_id INTEGER NOT NULL, goods_id INTEGER,
+      goods_no TEXT NOT NULL DEFAULT '', bundling INTEGER,
+      part_code TEXT NOT NULL DEFAULT '',
+      group_id TEXT NOT NULL DEFAULT '', group_name TEXT NOT NULL DEFAULT '',
+      qc_name TEXT NOT NULL DEFAULT '',
+      total_qty INTEGER NOT NULL, defect_qty INTEGER NOT NULL,
+      qualified_qty INTEGER NOT NULL,
+      check_type TEXT NOT NULL, record_date TEXT NOT NULL,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_by TEXT, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_records_cutpart ON qc_records(cutpart_id, check_type)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_records_date_group ON qc_records(record_date, group_name, check_type)'),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -1118,6 +1170,19 @@ async function ensureAuxTables(db) {
         ON fsa_deductions(client_id) WHERE client_id IS NOT NULL AND client_id <> ''`).run();
     }
   } catch { /* create-deduction also checks client_id before inserting */ }
+  // v46 attendance matrix import: the clock file's employee list
+  // (roster) is kept per import batch so absent is only derived for
+  // in-service employees who are actually in the clock file, and
+  // zero-punch / old employees in the file are reported for roster
+  // checking instead of all being counted absent.
+  try {
+    const acols = await db.prepare('PRAGMA table_info(attendance_imports)').all();
+    const anames = new Set((acols.results || []).map((r) => r.name));
+    if (anames.size && !anames.has('roster')) {
+      await db.prepare(
+        "ALTER TABLE attendance_imports ADD COLUMN roster TEXT NOT NULL DEFAULT '[]'").run();
+    }
+  } catch { /* import handler also tolerates a missing roster column */ }
   // v27: item-level warehouse delete requests. A goods row in
   // Warehouse Goods Lookup can be deleted on its own (not only a
   // whole sheet): the request carries the item code/id/name and
@@ -1633,10 +1698,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.14',
+    version: 'hub-2026.12.28.15',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'QC registration is live (2026.12.28.15): the Workbench home now has QC. Scan the fly-ticket QR code (or search by cutpart ID / style ID / style no. / bundle no. / part code), choose the group (Group 1-8 by default 一组-八组； picking a QC can fill the group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, and the system marks the first check and rechecks automatically. The QC home shows today\'s and this month\'s factory and per-group pass rates and how many bundles are not registered yet; Records lists registrations. Importing the cutpart table, QC settings (group names and which group each QC belongs to), monthly export and correcting/deleting records are for the boss, Clerk A and admins only. The factory overview TV quality module now shows the real pass rate. Please refresh once and check the version is 2026.12.28.15.',
+        zh: '质检登记上线（2026.12.28.15）：工作台首页新增「质检」。扫飞票二维码（或按裁片ID、款式ID、款号、扎号、裁片代码搜索），选择组别（默认一组到八组；选 QC 可以自动带出所属组），只填不合格数——每扎件数来自导入的裁片表，初检和复检系统自动判断。质检首页显示今日和本月全厂、各组合格率和未登记扎数，「质检记录」可以查登记。导入裁片表、质检设置（组名和 QC 所属组）、月导出、修改/删除记录只限老板、文员A和管理员。工厂总览电视的质量模块现在显示真实合格率。请刷新一次，确认版本是 2026.12.28.15。',
+      },
       {
         en: 'Attendance is live (2026.12.28.14): the Workbench home now has Attendance. Clerks use Register to enter today\'s late / leave / absent / early departures (leave may be entered in advance; normal attendance needs no person-by-person confirmation) and Records to view by date or month — past days are read-only for clerks, and submitted records are changed through Clerk A or the boss. Import Clock (Excel/CSV from the time clock), Monthly Export and Attendance Settings are for the boss, Clerk A and admins only. Default hours are 08:00-17:00 with 5 minutes grace and Sunday rest — management please confirm these in Attendance Settings. The factory overview TV now shows today\'s Present / Late / Leave / Absent (four numbers only, no names) and updates within about 30 seconds after a change is uploaded. Please refresh once and check the version is 2026.12.28.14.',
         zh: '考勤上线（2026.12.28.14）：工作台首页新增「考勤」。文员用「考勤登记」登记今日迟到、请假、旷工、早退（请假可以提前登记，正常上班不用逐个确认），用「考勤记录」按日期或月份查看，往日记录文员只能看、不能改，提交后的修改找文员A或老板。「导入考勤机」（考勤机导出的 Excel/CSV）、月统计导出和考勤设置只限老板、文员A和管理员。默认作息 08:00-17:00、宽限 5 分钟、周日休息，请管理层在考勤设置里确认。工厂总览电视现在显示今日在岗、迟到、请假、旷工四个数字（不显示姓名），改动上传后约 30 秒内更新。请刷新一次，确认版本是 2026.12.28.14。',
@@ -2219,6 +2288,9 @@ const BACKUP_TABLES = [
   ['attendance_records', 'SELECT * FROM attendance_records', false],
   ['attendance_imports', 'SELECT * FROM attendance_imports', false],
   ['attendance_audit', 'SELECT * FROM attendance_audit', false],
+  // v45 QC bundles/records (group settings ride in settings).
+  ['qc_bundles', 'SELECT * FROM qc_bundles', false],
+  ['qc_records', 'SELECT * FROM qc_records', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -9571,14 +9643,46 @@ async function handleFsaRanking(req, env, user) {
 //                       only 老板 / 文员A / admin can ever manage,
 //                       even if the switch is ticked for someone else.
 
-const ATT_TYPES = ['late', 'leave', 'absent', 'early'];
+// late/leave/absent/early are the clerk-registered exceptions.
+// incomplete （打卡不完整待确认） and the break-return hints
+// tea_late/lunch_late （茶歇/午休后迟到，只提示不自动扣） plus
+// early_noon （中午早退待确认） are machine-derived from punches;
+// clerks confirm or correct them like other machine records.
+// Zambia 2027 public holidays preset (owner-supplied 2026-12-28).
+// Management can add / edit / remove holidays in Attendance
+// Settings; this is only the starting list.
+const ATT_HOLIDAYS_2027 = [
+  { date: '2027-01-01', name: '元旦 New Year' },
+  { date: '2027-03-08', name: '妇女节 Women\'s Day' },
+  { date: '2027-03-12', name: '青年节 Youth Day' },
+  { date: '2027-03-26', name: '耶稣受难日 Good Friday' },
+  { date: '2027-03-27', name: '圣周六 Holy Saturday' },
+  { date: '2027-03-29', name: '复活节星期一 Easter Monday' },
+  { date: '2027-04-28', name: '卡翁达日 Kaunda Day' },
+  { date: '2027-05-01', name: '劳动节 Labour Day' },
+  { date: '2027-05-25', name: '非洲自由日 Africa Freedom Day' },
+  { date: '2027-07-05', name: '英雄日 Heroes\' Day' },
+  { date: '2027-07-06', name: '团结日 Unity Day' },
+  { date: '2027-08-02', name: '农民日 Farmers\' Day' },
+  { date: '2027-10-24', name: '独立日 Independence Day' },
+  { date: '2027-10-25', name: '独立日补休 Independence Day (observed)' },
+  { date: '2027-12-25', name: '圣诞 Christmas Day' },
+  { date: '2027-12-29', name: '全国祈祷日 National Day of Prayer' },
+];
+const ATT_TYPES = ['late', 'leave', 'absent', 'early',
+  'incomplete', 'tea_late', 'lunch_late', 'early_noon'];
 const ATT_CONFIG_KEY = 'attendance_config';
 const ATT_API_KEY_KEY = 'attendance_api_key';
 const DEFAULT_ATT_CONFIG = {
+  // Factory hours confirmed by the owner 2026-12-28, management can
+  // change them in Attendance Settings: 08:00 start, tea break
+  // 10:00-10:10, lunch 12:00-14:00, 17:00 finish.
   work_start: '08:00', work_end: '17:00',
+  tea_start: '10:00', tea_end: '10:10',
+  lunch_start: '12:00', lunch_end: '14:00',
   late_grace_minutes: 5, early_grace_minutes: 5,
   rest_days: [0], // 0=Sunday .. 6=Saturday
-  holidays: [], // ['YYYY-MM-DD', ...]
+  holidays: ATT_HOLIDAYS_2027, // [{date, name}, ...] preset below
   half_day_enabled: true,
   leave_types: ['病假 Sick Leave', '事假 Personal Leave', '年假 Annual Leave',
     '产假 Maternity Leave', '其他 Other'],
@@ -9651,7 +9755,7 @@ function attNormTime(t) {
 }
 function attIsWorkday(config, date) {
   return !config.rest_days.includes(attWeekday(date)) &&
-    !config.holidays.includes(date);
+    !config.holidays.some((h) => (typeof h === 'string' ? h : h.date) === date);
 }
 function validAttConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -9659,6 +9763,31 @@ function validAttConfig(value) {
   const workEnd = attNormTime(value.work_end);
   if (!workStart || !workEnd) return null;
   if (attTimeToMin(workEnd) <= attTimeToMin(workStart)) return null;
+  // Tea / lunch breaks: missing fields (config saved before breaks
+  // existed) fall back to the defaults; both empty disables that
+  // break; exactly one empty is invalid. Order must be
+  // work_start < tea_start < tea_end <= lunch_start < lunch_end
+  // < work_end for whichever breaks are enabled.
+  const breakPair = (startRaw, endRaw, defStart, defEnd) => {
+    if (startRaw === undefined && endRaw === undefined) return [defStart, defEnd];
+    const a = typeof startRaw === 'string' ? startRaw.trim() : '';
+    const b = typeof endRaw === 'string' ? endRaw.trim() : '';
+    if (!a && !b) return ['', ''];
+    const na = attNormTime(a), nb = attNormTime(b);
+    if (!na || !nb || attTimeToMin(nb) <= attTimeToMin(na)) return null;
+    return [na, nb];
+  };
+  const tea = breakPair(value.tea_start, value.tea_end, '10:00', '10:10');
+  const lunch = breakPair(value.lunch_start, value.lunch_end, '12:00', '14:00');
+  if (!tea || !lunch) return null;
+  const order = [workStart, tea[0], tea[1], lunch[0], lunch[1], workEnd]
+    .filter(Boolean).map(attTimeToMin);
+  for (let i = 1; i < order.length; i++) {
+    // tea_end may equal lunch_start; every other step must increase.
+    if (order[i] < order[i - 1]) return null;
+    if (order[i] === order[i - 1] &&
+        !(tea[1] && lunch[0] && order[i] === attTimeToMin(tea[1]))) return null;
+  }
   const lateGrace = Number(value.late_grace_minutes);
   const earlyGrace = Number(value.early_grace_minutes);
   if (!Number.isInteger(lateGrace) || lateGrace < 0 || lateGrace > 240) return null;
@@ -9670,14 +9799,23 @@ function validAttConfig(value) {
     if (!Number.isInteger(n) || n < 0 || n > 6) return null;
     if (!restDays.includes(n)) restDays.push(n);
   }
-  if (!Array.isArray(value.holidays) || value.holidays.length > 366) return null;
+  // Holidays: [{date, name}] (plain 'YYYY-MM-DD' strings from older
+  // configs / clients are accepted and upgraded). Missing field
+  // (config saved before holidays existed) gets the 2027 preset;
+  // an explicit empty list stays empty (management cleared it).
+  const rawHolidays = value.holidays === undefined
+    ? ATT_HOLIDAYS_2027 : value.holidays;
+  if (!Array.isArray(rawHolidays) || rawHolidays.length > 366) return null;
   const holidays = [];
-  for (const h of value.holidays) {
-    const s = typeof h === 'string' ? h.trim() : '';
-    if (!attValidDate(s)) return null;
-    if (!holidays.includes(s)) holidays.push(s);
+  for (const h of rawHolidays) {
+    const date = typeof h === 'string' ? h.trim()
+      : (h && typeof h.date === 'string' ? h.date.trim() : '');
+    const name = h && typeof h === 'object' && typeof h.name === 'string'
+      ? h.name.trim().slice(0, 80) : '';
+    if (!attValidDate(date)) return null;
+    if (!holidays.some((x) => x.date === date)) holidays.push({ date, name });
   }
-  holidays.sort();
+  holidays.sort((a, b) => (a.date < b.date ? -1 : 1));
   if (typeof value.half_day_enabled !== 'boolean') return null;
   if (!Array.isArray(value.leave_types) || value.leave_types.length > 30) return null;
   const leaveTypes = [];
@@ -9688,6 +9826,8 @@ function validAttConfig(value) {
   }
   return {
     work_start: workStart, work_end: workEnd,
+    tea_start: tea[0], tea_end: tea[1],
+    lunch_start: lunch[0], lunch_end: lunch[1],
     late_grace_minutes: lateGrace, early_grace_minutes: earlyGrace,
     rest_days: restDays.sort(), holidays,
     half_day_enabled: value.half_day_enabled, leave_types: leaveTypes,
@@ -9698,8 +9838,18 @@ async function readAttConfig(db) {
     const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
       .bind(ATT_CONFIG_KEY).first();
     if (row) {
-      const cfg = validAttConfig(JSON.parse(row.value));
-      if (cfg) return cfg;
+      const raw = JSON.parse(row.value);
+      const cfg = validAttConfig(raw);
+      if (cfg) {
+        // Config saved before tea/lunch breaks existed never had a
+        // chance to set holidays: seed the 2027 preset once. After
+        // management saves from the new settings page the break
+        // fields exist and an empty holiday list is respected.
+        if (raw && raw.tea_start === undefined && !cfg.holidays.length) {
+          cfg.holidays = JSON.parse(JSON.stringify(ATT_HOLIDAYS_2027));
+        }
+        return cfg;
+      }
     }
   } catch { /* defaults below */ }
   return JSON.parse(JSON.stringify(DEFAULT_ATT_CONFIG));
@@ -9771,7 +9921,8 @@ function attLeaveDays(config, rec, from, to) {
 function attNormalizeInput(body, config) {
   const type = typeof body.type === 'string' ? body.type.trim() : '';
   if (!ATT_TYPES.includes(type)) {
-    throw new HttpError(400, 'invalid_request', 'type must be late, leave, absent or early');
+    throw new HttpError(400, 'invalid_request',
+      'type must be late, leave, absent, early, incomplete, tea_late, lunch_late or early_noon');
   }
   const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
   const out = {
@@ -9841,16 +9992,37 @@ function attNormalizeInput(body, config) {
         out.minutes = Math.max(0, Math.round(
           attTimeToMin(out.arrival_time) - attTimeToMin(config.work_start)));
       }
-    } else if (type === 'early') {
+    } else if (type === 'early' || type === 'early_noon') {
       out.leave_time = optTime(body.leave_time, 'leave_time');
       out.minutes = optMinutes(body.minutes);
       if (!out.leave_time && out.minutes === null) {
         throw new HttpError(400, 'invalid_request', 'early needs leave_time or minutes');
       }
       if (out.leave_time && out.minutes === null) {
+        const point = type === 'early_noon' && config.lunch_start
+          ? config.lunch_start : config.work_end;
         out.minutes = Math.max(0, Math.round(
-          attTimeToMin(config.work_end) - attTimeToMin(out.leave_time)));
+          attTimeToMin(point) - attTimeToMin(out.leave_time)));
       }
+    } else if (type === 'tea_late' || type === 'lunch_late') {
+      // Break-return late hints: arrival = back-at-work punch.
+      out.arrival_time = optTime(body.arrival_time, 'arrival_time');
+      out.minutes = optMinutes(body.minutes);
+      if (!out.arrival_time && out.minutes === null) {
+        throw new HttpError(400, 'invalid_request',
+          'break-return late needs arrival_time or minutes');
+      }
+      if (out.arrival_time && out.minutes === null) {
+        const point = type === 'tea_late' ? config.tea_end : config.lunch_end;
+        out.minutes = point ? Math.max(0, Math.round(
+          attTimeToMin(out.arrival_time) - attTimeToMin(point))) : null;
+      }
+    } else if (type === 'incomplete') {
+      // 打卡不完整待确认： clerk confirms as-is (with a reason) or
+      // corrects it to late/early/absent/leave.
+      out.arrival_time = optTime(body.arrival_time, 'arrival_time');
+      out.leave_time = optTime(body.leave_time, 'leave_time');
+      out.minutes = optMinutes(body.minutes);
     }
   }
   return out;
@@ -9873,20 +10045,46 @@ function attFinalColumns(v) {
     v.leave_time || '', v.reason || ''];
 }
 // Recompute machine exceptions for one date from stored punches.
-// finalize=true (a full-day clock export) also yields early/absent;
-// a date once finalized stays finalized on later recomputes.
-// Clerk-confirmed finals are never overwritten; a human-cancelled
-// machine record is never resurrected by a re-import.
-async function attRecomputeDate(db, date, actor, { finalize = false } = {}) {
+// finalize=true (a full-day clock export) also yields early/absent/
+// incomplete; a date once finalized stays finalized on later
+// recomputes. Clerk-confirmed finals are never overwritten; a
+// human-cancelled machine record is never resurrected by a
+// re-import.
+//
+// Six clock points (settings): work_start, tea break, lunch break,
+// work_end. Break punches never count as late/early by themselves.
+// Morning arrival judges late; tea/lunch return punches past the
+// break end + grace become tea_late/lunch_late HINTS only (never
+// auto-deducted, not counted as late). Noon / evening departures
+// before the point - grace become early_noon/early marked
+// needs_confirmation for the clerk. Incomplete punching (single
+// punch, missing morning, missing afternoon/out punch) becomes
+// 'incomplete' 待文员确认 instead of early/absent. Absent is only
+// for active-roster employees; when the import carried the clock
+// file's employee list (roster scope), absent is further limited
+// to employees actually in that file — zero-punch old employees
+// who are not on the roster never become absent.
+async function attRecomputeDate(db, date, actor,
+    { finalize = false, absentScope = null } = {}) {
   const config = await readAttConfig(db);
-  if (!finalize) {
-    try {
-      const imp = await db.prepare(
-        "SELECT id FROM attendance_imports WHERE finalize = 1 AND dates LIKE ? LIMIT 1",
-      ).bind(`%"${date}"%`).first();
-      if (imp) finalize = true;
-    } catch { /* imports table may not exist yet */ }
-  }
+  try {
+    const imps = await db.prepare(
+      'SELECT finalize, roster FROM attendance_imports WHERE dates LIKE ?',
+    ).bind(`%"${date}"%`).all();
+    const scope = new Set(absentScope || []);
+    let scoped = !!absentScope;
+    for (const imp of imps.results || []) {
+      if (imp.finalize) finalize = true;
+      try {
+        const roster = JSON.parse(imp.roster || '[]');
+        if (Array.isArray(roster) && roster.length) {
+          scoped = true;
+          for (const no of roster) scope.add(String(no));
+        }
+      } catch { /* legacy import without roster */ }
+    }
+    if (scoped) absentScope = scope;
+  } catch { /* imports table may not exist yet */ }
   const employees = await attEmployees(db);
   const punchRes = await db.prepare(
     'SELECT * FROM attendance_punches WHERE date = ? ORDER BY punch_time ASC',
@@ -9903,15 +10101,33 @@ async function attRecomputeDate(db, date, actor, { finalize = false } = {}) {
   const leaveByEmp = new Map();
   for (const r of leaveRes.results || []) leaveByEmp.set(r.emp_no, r);
   const desired = new Map(); // emp_no|type -> machine value
-  if (attIsWorkday(config, date)) {
+  if (attIsWorkday(config, date) && date <= attToday()) {
     const startMin = attTimeToMin(config.work_start);
     const endMin = attTimeToMin(config.work_end);
+    const lateGrace = config.late_grace_minutes;
+    const earlyGrace = config.early_grace_minutes;
+    const breaks = [];
+    if (config.tea_start) breaks.push({
+      key: 'tea', type: 'tea_late',
+      start: attTimeToMin(config.tea_start),
+      end: attTimeToMin(config.tea_end),
+    });
+    if (config.lunch_start) breaks.push({
+      key: 'lunch', type: 'lunch_late',
+      start: attTimeToMin(config.lunch_start),
+      end: attTimeToMin(config.lunch_end),
+    });
+    const lunch = breaks.find((b) => b.key === 'lunch') || null;
+    const firstBreakStart = breaks.length ? breaks[0].start : endMin;
     for (const emp of employees) {
       const times = (byEmp.get(emp.emp_no) || []).slice().sort();
       const leave = leaveByEmp.get(emp.emp_no);
       const fullLeave = !!leave && !leave.half_day;
+      const amHalf = !!leave && leave.half_day === 'am';
+      const pmHalf = !!leave && leave.half_day === 'pm';
       if (!times.length) {
-        if (finalize && !leave) {
+        if (finalize && !leave &&
+            (!absentScope || absentScope.has(emp.emp_no))) {
           desired.set(emp.emp_no + '|absent', {
             type: 'absent', date, minutes: null, arrival_time: '',
             leave_time: '', first_punch: '', last_punch: '', punch_count: 0,
@@ -9919,26 +10135,109 @@ async function attRecomputeDate(db, date, actor, { finalize = false } = {}) {
         }
         continue;
       }
+      if (fullLeave) continue;
+      const mins = times.map(attTimeToMin);
       const first = times[0];
       const last = times[times.length - 1];
-      if (!fullLeave && !(leave && leave.half_day === 'am') &&
-          attTimeToMin(first) > startMin + config.late_grace_minutes) {
+      const base = { date, first_punch: first, last_punch: last,
+        punch_count: times.length };
+      const hasMorning = mins[0] < firstBreakStart;
+      // Afternoon evidence: a punch after lunch, or lunch-out +
+      // return punches (return may be before lunch_end), or — with
+      // no lunch break configured — simply a second punch.
+      const afterLunchStart = lunch
+        ? mins.filter((m) => m >= lunch.start).length : 0;
+      const hasAfternoon = lunch
+        ? (mins[mins.length - 1] > lunch.end || afterLunchStart >= 2)
+        : times.length >= 2;
+      // Morning late: first punch is a morning arrival.
+      if (hasMorning && !amHalf && mins[0] > startMin + lateGrace) {
         desired.set(emp.emp_no + '|late', {
-          type: 'late', date,
-          minutes: Math.round(attTimeToMin(first) - startMin),
+          ...base, type: 'late',
+          minutes: Math.round(mins[0] - startMin),
           arrival_time: first.slice(0, 5), leave_time: '',
-          first_punch: first, last_punch: last, punch_count: times.length,
         });
       }
-      // Early needs an out-punch: a single punch proves arrival only.
-      if (finalize && times.length >= 2 && !fullLeave &&
-          !(leave && leave.half_day === 'pm') &&
-          attTimeToMin(last) < endMin - config.early_grace_minutes) {
+      // Break-return late hints （只提示不自动扣）: a break-out punch
+      // followed by a return punch past break end + grace; for
+      // lunch, a lone early-afternoon punch also reads as return.
+      for (const b of breaks) {
+        if (b.key === 'tea' && amHalf) continue;
+        if (b.key === 'lunch' && pmHalf) continue;
+        if (!hasMorning) continue;
+        let returnIdx = -1;
+        const outIdx = mins.findIndex(
+          (m) => m >= b.start - 15 && m <= b.start + 90);
+        if (outIdx >= 0 && outIdx + 1 < mins.length) returnIdx = outIdx + 1;
+        else if (b.key === 'lunch') {
+          returnIdx = mins.findIndex(
+            (m) => m > b.end + lateGrace && m <= b.end + 120);
+        }
+        if (returnIdx < 0) continue;
+        const ret = mins[returnIdx];
+        const window = b.key === 'tea' ? 90 : 120;
+        if (ret > b.end + lateGrace && ret <= b.end + window) {
+          desired.set(emp.emp_no + '|' + b.type, {
+            ...base, type: b.type, hint_only: true,
+            minutes: Math.round(ret - b.end),
+            arrival_time: times[returnIdx].slice(0, 5), leave_time: '',
+          });
+        }
+      }
+      if (!finalize) continue;
+      // Noon early （中午早退待确认）: last morning punch well before
+      // lunch start, with afternoon punches proving they came back.
+      // The morning arrival and a tea-return punch never count.
+      if (lunch && hasMorning && hasAfternoon && !amHalf && !pmHalf) {
+        const morningIdx = mins.map((m, i) => [m, i])
+          .filter(([m]) => m < lunch.start);
+        const [cand, candIdx] = morningIdx[morningIdx.length - 1] || [];
+        const tea = breaks.find((b) => b.key === 'tea');
+        const floor = tea ? tea.end + 60 : lunch.start - 120;
+        if (cand !== undefined && candIdx > 0 && cand > floor &&
+            cand < lunch.start - earlyGrace) {
+          desired.set(emp.emp_no + '|early_noon', {
+            ...base, type: 'early_noon', needs_confirmation: true,
+            minutes: Math.round(lunch.start - cand),
+            arrival_time: '', leave_time: times[candIdx].slice(0, 5),
+          });
+        }
+      }
+      // Evening early （早退待确认）: last punch is an afternoon
+      // departure. A lone lunch-return punch is missing-out
+      // incomplete instead, never early.
+      const lastIsLunchReturn = !!lunch && times.length >= 2 &&
+        mins[mins.length - 1] > lunch.end &&
+        mins[mins.length - 1] <= lunch.end + 90 &&
+        mins[mins.length - 2] >= lunch.start &&
+        mins[mins.length - 2] <= lunch.end + 90;
+      if (hasAfternoon && times.length >= 2 && !pmHalf &&
+          !lastIsLunchReturn &&
+          mins[mins.length - 1] > (lunch ? lunch.end : startMin) &&
+          mins[mins.length - 1] < endMin - earlyGrace) {
         desired.set(emp.emp_no + '|early', {
-          type: 'early', date,
-          minutes: Math.round(endMin - attTimeToMin(last)),
+          ...base, type: 'early', needs_confirmation: true,
+          minutes: Math.round(endMin - mins[mins.length - 1]),
           arrival_time: '', leave_time: last.slice(0, 5),
-          first_punch: first, last_punch: last, punch_count: times.length,
+        });
+      }
+      // Incomplete punching -> 待文员确认， not early/absent.
+      let reasonCode = '';
+      if (times.length === 1) reasonCode = 'single_punch';
+      else if (!hasMorning && !amHalf) reasonCode = 'missing_morning';
+      else if (!hasAfternoon && !pmHalf) {
+        reasonCode = afterLunchStart === 1
+          ? 'missing_lunch_return' : 'missing_afternoon';
+      } else if (lastIsLunchReturn && !pmHalf) reasonCode = 'missing_out';
+      if (reasonCode && !(amHalf && reasonCode === 'missing_morning') &&
+          !(pmHalf && (reasonCode === 'missing_afternoon' ||
+            reasonCode === 'missing_lunch_return' ||
+            reasonCode === 'missing_out'))) {
+        desired.set(emp.emp_no + '|incomplete', {
+          ...base, type: 'incomplete', needs_confirmation: true,
+          reason_code: reasonCode, minutes: null,
+          arrival_time: first.slice(0, 5),
+          leave_time: times.length > 1 ? last.slice(0, 5) : '',
         });
       }
     }
@@ -10062,7 +10361,9 @@ async function attRecomputeDate(db, date, actor, { finalize = false } = {}) {
 // Ingest normalized punches [{emp_no?, name?, date, time, external_id?,
 // raw?}]. Idempotent: the same employee+datetime is stored once, so
 // re-importing the same file changes nothing.
-async function attIngestPunches(db, punches, { source, actor, deviceId = '', finalize = false }) {
+async function attIngestPunches(db, punches,
+    { source, actor, deviceId = '', finalize = false,
+      absentScope = null, coveredDates = [] }) {
   const employees = await attEmployees(db);
   const byNo = new Map(employees.map((e) => [e.emp_no, e]));
   const byName = new Map();
@@ -10097,7 +10398,13 @@ async function attIngestPunches(db, punches, { source, actor, deviceId = '', fin
       raw: p.raw && typeof p.raw === 'object' ? p.raw : {},
     });
   }
-  const dates = [...new Set(rows.map((r) => r.date))].sort();
+  const todayStr = attToday();
+  const dates = [...new Set([
+    ...rows.map((r) => r.date),
+    // Matrix imports cover whole day columns: a covered workday
+    // with no punches at all still finalizes (absent derivation).
+    ...coveredDates.filter((d) => attValidDate(d) && d <= todayStr),
+  ])].sort();
   const existingKeys = new Set();
   for (const d of dates) {
     const res = await db.prepare(
@@ -10126,7 +10433,8 @@ async function attIngestPunches(db, punches, { source, actor, deviceId = '', fin
   if (stmts.length) await runBatches(db, stmts);
   const recomputed = {};
   for (const d of dates) {
-    recomputed[d] = await attRecomputeDate(db, d, actor, { finalize });
+    recomputed[d] = await attRecomputeDate(db, d, actor,
+      { finalize, absentScope });
   }
   return { inserted, duplicates, unmatched, dates, recomputed };
 }
@@ -10167,11 +10475,15 @@ async function attTodaySummary(db, date) {
        AND start_date <= ? AND end_date >= ?`,
   ).bind(date, date).all();
   const lateEmps = new Set(), leaveEmps = new Set(),
-    fullLeaveEmps = new Set(), absentEmps = new Set();
+    fullLeaveEmps = new Set(), absentEmps = new Set(),
+    incompleteEmps = new Set(), breakLateEmps = new Set();
   let updatedAt = null;
   for (const r of res.results || []) {
     if (r.type === 'late' && r.date === date) lateEmps.add(r.emp_no);
     if (r.type === 'absent' && r.date === date) absentEmps.add(r.emp_no);
+    if (r.type === 'incomplete' && r.date === date) incompleteEmps.add(r.emp_no);
+    if ((r.type === 'tea_late' || r.type === 'lunch_late') &&
+        r.date === date) breakLateEmps.add(r.emp_no);
     if (r.type === 'leave') {
       leaveEmps.add(r.emp_no);
       if (!r.half_day) fullLeaveEmps.add(r.emp_no);
@@ -10190,6 +10502,7 @@ async function attTodaySummary(db, date) {
   return {
     present: Math.max(0, employees.length - away.size),
     late: lateEmps.size, leave: leaveEmps.size, absent: absentEmps.size,
+    incomplete: incompleteEmps.size, break_late: breakLateEmps.size,
     date, updated_at: updatedAt,
   };
 }
@@ -10506,10 +10819,49 @@ async function handleAttCancelRecord(req, env, user, id) {
   ).bind(id).first();
   return json({ record: attRecordOut(fresh) }, 200, req);
 }
-// POST /api/attendance/import {client_id, filename, finalize, rows}
-// Rows are parsed in the browser from the clock's Excel/CSV export.
-// Re-uploading the same batch (client_id) or the same file (punch
-// dedupe) never double-counts.
+// Roster check for a clock-file import: how many employees the
+// file lists, how many punched, how many had zero punches, and how
+// those split against the active in-service roster. Zero-punch
+// people who are not on the roster (old employees still in the
+// clock) are reported for management to check the roster — they
+// are never counted absent.
+async function attRosterCheck(db, rosterEmpNos, zeroPunchEmpNos) {
+  if (!rosterEmpNos || !rosterEmpNos.length) return null;
+  const employees = await attEmployees(db);
+  const rosterSet = new Set(employees.map((e) => e.emp_no));
+  const fileSet = new Set(rosterEmpNos);
+  const zero = [...new Set(zeroPunchEmpNos || [])]
+    .filter((no) => fileSet.has(no));
+  return {
+    file_employees: fileSet.size,
+    file_with_punches: fileSet.size - zero.length,
+    file_zero_punch: zero.length,
+    zero_punch_on_roster: zero.filter((no) => rosterSet.has(no)).length,
+    zero_punch_not_on_roster: zero.filter((no) => !rosterSet.has(no)).length,
+    file_not_on_roster: [...fileSet].filter((no) => !rosterSet.has(no)).length,
+    roster_employees: rosterSet.size,
+    roster_not_in_file: [...rosterSet].filter((no) => !fileSet.has(no)).length,
+  };
+}
+function attEmpNoList(value) {
+  if (!Array.isArray(value) || value.length > 5000) return null;
+  const out = [];
+  for (const v of value) {
+    const s = typeof v === 'string' ? v.trim().slice(0, 64)
+      : (typeof v === 'number' ? String(v) : '');
+    if (s && !out.includes(s)) out.push(s);
+  }
+  return out;
+}
+// POST /api/attendance/import {client_id, filename, finalize, rows,
+//   roster_emp_nos?, zero_punch_emp_nos?, covered_dates?}
+// Rows are parsed in the browser from the clock's Excel/CSV export
+// (row format or the Deli matrix format: one row per punch either
+// way). Re-uploading the same batch (client_id) or the same file
+// (punch dedupe on emp_no+date+time) never double-counts. When
+// roster_emp_nos is present (matrix file), absent derivation is
+// limited to roster employees in the file and the response carries
+// roster_check with the zero-punch counts to verify.
 async function handleAttImport(req, env, user) {
   // Importing clock punches is management work: clerks register and
   // view only. Duty-gated like settings/export, so a ticked import
@@ -10524,40 +10876,56 @@ async function handleAttImport(req, env, user) {
   const prev = await env.DB.prepare(
     'SELECT * FROM attendance_imports WHERE client_id = ?',
   ).bind(clientId).first();
+  const rosterEmpNos = attEmpNoList(body.roster_emp_nos);
+  const zeroPunchEmpNos = attEmpNoList(body.zero_punch_emp_nos) || [];
   if (prev) {
     return json({
       duplicate: true, inserted: prev.inserted, duplicates: prev.duplicates,
       unmatched: JSON.parse(prev.unmatched || '[]'),
       dates: JSON.parse(prev.dates || '[]'),
+      roster_check: await attRosterCheck(env.DB,
+        rosterEmpNos && rosterEmpNos.length ? rosterEmpNos
+          : attEmpNoList(JSON.parse(prev.roster || '[]')),
+        zeroPunchEmpNos),
     }, 200, req);
   }
   const rows = Array.isArray(body.rows) ? body.rows : null;
-  if (!rows || !rows.length || rows.length > 10000) {
-    throw new HttpError(400, 'invalid_request', 'rows must be 1-10000');
+  if (!rows || !rows.length || rows.length > 60000) {
+    throw new HttpError(400, 'invalid_request', 'rows must be 1-60000');
   }
   const filename = typeof body.filename === 'string'
     ? body.filename.trim().slice(0, 200) : '';
   const finalize = body.finalize === true;
+  const coveredDates = Array.isArray(body.covered_dates)
+    ? body.covered_dates.filter((d) => typeof d === 'string').slice(0, 62)
+    : [];
   const punches = attExpandImportRows(rows);
   const result = await attIngestPunches(env.DB, punches, {
     source: 'import', actor: user, finalize,
+    absentScope: rosterEmpNos && rosterEmpNos.length
+      ? new Set(rosterEmpNos) : null,
+    coveredDates,
   });
+  const rosterCheck = await attRosterCheck(
+    env.DB, rosterEmpNos, zeroPunchEmpNos);
   const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO attendance_imports (id, client_id, filename, source, rows,
-       inserted, duplicates, unmatched, finalize, dates, created_by,
-       created_by_name, created_at)
-     VALUES (?, ?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       inserted, duplicates, unmatched, finalize, dates, roster,
+       created_by, created_by_name, created_at)
+     VALUES (?, ?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).bind(crypto.randomUUID(), clientId, filename, rows.length,
     result.inserted, result.duplicates,
     JSON.stringify(result.unmatched.slice(0, 200)), finalize ? 1 : 0,
-    JSON.stringify(result.dates), user.id, user.username, now).run();
+    JSON.stringify(result.dates),
+    JSON.stringify(rosterEmpNos || []),
+    user.id, user.username, now).run();
   await attAudit(env.DB, {
     action: 'import', actor: user,
     after: {
       filename, rows: rows.length, inserted: result.inserted,
       duplicates: result.duplicates, unmatched: result.unmatched.length,
-      finalize, dates: result.dates,
+      finalize, dates: result.dates, roster_check: rosterCheck,
     },
   });
   await logAudit(env.DB, {
@@ -10567,7 +10935,9 @@ async function handleAttImport(req, env, user) {
   });
   return json({
     inserted: result.inserted, duplicates: result.duplicates,
-    unmatched: result.unmatched, dates: result.dates,
+    unmatched: result.unmatched.slice(0, 200),
+    unmatched_count: result.unmatched.length,
+    dates: result.dates, roster_check: rosterCheck,
     summary: await attTodaySummary(env.DB, attToday()),
   }, 201, req);
 }
@@ -10766,6 +11136,8 @@ async function handleAttExport(req, env, user) {
     emp_no: e.emp_no, name: e.name, team: e.team || '',
     late_count: 0, late_minutes: 0, leave_days: 0, leave_detail: [],
     absent_days: 0, early_count: 0, early_minutes: 0,
+    early_noon_count: 0, incomplete_count: 0,
+    tea_late_count: 0, lunch_late_count: 0,
   }]));
   for (const r of res.results || []) {
     const row = byEmp.get(r.emp_no);
@@ -10778,6 +11150,14 @@ async function handleAttExport(req, env, user) {
       row.early_minutes += Number(r.minutes) || 0;
     } else if (r.type === 'absent' && r.date >= from && r.date <= to) {
       row.absent_days++;
+    } else if (r.type === 'early_noon' && r.date >= from && r.date <= to) {
+      row.early_noon_count++;
+    } else if (r.type === 'incomplete' && r.date >= from && r.date <= to) {
+      row.incomplete_count++;
+    } else if (r.type === 'tea_late' && r.date >= from && r.date <= to) {
+      row.tea_late_count++;
+    } else if (r.type === 'lunch_late' && r.date >= from && r.date <= to) {
+      row.lunch_late_count++;
     } else if (r.type === 'leave') {
       const days = attLeaveDays(config, r, from, to);
       if (days > 0) {
@@ -10807,7 +11187,10 @@ async function handleAttTodaySummary(req, env, user) {
     throw new HttpError(403, 'history_forbidden',
       'past attendance viewing is off for this account 查看往日权限未开通');
   }
-  return json(await attTodaySummary(env.DB, date), 200, req);
+  const attSummary = await attTodaySummary(env.DB, date);
+  // v45: the TV quality module reads qc from this same summary.
+  attSummary.qc = await qcTvSummary(env.DB, date).catch(() => null);
+  return json(attSummary, 200, req);
 }
 // TV / bare-GET variant: the factory-overview TV has no user account,
 // so GET without Authorization returns TODAY's four counts only
@@ -10826,9 +11209,893 @@ async function handleAttTodaySummaryPublic(req, env) {
   const res = json({
     present: s.present, late: s.late, leave: s.leave, absent: s.absent,
     date: s.date, updated_at: s.updated_at,
+    // v45 QC: today's real pass rates for the TV quality module
+    // (aggregates only, null pass_rate until first registrations).
+    qc: await qcTvSummary(env.DB, s.date).catch(() => null),
   }, 200, req);
   res.headers.set('Cache-Control', 'no-store');
   return res;
+}
+
+// ---------- QC 质检登记 (v45, 2026.12.28.15) ----------
+// Bundle （扎） quality registration. The fly-ticket QR code is
+//   zptb|<cutpart_id>|<goods_id>|<goods_no>|<bundling>|<part_code>
+// e.g. zptb|139002|600|51010|1|F. The pieces-per-bundle quantity is
+// NOT in the QR code: it comes from the imported cutpart table
+// (qc_bundles.quantity, looked up by cutpart_id). Import rows carry
+// the source fields id/goods_id/goods_no/bed_no/part/part_code/
+// color/size/quantity/bundling/sort_id; customer names, unit prices
+// and hwinfo are rejected at import and never stored.
+//
+// sort_id is kept verbatim from the import file ONLY. It is NOT the
+// group （组别） — confirmed by the owner 2026-12-28 — it is never
+// displayed as a group and never used for pass-rate grouping. The
+// group is chosen by the clerk at registration time （一组…八组 by
+// default, maintained by management in QC settings, optionally with
+// the QC names belonging to each group so picking a QC can fill the
+// group in) and stored on the record; pass rates aggregate by the
+// record's group.
+//
+// Rights (server-enforced, never UI-only):
+//   qc.view     — see the QC summary / search bundles
+//   qc.register — 质检登记： register a bundle (defect qty only)
+//   qc.records  — see the QC record list
+//   qc.import   — import the cutpart/bundle table
+//   qc.manage   — QC settings (groups/QCs), month export, and
+//                 correcting/deleting records
+// Clerks default view/register/records on, import/manage off;
+// boss / Clerk A / admin default all on (QC_DUTY_PRESETS).
+//
+// First vs recheck is decided by the server: the first registration
+// of a bundle is check_type 'first', every later one 'recheck'.
+// Pass rate counts FIRST records only: qualified / checked, where
+// checked = total_qty and qualified = total_qty - defect_qty.
+// No first records in the period -> pass_rate null (never faked).
+// Unregistered bundles = imported bundles - bundles with a first
+// record (all imported, ever; bundles carry no group, so this is a
+// factory-level number only — per-group unregistered is null).
+// "Today" is the factory-local date (Africa/Lusaka, as attendance).
+
+const QC_SETTINGS_KEY = 'qc_settings';
+const QC_DEFAULT_GROUP_NAMES = ['一组', '二组', '三组', '四组',
+  '五组', '六组', '七组', '八组'];
+const QC_SORT_ID_NOTE = 'sort_id is kept from the import file only; ' +
+  'it is not the group. The group is chosen when registering. ' +
+  'sort_id 只是导入文件的原字段，不是组别；组别在登记时选择。';
+// Import must never carry customer / price / hwinfo data into the QC
+// tables (owner instruction). Matched against each row's keys.
+const QC_FORBIDDEN_IMPORT_KEY =
+  /customer|client_name|price|hwinfo|amount|客户|单价|金额|售价/i;
+
+function qcPerm(user, key) {
+  return hasPerm(user.permissions, 'qc', key);
+}
+function requireQc(user, key) {
+  if (!qcPerm(user, key)) {
+    throw new HttpError(403, 'forbidden', `missing permission qc.${key}`);
+  }
+}
+function requireQcAny(user, keys) {
+  if (!keys.some((k) => qcPerm(user, k))) {
+    throw new HttpError(403, 'forbidden',
+      `missing permission qc.${keys[0]}`);
+  }
+}
+// Parse a fly-ticket QR string; returns null when it is not one.
+function qcParseQr(value) {
+  if (typeof value !== 'string') return null;
+  const parts = value.trim().split('|');
+  if (parts.length < 2 || parts[0].trim().toLowerCase() !== 'zptb') {
+    return null;
+  }
+  const cutpartId = Number(parts[1]);
+  if (!Number.isInteger(cutpartId) || cutpartId <= 0) return null;
+  return {
+    cutpart_id: cutpartId,
+    goods_id: Number.isInteger(Number(parts[2])) && parts[2] !== ''
+      ? Number(parts[2]) : null,
+    goods_no: (parts[3] || '').trim(),
+    bundling: Number.isInteger(Number(parts[4])) && parts[4] !== ''
+      ? Number(parts[4]) : null,
+    part_code: (parts[5] || '').trim(),
+  };
+}
+// cutpart_id input may be a number, a numeric string, or a whole QR.
+function qcCutpartIdInput(value) {
+  const qr = qcParseQr(value);
+  if (qr) return qr.cutpart_id;
+  const n = typeof value === 'number' ? value
+    : (typeof value === 'string' && /^\d+$/.test(value.trim())
+      ? Number(value.trim()) : NaN);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+function qcDefaultSettings() {
+  return {
+    groups: QC_DEFAULT_GROUP_NAMES.map((name) => ({
+      id: name, name, qcs: [],
+    })),
+  };
+}
+// Accept [{name, qcs:[...]}] / [{id, name, qc_names}] / ['一组', …].
+// Returns the cleaned list, or null when invalid.
+function sanitizeQcGroups(input) {
+  if (!Array.isArray(input) || !input.length || input.length > 50) {
+    return null;
+  }
+  const groups = [];
+  const seenNames = new Set();
+  const seenQcs = new Set();
+  for (const entry of input) {
+    const obj = typeof entry === 'string' ? { name: entry } : entry;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name || name.length > 40 || seenNames.has(name)) return null;
+    seenNames.add(name);
+    const id = typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim().slice(0, 40) : name;
+    const rawQcs = obj.qcs ?? obj.qc_names ?? obj.members ?? [];
+    if (!Array.isArray(rawQcs) || rawQcs.length > 100) return null;
+    const qcs = [];
+    for (const q of rawQcs) {
+      const qcName = typeof q === 'string' ? q.trim() : '';
+      if (!qcName || qcName.length > 40) return null;
+      // One QC belongs to one group, so picking a QC can fill the
+      // group in unambiguously.
+      if (seenQcs.has(qcName)) return null;
+      seenQcs.add(qcName);
+      qcs.push(qcName);
+    }
+    groups.push({ id, name, qcs });
+  }
+  return groups;
+}
+async function readQcSettings(db) {
+  try {
+    const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(QC_SETTINGS_KEY).first();
+    if (row) {
+      const parsed = JSON.parse(row.value);
+      const groups = sanitizeQcGroups(parsed && parsed.groups);
+      if (groups) return { groups };
+    }
+  } catch { /* defaults below */ }
+  // 一组…八组 preset until management saves their own list.
+  return qcDefaultSettings();
+}
+function qcSettingsOut(settings) {
+  const groupNames = {};
+  for (const g of settings.groups) groupNames[g.id] = g.name;
+  return {
+    groups: settings.groups,
+    group_names: groupNames,
+    sort_id_note: QC_SORT_ID_NOTE,
+  };
+}
+const QC_CN_NUMERALS = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
+  '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
+// Resolve the registration group: an explicit group (id or name,
+// with 1组 / Group 1 / 1 accepted as aliases of 一组） wins; when no
+// group is sent, the QC's configured group fills it in. Group is
+// required one way or the other, and must be a configured group.
+function qcResolveGroup(settings, groupInput, qcNameInput) {
+  const qcName = typeof qcNameInput === 'string'
+    ? qcNameInput.trim().slice(0, 40) : '';
+  const raw = typeof groupInput === 'string' ? groupInput.trim()
+    : (typeof groupInput === 'number' ? String(groupInput) : '');
+  let group = null;
+  if (raw) {
+    group = settings.groups.find((g) => g.id === raw || g.name === raw) ||
+      settings.groups.find((g) =>
+        g.id.toLowerCase() === raw.toLowerCase() ||
+        g.name.toLowerCase() === raw.toLowerCase()) || null;
+    if (!group) {
+      const m = /^(?:group\s*)?(\d{1,2})\s*组?$/i.exec(raw) ||
+        /^([一二三四五六七八九十])组$/.exec(raw);
+      const n = m ? (QC_CN_NUMERALS[m[1]] || Number(m[1])) : null;
+      if (n) {
+        const cn = Object.keys(QC_CN_NUMERALS)
+          .find((k) => QC_CN_NUMERALS[k] === n);
+        const aliases = [`${n}组`, `Group ${n}`, cn ? `${cn}组` : ''];
+        group = settings.groups.find((g) =>
+          aliases.includes(g.name) || aliases.includes(g.id)) || null;
+      }
+    }
+    if (!group) {
+      throw new HttpError(400, 'invalid_group',
+        `unknown group "${raw}"; pick one of: ` +
+        settings.groups.map((g) => g.name).join(', ') +
+        ` 组别不对，请选择：${settings.groups.map((g) => g.name).join('、')}`);
+    }
+  } else if (qcName) {
+    group = settings.groups.find((g) => g.qcs.includes(qcName)) || null;
+    if (!group) {
+      throw new HttpError(400, 'group_required',
+        'group is required (this QC has no configured group) ' +
+        '请选择组别（这个 QC 还没有设置所属组）');
+    }
+  } else {
+    throw new HttpError(400, 'group_required',
+      'group is required 请选择组别');
+  }
+  return { group_id: group.id, group_name: group.name, qc_name: qcName };
+}
+function qcBundleOut(r) {
+  const firstCount = Number(r.first_count) || 0;
+  const recheckCount = Number(r.recheck_count) || 0;
+  return {
+    cutpart_id: r.cutpart_id,
+    goods_id: r.goods_id ?? null,
+    goods_no: r.goods_no || '',
+    bundling: r.bundling ?? null,
+    part_code: r.part_code || '',
+    part_name: r.part_name || '',
+    color: r.color || '',
+    size: r.size || '',
+    quantity: r.quantity,
+    // Raw import field only — NOT the group (see header comment).
+    sort_id: r.sort_id ?? null,
+    bed_no: r.bed_no || '',
+    imported_at: r.imported_at,
+    updated_at: r.updated_at,
+    first_count: firstCount,
+    recheck_count: recheckCount,
+    registered: firstCount > 0,
+    status: firstCount === 0 ? 'unregistered'
+      : (recheckCount > 0 ? 'rechecked' : 'registered'),
+  };
+}
+function qcRecordOut(r) {
+  return {
+    id: r.id,
+    client_id: r.client_id || null,
+    cutpart_id: r.cutpart_id,
+    goods_id: r.goods_id ?? null,
+    goods_no: r.goods_no || '',
+    bundling: r.bundling ?? null,
+    part_code: r.part_code || '',
+    group_id: r.group_id || r.group_name || '',
+    group_name: r.group_name || '',
+    group: r.group_name || '',
+    qc_name: r.qc_name || '',
+    total_qty: r.total_qty,
+    defect_qty: r.defect_qty,
+    qualified_qty: r.qualified_qty,
+    check_type: r.check_type,
+    record_date: r.record_date,
+    created_by: r.created_by || null,
+    created_by_name: r.created_by_name || '',
+    created_at: r.created_at,
+    updated_by: r.updated_by || null,
+    updated_at: r.updated_at,
+  };
+}
+function qcStat(agg, unregisteredBundles) {
+  const checked = Number(agg && agg.checked_qty) || 0;
+  const defect = Number(agg && agg.defect_qty) || 0;
+  const qualified = Number(agg && agg.qualified_qty) || 0;
+  return {
+    // Fraction 0..1 (0.95 = 95%); null when nothing checked yet.
+    pass_rate: checked > 0
+      ? Math.round((qualified / checked) * 10000) / 10000 : null,
+    checked_qty: checked,
+    defect_qty: defect,
+    qualified_qty: qualified,
+    registered_bundles: Number(agg && agg.registered_bundles) || 0,
+    unregistered_bundles: unregisteredBundles,
+  };
+}
+const QC_FIRST_AGG =
+  `COUNT(*) AS registered_bundles,
+   COALESCE(SUM(total_qty), 0) AS checked_qty,
+   COALESCE(SUM(defect_qty), 0) AS defect_qty,
+   COALESCE(SUM(qualified_qty), 0) AS qualified_qty`;
+async function qcSummary(db, date) {
+  const month = date.slice(0, 7);
+  const settings = await readQcSettings(db);
+  const totals = await db.prepare(
+    `SELECT (SELECT COUNT(*) FROM qc_bundles) AS imported,
+       (SELECT COUNT(DISTINCT cutpart_id) FROM qc_records
+         WHERE check_type = 'first') AS registered_ever`,
+  ).first();
+  // Unregistered = all imported bundles - bundles ever registered
+  // (first). Same figure for today and month; bundles have no
+  // group, so per-group unregistered stays null.
+  const unregistered = Math.max(0,
+    (Number(totals.imported) || 0) - (Number(totals.registered_ever) || 0));
+  const factoryToday = await db.prepare(
+    `SELECT ${QC_FIRST_AGG} FROM qc_records
+      WHERE check_type = 'first' AND record_date = ?`,
+  ).bind(date).first();
+  const factoryMonth = await db.prepare(
+    `SELECT ${QC_FIRST_AGG} FROM qc_records
+      WHERE check_type = 'first' AND substr(record_date, 1, 7) = ?`,
+  ).bind(month).first();
+  const groupAgg = async (where, param) => {
+    const res = await db.prepare(
+      `SELECT group_name, ${QC_FIRST_AGG} FROM qc_records
+        WHERE check_type = 'first' AND ${where}
+        GROUP BY group_name`,
+    ).bind(param).all();
+    const byGroup = {};
+    for (const r of res.results || []) byGroup[r.group_name || ''] = r;
+    return byGroup;
+  };
+  const todayByGroup = await groupAgg('record_date = ?', date);
+  const monthByGroup = await groupAgg('substr(record_date, 1, 7) = ?', month);
+  // Configured groups always show (null pass rate until they
+  // register); groups renamed since still show via their records.
+  const names = [];
+  for (const g of settings.groups) {
+    if (!names.includes(g.name)) names.push(g.name);
+  }
+  for (const n of [...Object.keys(todayByGroup), ...Object.keys(monthByGroup)]) {
+    if (n && !names.includes(n)) names.push(n);
+  }
+  const idByName = {};
+  for (const g of settings.groups) idByName[g.name] = g.id;
+  return {
+    date,
+    month,
+    factory: {
+      today: qcStat(factoryToday, unregistered),
+      month: qcStat(factoryMonth, unregistered),
+    },
+    groups: names.map((name) => ({
+      group_no: idByName[name] || name,
+      group_id: idByName[name] || name,
+      group_name: name,
+      today: qcStat(todayByGroup[name], null),
+      month: qcStat(monthByGroup[name], null),
+    })),
+    imported_bundles: Number(totals.imported) || 0,
+  };
+}
+// Factory-overview TV shape: today's real pass rates, null when no
+// first registration today (never sample figures).
+async function qcTvSummary(db, date = attToday()) {
+  const summary = await qcSummary(db, date);
+  const today = summary.factory.today;
+  const maxUpdated = await db.prepare(
+    'SELECT MAX(updated_at) AS m FROM qc_records',
+  ).first().catch(() => null);
+  return {
+    date,
+    factory_pass_rate: today.pass_rate,
+    checked_qty: today.checked_qty,
+    defect_qty: today.defect_qty,
+    qualified_qty: today.qualified_qty,
+    registered_bundles: today.registered_bundles,
+    unregistered_bundles: today.unregistered_bundles,
+    groups: summary.groups.map((g) => ({
+      group_no: g.group_no,
+      group_id: g.group_id,
+      group_name: g.group_name,
+      pass_rate: g.today.pass_rate,
+      registered: g.today.registered_bundles,
+      // Bundles carry no group before registration.
+      unregistered: null,
+      checked_qty: g.today.checked_qty,
+      defect_qty: g.today.defect_qty,
+    })),
+    updated_at: (maxUpdated && maxUpdated.m) || null,
+  };
+}
+// GET /api/qc/bootstrap?date=YYYY-MM-DD
+async function handleQcBootstrap(req, env, user) {
+  requireQcAny(user, ['view', 'register', 'records']);
+  const url = new URL(req.url);
+  const date = attValidDate(url.searchParams.get('date') || '')
+    ? url.searchParams.get('date') : attToday();
+  const settings = await readQcSettings(env.DB);
+  return json({
+    summary: await qcSummary(env.DB, date),
+    settings: qcSettingsOut(settings),
+    permissions: { ...user.permissions.qc },
+    today: attToday(),
+    version: ZPTB_VERSION,
+  }, 200, req);
+}
+const QC_BUNDLE_SELECT =
+  `SELECT b.*,
+     (SELECT COUNT(*) FROM qc_records r
+       WHERE r.cutpart_id = b.cutpart_id AND r.check_type = 'first')
+       AS first_count,
+     (SELECT COUNT(*) FROM qc_records r
+       WHERE r.cutpart_id = b.cutpart_id AND r.check_type = 'recheck')
+       AS recheck_count
+   FROM qc_bundles b`;
+// GET /api/qc/search?q= — cutpart id / goods id / goods no /
+// bundling / part code, or a whole fly-ticket QR string. Max 50.
+async function handleQcSearch(req, env, user) {
+  requireQcAny(user, ['view', 'register']);
+  const q = (new URL(req.url).searchParams.get('q') || '').trim();
+  if (!q) return json({ bundles: [] }, 200, req);
+  const qr = qcParseQr(q);
+  let rows;
+  if (qr) {
+    const res = await env.DB.prepare(
+      `${QC_BUNDLE_SELECT} WHERE b.cutpart_id = ? LIMIT 50`,
+    ).bind(qr.cutpart_id).all();
+    rows = res.results || [];
+  } else {
+    const like = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+    const res = await env.DB.prepare(
+      `${QC_BUNDLE_SELECT}
+        WHERE CAST(b.cutpart_id AS TEXT) = ?
+           OR CAST(b.goods_id AS TEXT) = ?
+           OR CAST(b.bundling AS TEXT) = ?
+           OR b.part_code = ?
+           OR b.goods_no LIKE ? ESCAPE '\\'
+           OR b.part_code LIKE ? ESCAPE '\\'
+        ORDER BY (CAST(b.cutpart_id AS TEXT) = ?) DESC,
+                 (b.goods_no = ?) DESC, b.cutpart_id ASC
+        LIMIT 50`,
+    ).bind(q, q, q, q, like, like, q, q).all();
+    rows = res.results || [];
+  }
+  return json({ bundles: rows.map(qcBundleOut) }, 200, req);
+}
+// GET /api/qc/bundle/:cutpartId — bundle + its records.
+async function handleQcBundle(req, env, user, cutpartRaw) {
+  requireQcAny(user, ['view', 'register', 'records']);
+  const cutpartId = qcCutpartIdInput(cutpartRaw);
+  if (!cutpartId) {
+    throw new HttpError(400, 'invalid_request', 'invalid cutpart_id');
+  }
+  const bundle = await env.DB.prepare(
+    `${QC_BUNDLE_SELECT} WHERE b.cutpart_id = ?`,
+  ).bind(cutpartId).first();
+  if (!bundle) {
+    throw new HttpError(404, 'bundle_not_found',
+      'bundle not found; import the cutpart table first ' +
+      '找不到这一扎，请先导入裁片表');
+  }
+  const res = await env.DB.prepare(
+    `SELECT * FROM qc_records WHERE cutpart_id = ?
+      ORDER BY created_at ASC, rowid ASC`,
+  ).bind(cutpartId).all();
+  return json({
+    bundle: qcBundleOut(bundle),
+    records: (res.results || []).map(qcRecordOut),
+  }, 200, req);
+}
+// POST /api/qc/records {client_id, cutpart_id, defect_qty, group,
+// qc_name?, record_date?} — defect qty only, no reason field. The
+// server decides first/recheck and qualified = quantity - defect.
+async function handleQcCreateRecord(req, env, user) {
+  requireQc(user, 'register');
+  const body = await readJson(req);
+  const clientId = typeof body.client_id === 'string'
+    ? body.client_id.trim() : '';
+  if (!/^[A-Za-z0-9_-]{4,128}$/.test(clientId)) {
+    throw new HttpError(400, 'invalid_request',
+      'client_id is required (4-128 chars)');
+  }
+  const existingClient = await env.DB.prepare(
+    'SELECT * FROM qc_records WHERE client_id = ?',
+  ).bind(clientId).first();
+  if (existingClient) {
+    return json({
+      record: qcRecordOut(existingClient), duplicate: true,
+    }, 200, req);
+  }
+  const cutpartId = qcCutpartIdInput(
+    body.cutpart_id ?? body.qr ?? body.code);
+  if (!cutpartId) {
+    throw new HttpError(400, 'invalid_request',
+      'cutpart_id is required 裁片ID不能为空');
+  }
+  const bundle = await env.DB.prepare(
+    'SELECT * FROM qc_bundles WHERE cutpart_id = ?',
+  ).bind(cutpartId).first();
+  if (!bundle) {
+    throw new HttpError(404, 'bundle_not_found',
+      'bundle not found; import the cutpart table first ' +
+      '找不到这一扎，请先导入裁片表');
+  }
+  const defectQty = body.defect_qty;
+  if (!Number.isInteger(defectQty) || defectQty < 0 ||
+      defectQty > bundle.quantity) {
+    throw new HttpError(400, 'invalid_defect_qty',
+      `defect_qty must be an integer 0-${bundle.quantity} ` +
+      `不合格数必须是 0-${bundle.quantity} 的整数`);
+  }
+  const settings = await readQcSettings(env.DB);
+  const { group_id, group_name, qc_name } = qcResolveGroup(
+    settings, body.group ?? body.group_name ?? body.group_id,
+    body.qc_name);
+  const recordDate = body.record_date === undefined ||
+      body.record_date === null || body.record_date === ''
+    ? attToday()
+    : (attValidDate(body.record_date) ? body.record_date : null);
+  if (!recordDate) {
+    throw new HttpError(400, 'invalid_request',
+      'record_date must be YYYY-MM-DD');
+  }
+  const first = await env.DB.prepare(
+    `SELECT id FROM qc_records
+      WHERE cutpart_id = ? AND check_type = 'first' LIMIT 1`,
+  ).bind(cutpartId).first();
+  const checkType = first ? 'recheck' : 'first';
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO qc_records (id, client_id, cutpart_id, goods_id,
+       goods_no, bundling, part_code, group_id, group_name, qc_name,
+       total_qty, defect_qty, qualified_qty, check_type, record_date,
+       created_by, created_by_name, created_at, updated_by, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(id, clientId, cutpartId, bundle.goods_id ?? null,
+    bundle.goods_no || '', bundle.bundling ?? null,
+    bundle.part_code || '', group_id, group_name, qc_name,
+    bundle.quantity, defectQty, bundle.quantity - defectQty,
+    checkType, recordDate, user.id, user.username, now,
+    user.id, now).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'qc_register',
+    tableName: 'qc_records', rowId: id,
+    detail: `cutpart=${cutpartId} goods_no=${bundle.goods_no || ''} ` +
+      `group=${group_name} type=${checkType} ` +
+      `defect=${defectQty}/${bundle.quantity} date=${recordDate}`,
+  });
+  const row = await env.DB.prepare(
+    'SELECT * FROM qc_records WHERE id = ?',
+  ).bind(id).first();
+  return json({ record: qcRecordOut(row), duplicate: false }, 201, req);
+}
+// GET /api/qc/records?date=&month=&group=&goods_no=&cutpart_id=&check_type=
+async function handleQcListRecords(req, env, user) {
+  requireQc(user, 'records');
+  const url = new URL(req.url);
+  const where = [];
+  const params = [];
+  const date = url.searchParams.get('date') || '';
+  const month = url.searchParams.get('month') || '';
+  const group = (url.searchParams.get('group') || '').trim();
+  const goodsNo = (url.searchParams.get('goods_no') || '').trim();
+  const checkType = url.searchParams.get('check_type') || '';
+  const cutpartId = qcCutpartIdInput(url.searchParams.get('cutpart_id'));
+  if (attValidDate(date)) {
+    where.push('record_date = ?'); params.push(date);
+  } else if (/^\d{4}-\d{2}$/.test(month)) {
+    where.push('substr(record_date, 1, 7) = ?'); params.push(month);
+  }
+  if (group) {
+    where.push('(group_name = ? OR group_id = ?)');
+    params.push(group, group);
+  }
+  if (goodsNo) { where.push('goods_no = ?'); params.push(goodsNo); }
+  if (cutpartId) { where.push('cutpart_id = ?'); params.push(cutpartId); }
+  if (checkType === 'first' || checkType === 'recheck') {
+    where.push('check_type = ?'); params.push(checkType);
+  }
+  const limitRaw = Number(url.searchParams.get('limit'));
+  const limit = Number.isInteger(limitRaw) && limitRaw > 0
+    ? Math.min(limitRaw, 2000) : 500;
+  const res = await env.DB.prepare(
+    `SELECT * FROM qc_records
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY record_date DESC, created_at DESC, rowid DESC
+      LIMIT ?`,
+  ).bind(...params, limit).all();
+  const records = (res.results || []).map(qcRecordOut);
+  return json({ records, count: records.length }, 200, req);
+}
+// PATCH /api/qc/records/:id {defect_qty, group?, qc_name?} — manage.
+async function handleQcPatchRecord(req, env, user, id) {
+  requireQc(user, 'manage');
+  const body = await readJson(req);
+  const row = await env.DB.prepare(
+    'SELECT * FROM qc_records WHERE id = ?',
+  ).bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found', 'record not found');
+  const defectQty = body.defect_qty === undefined
+    ? row.defect_qty : body.defect_qty;
+  if (!Number.isInteger(defectQty) || defectQty < 0 ||
+      defectQty > row.total_qty) {
+    throw new HttpError(400, 'invalid_defect_qty',
+      `defect_qty must be an integer 0-${row.total_qty} ` +
+      `不合格数必须是 0-${row.total_qty} 的整数`);
+  }
+  let groupId = row.group_id || row.group_name;
+  let groupName = row.group_name;
+  let qcName = row.qc_name || '';
+  if (body.group !== undefined || body.group_name !== undefined ||
+      body.qc_name !== undefined) {
+    const settings = await readQcSettings(env.DB);
+    const resolved = qcResolveGroup(settings,
+      body.group ?? body.group_name ?? groupName,
+      body.qc_name ?? qcName);
+    groupId = resolved.group_id;
+    groupName = resolved.group_name;
+    qcName = resolved.qc_name;
+  }
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE qc_records SET defect_qty = ?, qualified_qty = ?,
+       group_id = ?, group_name = ?, qc_name = ?,
+       updated_by = ?, updated_at = ?
+      WHERE id = ?`,
+  ).bind(defectQty, row.total_qty - defectQty, groupId, groupName,
+    qcName, user.id, now, id).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'qc_record_update',
+    tableName: 'qc_records', rowId: id,
+    detail: `cutpart=${row.cutpart_id} defect ${row.defect_qty} -> ` +
+      `${defectQty} group=${groupName}`,
+  });
+  const updated = await env.DB.prepare(
+    'SELECT * FROM qc_records WHERE id = ?',
+  ).bind(id).first();
+  return json({ record: qcRecordOut(updated) }, 200, req);
+}
+// DELETE /api/qc/records/:id — manage. Deleting a first record
+// promotes the earliest remaining recheck of that bundle to first,
+// so the bundle stays registered and pass rates keep counting it.
+async function handleQcDeleteRecord(req, env, user, id) {
+  requireQc(user, 'manage');
+  const row = await env.DB.prepare(
+    'SELECT * FROM qc_records WHERE id = ?',
+  ).bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found', 'record not found');
+  await env.DB.prepare('DELETE FROM qc_records WHERE id = ?')
+    .bind(id).run();
+  let promoted = null;
+  if (row.check_type === 'first') {
+    const next = await env.DB.prepare(
+      `SELECT * FROM qc_records
+        WHERE cutpart_id = ? AND check_type = 'recheck'
+        ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+    ).bind(row.cutpart_id).first();
+    if (next) {
+      await env.DB.prepare(
+        `UPDATE qc_records SET check_type = 'first',
+           updated_by = ?, updated_at = ? WHERE id = ?`,
+      ).bind(user.id, Date.now(), next.id).run();
+      promoted = next.id;
+    }
+  }
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'qc_record_delete',
+    tableName: 'qc_records', rowId: id,
+    detail: `cutpart=${row.cutpart_id} type=${row.check_type} ` +
+      `group=${row.group_name} defect=${row.defect_qty}` +
+      (promoted ? ` promoted=${promoted}` : ''),
+  });
+  return json({ ok: true, deleted: id, promoted }, 200, req);
+}
+// POST /api/qc/import {bundles: [{cutpart_id, goods_id, goods_no,
+// bundling, part_code, part_name, color, size, quantity, sort_id,
+// bed_no}]} — import/manage, upsert by cutpart_id. Customer / price
+// / hwinfo fields anywhere in a row reject the whole import.
+async function handleQcImport(req, env, user) {
+  if (!qcPerm(user, 'import') && !qcPerm(user, 'manage')) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission qc.import');
+  }
+  const body = await readJson(req);
+  const rows = Array.isArray(body.bundles) ? body.bundles : null;
+  if (!rows || !rows.length || rows.length > 10000) {
+    throw new HttpError(400, 'invalid_request',
+      'bundles must be 1-10000 rows');
+  }
+  const cleanInt = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = typeof v === 'number' ? v
+      : (/^-?\d+$/.test(String(v).trim()) ? Number(String(v).trim()) : NaN);
+    return Number.isInteger(n) ? n : undefined;
+  };
+  const cleanStr = (v, max = 100) => (typeof v === 'string'
+    ? v.trim().slice(0, max)
+    : (typeof v === 'number' ? String(v) : ''));
+  const byId = new Map();
+  let duplicates = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      throw new HttpError(400, 'invalid_request',
+        `bundles[${i}] must be an object`);
+    }
+    for (const key of Object.keys(r)) {
+      if (QC_FORBIDDEN_IMPORT_KEY.test(key)) {
+        throw new HttpError(400, 'forbidden_field',
+          `field "${key}" must not be imported into QC ` +
+          '(customer / price / hwinfo are not stored) ' +
+          '客户、单价、hwinfo 不能导入质检系统');
+      }
+    }
+    const cutpartId = qcCutpartIdInput(r.cutpart_id ?? r.id);
+    const quantity = cleanInt(r.quantity);
+    if (!cutpartId || !Number.isInteger(quantity) || quantity <= 0) {
+      throw new HttpError(400, 'invalid_request',
+        `bundles[${i}]: cutpart_id and a positive integer ` +
+        'quantity are required 裁片ID和每扎件数必填');
+    }
+    const goodsId = cleanInt(r.goods_id);
+    const bundling = cleanInt(r.bundling);
+    const sortId = cleanInt(r.sort_id);
+    if (goodsId === undefined || bundling === undefined ||
+        sortId === undefined) {
+      throw new HttpError(400, 'invalid_request',
+        `bundles[${i}]: goods_id / bundling / sort_id must be integers`);
+    }
+    if (byId.has(cutpartId)) duplicates++;
+    byId.set(cutpartId, {
+      cutpart_id: cutpartId,
+      goods_id: goodsId,
+      goods_no: cleanStr(r.goods_no, 60),
+      bundling,
+      part_code: cleanStr(r.part_code, 20),
+      part_name: cleanStr(r.part_name ?? r.part, 100),
+      color: cleanStr(r.color, 60),
+      size: cleanStr(r.size ?? r.size_display, 40),
+      quantity,
+      sort_id: sortId,
+      bed_no: cleanStr(r.bed_no, 40),
+    });
+  }
+  const bundles = [...byId.values()];
+  const existing = new Set();
+  for (let i = 0; i < bundles.length; i += 200) {
+    const chunk = bundles.slice(i, i + 200);
+    const res = await env.DB.prepare(
+      `SELECT cutpart_id FROM qc_bundles WHERE cutpart_id IN (${
+        chunk.map(() => '?').join(',')})`,
+    ).bind(...chunk.map((b) => b.cutpart_id)).all();
+    for (const r of res.results || []) existing.add(r.cutpart_id);
+  }
+  const now = Date.now();
+  const stmts = bundles.map((b) => env.DB.prepare(
+    `INSERT INTO qc_bundles (cutpart_id, goods_id, goods_no, bundling,
+       part_code, part_name, color, size, quantity, sort_id, bed_no,
+       imported_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cutpart_id) DO UPDATE SET
+       goods_id = excluded.goods_id, goods_no = excluded.goods_no,
+       bundling = excluded.bundling, part_code = excluded.part_code,
+       part_name = excluded.part_name, color = excluded.color,
+       size = excluded.size, quantity = excluded.quantity,
+       sort_id = excluded.sort_id, bed_no = excluded.bed_no,
+       updated_at = excluded.updated_at`,
+  ).bind(b.cutpart_id, b.goods_id, b.goods_no, b.bundling,
+    b.part_code, b.part_name, b.color, b.size, b.quantity,
+    b.sort_id, b.bed_no, now, now));
+  await runBatches(env.DB, stmts);
+  const updated = bundles.filter((b) => existing.has(b.cutpart_id)).length;
+  const imported = bundles.length - updated;
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'qc_import',
+    tableName: 'qc_bundles', rowId: null,
+    detail: `rows=${rows.length} imported=${imported} ` +
+      `updated=${updated} duplicates=${duplicates}`,
+  });
+  return json({
+    ok: true, imported, updated, duplicates, total: bundles.length,
+  }, 200, req);
+}
+// GET /api/qc/export?month=YYYY-MM — manage. JSON detail + per-group
+// summary for the front end to build Excel/CSV.
+async function handleQcExport(req, env, user) {
+  requireQc(user, 'manage');
+  const url = new URL(req.url);
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(url.searchParams.get('month') || '')
+    ? url.searchParams.get('month') : attToday().slice(0, 7);
+  const res = await env.DB.prepare(
+    `SELECT * FROM qc_records WHERE substr(record_date, 1, 7) = ?
+      ORDER BY record_date ASC, group_name ASC, created_at ASC, rowid ASC
+      LIMIT 20000`,
+  ).bind(month).all();
+  const records = (res.results || []).map(qcRecordOut);
+  const byGroup = new Map();
+  const factory = { checked_qty: 0, defect_qty: 0, qualified_qty: 0,
+    registered_bundles: 0, recheck_count: 0, record_count: 0 };
+  for (const r of records) {
+    if (!byGroup.has(r.group_name)) {
+      byGroup.set(r.group_name, { checked_qty: 0, defect_qty: 0,
+        qualified_qty: 0, registered_bundles: 0, recheck_count: 0,
+        record_count: 0 });
+    }
+    const g = byGroup.get(r.group_name);
+    g.record_count++; factory.record_count++;
+    if (r.check_type === 'first') {
+      g.checked_qty += r.total_qty;
+      g.defect_qty += r.defect_qty;
+      g.qualified_qty += r.qualified_qty;
+      g.registered_bundles++;
+      factory.checked_qty += r.total_qty;
+      factory.defect_qty += r.defect_qty;
+      factory.qualified_qty += r.qualified_qty;
+      factory.registered_bundles++;
+    } else {
+      g.recheck_count++; factory.recheck_count++;
+    }
+  }
+  const withRate = (s) => ({
+    ...s,
+    pass_rate: s.checked_qty > 0
+      ? Math.round((s.qualified_qty / s.checked_qty) * 10000) / 10000
+      : null,
+  });
+  const settings = await readQcSettings(env.DB);
+  const idByName = {};
+  for (const g of settings.groups) idByName[g.name] = g.id;
+  const groupNames = [...settings.groups.map((g) => g.name),
+    ...[...byGroup.keys()].filter((n) =>
+      !settings.groups.some((g) => g.name === n))];
+  return json({
+    month,
+    generated_at: Date.now(),
+    factory: withRate(factory),
+    groups: groupNames.map((name) => ({
+      group_no: idByName[name] || name,
+      group_id: idByName[name] || name,
+      group_name: name,
+      ...withRate(byGroup.get(name) || { checked_qty: 0, defect_qty: 0,
+        qualified_qty: 0, registered_bundles: 0, recheck_count: 0,
+        record_count: 0 }),
+    })),
+    records,
+  }, 200, req);
+}
+// GET /api/qc/settings — groups/QC list for any QC viewer.
+async function handleQcGetSettings(req, env, user) {
+  requireQcAny(user, ['view', 'register', 'records']);
+  const settings = await readQcSettings(env.DB);
+  return json({ settings: qcSettingsOut(settings) }, 200, req);
+}
+// POST /api/qc/settings {groups: [{name, qcs: [...]}]} — manage.
+// Also accepts the older {group_names: {id: name} | [name, …]} shape.
+async function handleQcPostSettings(req, env, user) {
+  requireQc(user, 'manage');
+  const body = await readJson(req);
+  let input = body.groups ??
+    (body.settings && typeof body.settings === 'object'
+      ? body.settings.groups : undefined);
+  if (input === undefined && body.group_names !== undefined) {
+    input = Array.isArray(body.group_names)
+      ? body.group_names
+      : (body.group_names && typeof body.group_names === 'object'
+        ? Object.entries(body.group_names)
+          .map(([id, name]) => ({ id, name: String(name) }))
+        : null);
+  }
+  const groups = sanitizeQcGroups(input);
+  if (!groups) {
+    throw new HttpError(400, 'invalid_request',
+      'groups must be 1-50 groups with unique names; each QC may ' +
+      'belong to one group only 组别名单不对（组名不能重复，一个QC只能属于一个组）');
+  }
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+       updated_at = excluded.updated_at`,
+  ).bind(QC_SETTINGS_KEY, JSON.stringify({ groups }), now).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: 'qc_settings_update', tableName: 'settings',
+    rowId: QC_SETTINGS_KEY,
+    detail: `groups=${groups.map((g) => g.name).join(',')}`,
+  });
+  return json({
+    ok: true, settings: qcSettingsOut({ groups }),
+  }, 200, req);
+}
+// GET /api/qc/tv-summary — factory-overview TV (bare GET or TV
+// device token, today only, aggregates only) or a logged-in QC
+// viewer. See handleAttTodaySummaryPublic for the TV pattern.
+async function handleQcTvSummaryPublic(req, env) {
+  await ensureAuxTables(env.DB);
+  if (req.headers.get('X-TV-Device') || req.headers.get('X-TV-Token')) {
+    await tvDeviceAuth(req, env);
+  }
+  const res = json({ qc: await qcTvSummary(env.DB) }, 200, req);
+  res.headers.set('Cache-Control', 'no-store');
+  return res;
+}
+async function handleQcTvSummary(req, env, user) {
+  requireQcAny(user, ['view', 'register', 'records']);
+  return json({ qc: await qcTvSummary(env.DB) }, 200, req);
 }
 
 // ---------- AI assistant (v20) ----------
@@ -10877,7 +12144,8 @@ SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 s
 WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.13): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; fabric specs include composition, GSM, width, weave/fabric type, yarn count, density, warp/weft, shrinkage, lot requirement, supplier and remark, accessory specs include size/spec, material, unit, packaging, supplier and remark; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once for one batch/task and keep scanning items without rescanning; leaving the function page, switching function, or finishing one batch and returning home clears the person and following clerk, so scan the card again next time. A new function first shows only Scan Personal Card, never the previous person permission error. Stock In / Issue / Return build one batch list: scan/fill each item and tap Add to Batch; the bottom fixed bar always shows Continue Scanning plus Confirm Stock In / Confirm Issue / Confirm Return. Tap the total confirm for the whole-batch summary (back to add more, remove an item), then Confirm Complete writes stock/pending upload. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), add to batch; after total Confirm Complete, labels print one by one, stick each and tap Done — reprinting never stocks twice. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type), add each roll/accessory to the batch, then bottom Confirm Issue and Confirm Complete; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, add to batch, then bottom Confirm Return and Confirm Complete; no remnant is also a batch item. Return-too-much messages show issued / returned / maximum returnable / entered numbers; no-order return does not use the order limit. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in Warehouse Settings > Personal Cards; each person has a Permissions button there (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants), only card managers can change them, saving applies immediately after the PDA refreshes with no new card; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
-ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock; the system calculates late/early/absent from attendance settings; tick full-day for early/absent; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, late/early grace minutes, rest days, holidays, half-day on/off, leave types, reserved clock API key, and the attendance audit trail). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
+ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
+QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only) and unregistered bundles; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
@@ -11001,6 +12269,8 @@ async function aiDataContext(db, user, question) {
     has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
   const wantAttendance = has('考勤', '在岗', '迟到', '请假', '旷工', '早退',
     'attendance', 'present today', 'who is late', 'on leave', 'absent today');
+  const wantQc = has('质检', '合格率', '不合格', '初检', '复检', '未登记扎',
+    'qc pass', 'pass rate', 'defect', 'quality check');
   const wantHardware = has('五金', 'hardware');
   const wantFurniture = has('家具', 'furniture');
   const wantFollowupRisk = has('待回访逾期', '回访逾期', '还没回访', '没打回访', '低分未处理', '低分还没', '低分待处理', 'overdue follow', 'follow-up overdue', 'followup overdue', 'open low score', 'unhandled low');
@@ -11016,11 +12286,11 @@ async function aiDataContext(db, user, question) {
   const wantFactoryData = (wantHardware || wantFurniture) && !wantFactoryRisk &&
     has('订单', '未交货', '欠款', '到期', '逾期', '多少', '几个', '列表', 'order', 'undelivered', 'overdue', 'due', 'how many', 'list');
   const anyIntent = wantArrears || wantDue || wantOrders || wantQuote ||
-    wantAnomaly || wantStock || wantFsa || wantAttendance || wantFactoryData || wantCustomers || wantNpsData || wantAnalysis;
+    wantAnomaly || wantStock || wantFsa || wantAttendance || wantQc || wantFactoryData || wantCustomers || wantNpsData || wantAnalysis;
   if (!anyIntent) return '';
   if (isHowTo && !wantRisk && !wantQuote && !wantAnomaly && !wantStale &&
       !wantReplenish && !wantFsaTrend && !wantArrears && !wantDue && !wantAnalysis &&
-      !wantOrders && !wantStock && !wantFsa && !wantAttendance && !wantCustomers && !wantNpsData &&
+      !wantOrders && !wantStock && !wantFsa && !wantAttendance && !wantQc && !wantCustomers && !wantNpsData &&
       !(wantFactoryData && has('多少', '几个', '列表', 'how many', 'list', 'undelivered', '未交货'))) return '';
   const parts = [];
   const today = new Date().toISOString().slice(0, 10);
@@ -11202,6 +12472,24 @@ async function aiDataContext(db, user, question) {
           'Exception-only system: normal attendance is not confirmed person by person.');
       } catch {
         parts.push('Attendance figures could not be loaded; suggest checking the Attendance page directly. Do not invent figures.');
+      }
+    }
+  }
+
+  if (wantQc) {
+    if (!hasPerm(user.permissions, 'qc', 'view') && user.role !== 'admin') {
+      parts.push('The user has NO permission to view QC data. Do not give any QC figures.');
+    } else {
+      try {
+        const qc = await qcTvSummary(db, attToday());
+        const pct = (v) => (v === null || v === undefined
+          ? 'no first registrations yet' : `${Math.round(v * 1000) / 10}%`);
+        parts.push(`QC today (${qc.date}, first checks only): factory pass rate ${pct(qc.factory_pass_rate)}, ` +
+          `checked ${qc.checked_qty}, defect ${qc.defect_qty}, registered bundles ${qc.registered_bundles}, ` +
+          `unregistered bundles ${qc.unregistered_bundles}. Per group: ` +
+          qc.groups.map((g) => `${g.group_name} ${pct(g.pass_rate)} (${g.registered} bundles)`).join(', ') + '.');
+      } catch {
+        parts.push('QC figures could not be loaded; suggest checking the QC page directly. Do not invent figures.');
       }
     }
   }
@@ -15798,6 +17086,12 @@ async function handleTvHeartbeat(req, env) {
     ok: true, device_id: row.id, paired: row.paired === 1, name: row.name || '',
     settings: parseTvSettings(row.settings), commands,
     server_time: now, latest_app: TV_LATEST_APP,
+    // v45 QC: today's real pass rates ride the heartbeat too, so
+    // the TV quality module updates without a separate fetch.
+    // pass_rate is a fraction (0.95 = 95%), null until the first
+    // registration today; group_name is the group chosen at
+    // registration. Null qc only when the lookup itself fails.
+    qc: await qcTvSummary(env.DB).catch(() => null),
   }, 200, req);
 }
 
@@ -16093,6 +17387,11 @@ export default {
       if (path === '/api/attendance/today-summary' && method === 'GET' &&
           !request.headers.get('Authorization')) {
         return await handleAttTodaySummaryPublic(request, env);
+      }
+      // v45 QC TV summary: same bare-GET / TV-device pattern.
+      if (path === '/api/qc/tv-summary' && method === 'GET' &&
+          !request.headers.get('Authorization')) {
+        return await handleQcTvSummaryPublic(request, env);
       }
       // Attendance clock push (reserved): key-authenticated, no user
       // account. See handleAttPunchPush.
@@ -16572,6 +17871,46 @@ export default {
       }
       if (path === '/api/attendance/today-summary' && method === 'GET') {
         return await handleAttTodaySummary(request, env, user);
+      }
+
+      // v45 QC 质检登记： in the hub.
+      if (path === '/api/qc/bootstrap' && method === 'GET') {
+        return await handleQcBootstrap(request, env, user);
+      }
+      if (path === '/api/qc/search' && method === 'GET') {
+        return await handleQcSearch(request, env, user);
+      }
+      const qcBundleMatch = /^\/api\/qc\/bundle\/([^/]+)$/.exec(path);
+      if (qcBundleMatch && method === 'GET') {
+        return await handleQcBundle(request, env, user, decodeURIComponent(qcBundleMatch[1]));
+      }
+      if (path === '/api/qc/records' && method === 'GET') {
+        return await handleQcListRecords(request, env, user);
+      }
+      if (path === '/api/qc/records' && method === 'POST') {
+        return await handleQcCreateRecord(request, env, user);
+      }
+      const qcRecordMatch = /^\/api\/qc\/records\/([^/]+)$/.exec(path);
+      if (qcRecordMatch && method === 'PATCH') {
+        return await handleQcPatchRecord(request, env, user, decodeURIComponent(qcRecordMatch[1]));
+      }
+      if (qcRecordMatch && method === 'DELETE') {
+        return await handleQcDeleteRecord(request, env, user, decodeURIComponent(qcRecordMatch[1]));
+      }
+      if (path === '/api/qc/import' && method === 'POST') {
+        return await handleQcImport(request, env, user);
+      }
+      if (path === '/api/qc/export' && method === 'GET') {
+        return await handleQcExport(request, env, user);
+      }
+      if (path === '/api/qc/settings' && method === 'GET') {
+        return await handleQcGetSettings(request, env, user);
+      }
+      if (path === '/api/qc/settings' && method === 'POST') {
+        return await handleQcPostSettings(request, env, user);
+      }
+      if (path === '/api/qc/tv-summary' && method === 'GET') {
+        return await handleQcTvSummary(request, env, user);
       }
 
       if (path === '/api/ai/chat' && method === 'POST') {
