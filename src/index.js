@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.6';
+const ZPTB_VERSION = '2026.12.28.7';
 
 // ---------- small helpers ----------
 
@@ -602,7 +602,7 @@ function corsHeaders(req) {
   const origin = req.headers.get('Origin');
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, Range',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, X-TV-Device, X-TV-Token, Range',
     // The learning site's video player reads these off 206 responses.
     'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
     'Access-Control-Max-Age': '86400',
@@ -914,6 +914,28 @@ async function ensureAuxTables(db) {
       user_id TEXT NOT NULL, site TEXT NOT NULL, version TEXT NOT NULL,
       seen_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, site, version))`),
+    // v43 TV big-screen control (2026.12.28.7): factory-overview TV
+    // devices pair with a one-time 6-digit code; only hashes of the
+    // device token and the pairing code are stored. Commands queue
+    // here until the TV heartbeats and acks them.
+    db.prepare(`CREATE TABLE IF NOT EXISTS tv_devices (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',
+      token_hash TEXT, paired INTEGER NOT NULL DEFAULT 0,
+      pairing_code_hash TEXT, pairing_expires_at INTEGER,
+      settings TEXT NOT NULL DEFAULT '{}',
+      app_version TEXT NOT NULL DEFAULT '',
+      last_seen_at INTEGER, last_data_updated_at INTEGER,
+      paired_at INTEGER, paired_by TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_tv_devices_pairing ON tv_devices(paired, pairing_expires_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS tv_commands (
+      id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+      type TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending', result TEXT,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+      delivered_at INTEGER, acked_at INTEGER)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_tv_commands_device ON tv_commands(device_id, status, created_at)'),
   ]);
   // v13 learning site tables (see migrate-v13.sql).
   await db.batch([
@@ -1528,10 +1550,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.6',
+    version: 'hub-2026.12.28.7',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'TV big-screen control (2026.12.28.7): Workbench Settings now has TV Control for the factory overview TV. Only the boss, Clerk A and admins can use it: enter the 6-digit pairing code shown on the TV to pair and name it, then send refresh / restart / clear cache / check update / hide screen / show data, choose which modules show, set the announcement, thresholds and on/off schedule, or unpair. Commands queue while the TV is offline and run when it reconnects. TV data refreshes every 30 minutes; it still shows sample data until the real factory data is connected. Please refresh once and check the version is 2026.12.28.7.',
+        zh: '电视大屏控制（2026.12.28.7）：工作台「设置」里新增电视大屏控制，管工厂总览电视。只有老板、文员A和管理员能用：输入电视上显示的 6 位配对码配对并起名，之后可以发刷新、重启、清缓存、检查更新、隐藏画面、显示数据，选显示哪些模块，设置公告、阈值和开关机时间，也可以解除配对。电视离线时命令会排队，联网后自动执行。电视数据每半小时刷新一次；真实工厂数据接通前，电视上仍是样例数据。请刷新一次，确认版本是 2026.12.28.7。',
+      },
       {
         en: 'Full-system check & fixes (2026.12.28.6): the Pickup page no longer shows the duplicate “Pickup starts from the Workbench” card, the title is not cut off, and the AI star no longer covers buttons. Every site was checked page by page (phone 390/320, computer, dark/light): sync cards on top, buttons not cut off, long names wrap, dark-mode text readable. Fixed permission leaks (customer-only accounts can now upload; overdue balances only show factories you may view), warehouse actions now need the right personal card, disabled goods can be re-enabled, and the PDA home/printer layout matches the agreed design. Please refresh once and check the version is 2026.12.28.6. Your pending uploads on this device are untouched — upload them when ready.',
         zh: '全系统检查修复（2026.12.28.6）：提货页不再有重复的「提货在工作台进入」大卡，标题不被裁切，AI 星星不再挡按钮。每个站逐页检查过（手机 390/320、电脑、深色/浅色）：同步卡在最上面、按钮不截断、长名字自动换行、深色文字清楚。修了权限问题（只有客户管理权限的账号也能上传；尾款逾期只显示你有权限看的工厂），仓储动作必须扫对个人卡，停用的货品可以恢复，巴枪主页和打印机页按定版排版。请刷新一次，确认版本是 2026.12.28.6。你手机上没上传的数据没有动，准备好再点上传。',
@@ -9443,13 +9469,13 @@ Rules:
 - Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then seven site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then seven site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data refreshes every 30 minutes and still shows sample data until the real factory data is connected.
 PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
 HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.6): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home has four big entries — Stock In 入库 / Issue 领料 (return fabric/accessory are tabs inside Issue) / Pickup 提货 / Count / Check 盘点查货 (domestic check and stock count tabs) — then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side as smaller entries, Printer Settings as a flat bar, and the version strip. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.7): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home has four big entries — Stock In 入库 / Issue 领料 (return fabric/accessory are tabs inside Issue) / Pickup 提货 / Count / Check 盘点查货 (domestic check and stock count tabs) — then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side as smaller entries, Printer Settings as a flat bar, and the version strip. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -13952,6 +13978,479 @@ async function aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish) {
   return parts.join('\n');
 }
 
+// ---------- TV big-screen control (v43, 2026.12.28.7) ----------
+//
+// Factory-overview TVs register themselves (no account), show a
+// one-time 6-digit pairing code, and are paired/named from the
+// Workbench Settings by 老板 / 文员A / admin only. The server stores
+// only SHA-256 hashes of the device token and the pairing code
+// (the code hash is salted with the device id, so a leaked table
+// cannot be rainbow-tabled back to live codes). Control commands
+// queue in tv_commands while a TV is offline; the TV picks them up
+// on heartbeat and acks each result. Unpairing deletes the device
+// row, so its token stops working (next heartbeat 401) and the TV
+// registers again for a fresh pairing code.
+
+const TV_PAIRING_TTL_MS = 10 * 60 * 1000;
+const TV_ONLINE_WINDOW_MS = 2 * 60 * 1000;
+const TV_REGISTER_MAX_PER_WINDOW = 10; // creations per IP / 15 min
+const TV_REGISTER_FAIL_MAX = 10; // bad device tokens per IP / 15 min
+const TV_PAIR_FAIL_MAX = 10; // bad pairing codes per account+IP / 15 min
+const TV_LATEST_APP = {
+  version_code: 2,
+  version_name: '1.1',
+  apk_url: '/api/tv/ZPTB-Factory-Overview-TV.apk',
+};
+const TV_MODULE_KEYS = ['orders', 'quality', 'team', 'attendance', 'okr', 'trend', 'fsa', 'nps', 'stock', 'due_pay'];
+const TV_COMMAND_TYPES = ['refresh', 'restart', 'clear_cache', 'check_update', 'hide_all', 'show_data'];
+
+function tvDefaultSettings() {
+  const modules = {};
+  for (const k of TV_MODULE_KEYS) modules[k] = true;
+  return {
+    auto_refresh: true,
+    hide_all: false,
+    announcement: '',
+    modules,
+    thresholds: { quality_red: 95, overdue_red: 1, low_stock_red: 1 },
+    schedule: { enabled: false, on_time: '07:00', off_time: '19:00' },
+  };
+}
+
+// Merge-and-clean: unknown keys are dropped, wrong types keep the
+// current value, numbers are clamped. Partial updates therefore
+// work, and a full settings object from the control page round-trips.
+function sanitizeTvSettings(input, base) {
+  const out = tvDefaultSettings();
+  const src = base && typeof base === 'object' ? base : {};
+  const inc = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const pickBool = (v, fallback) => (typeof v === 'boolean' ? v : fallback);
+  out.auto_refresh = pickBool(inc.auto_refresh, pickBool(src.auto_refresh, true));
+  out.hide_all = pickBool(inc.hide_all, pickBool(src.hide_all, false));
+  const ann = typeof inc.announcement === 'string' ? inc.announcement
+    : (typeof src.announcement === 'string' ? src.announcement : '');
+  out.announcement = ann.trim().slice(0, 120);
+  const srcMod = src.modules && typeof src.modules === 'object' ? src.modules : {};
+  const incMod = inc.modules && typeof inc.modules === 'object' && !Array.isArray(inc.modules) ? inc.modules : {};
+  for (const k of TV_MODULE_KEYS) out.modules[k] = pickBool(incMod[k], pickBool(srcMod[k], true));
+  const clampNum = (v, fallback, min, max, round) => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    const c = Math.min(max, Math.max(min, n));
+    return round ? Math.round(c) : c;
+  };
+  const srcTh = src.thresholds && typeof src.thresholds === 'object' ? src.thresholds : {};
+  const incTh = inc.thresholds && typeof inc.thresholds === 'object' && !Array.isArray(inc.thresholds) ? inc.thresholds : {};
+  out.thresholds.quality_red = clampNum(incTh.quality_red, clampNum(srcTh.quality_red, 95, 0, 100, false), 0, 100, false);
+  out.thresholds.overdue_red = clampNum(incTh.overdue_red, clampNum(srcTh.overdue_red, 1, 0, 1000000, true), 0, 1000000, true);
+  out.thresholds.low_stock_red = clampNum(incTh.low_stock_red, clampNum(srcTh.low_stock_red, 1, 0, 1000000, true), 0, 1000000, true);
+  const srcSch = src.schedule && typeof src.schedule === 'object' ? src.schedule : {};
+  const incSch = inc.schedule && typeof inc.schedule === 'object' && !Array.isArray(inc.schedule) ? inc.schedule : {};
+  const pickTime = (v, fallback) => (typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? v : fallback);
+  out.schedule.enabled = pickBool(incSch.enabled, pickBool(srcSch.enabled, false));
+  out.schedule.on_time = pickTime(incSch.on_time, pickTime(srcSch.on_time, '07:00'));
+  out.schedule.off_time = pickTime(incSch.off_time, pickTime(srcSch.off_time, '19:00'));
+  return out;
+}
+function parseTvSettings(raw) {
+  let obj = null;
+  try { obj = JSON.parse(raw || '{}'); } catch { obj = null; }
+  return sanitizeTvSettings(null, obj && typeof obj === 'object' ? obj : null);
+}
+function tvPublicCommand(row) {
+  let payload = {};
+  try { payload = JSON.parse(row.payload || '{}'); } catch { payload = {}; }
+  let result = row.result ?? null;
+  if (typeof result === 'string' && result.startsWith('{')) {
+    try { result = JSON.parse(result); } catch { /* keep raw string */ }
+  }
+  return {
+    id: row.id,
+    device_id: row.device_id,
+    type: row.type,
+    payload,
+    status: row.status,
+    result,
+    created_by_name: row.created_by_name || '',
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    delivered_at: row.delivered_at ?? null,
+    acked_at: row.acked_at ?? null,
+  };
+}
+// Never includes token_hash / pairing_code_hash.
+function tvPublicDevice(row, now, pendingCount = 0, pendingList = [], recent = []) {
+  return {
+    id: row.id,
+    name: row.name || '',
+    paired: row.paired === 1,
+    online: !!row.last_seen_at && now - row.last_seen_at <= TV_ONLINE_WINDOW_MS,
+    last_seen_at: row.last_seen_at ?? null,
+    last_data_updated_at: row.last_data_updated_at ?? null,
+    app_version: row.app_version || '',
+    settings: parseTvSettings(row.settings),
+    pending_commands: pendingCount,
+    pending_command_list: pendingList,
+    recent_commands: recent,
+    paired_at: row.paired_at ?? null,
+    created_at: row.created_at,
+  };
+}
+function requireTvControl(user) {
+  if (user.role === 'admin' || user.duty === '老板' || user.duty === '文员A') return;
+  throw new HttpError(403, 'forbidden', 'TV control requires boss / Clerk A / admin （老板/文员A/管理员）');
+}
+async function tvExpireCommands(db, now, deviceId = null) {
+  const sql = deviceId
+    ? "UPDATE tv_commands SET status = 'expired' WHERE device_id = ? AND status IN ('pending', 'delivered') AND expires_at <= ?"
+    : "UPDATE tv_commands SET status = 'expired' WHERE status IN ('pending', 'delivered') AND expires_at <= ?";
+  const stmt = db.prepare(sql);
+  await (deviceId ? stmt.bind(deviceId, now) : stmt.bind(now)).run();
+}
+// Device-token auth for register-with-token / heartbeat / ack.
+// Throws 401 on any mismatch (unknown device, revoked token, ...).
+async function tvDeviceAuth(req, env, { countRegisterFailure = false } = {}) {
+  const deviceId = (req.headers.get('X-TV-Device') || '').trim();
+  const token = (req.headers.get('X-TV-Token') || '').trim();
+  const failKey = `tv-register-fail:${clientIp(req)}`;
+  if (countRegisterFailure) await checkRateLimit(env.DB, failKey, TV_REGISTER_FAIL_MAX);
+  let row = null;
+  if (deviceId && token && deviceId.length <= 128 && token.length <= 256) {
+    row = await env.DB.prepare('SELECT * FROM tv_devices WHERE id = ?').bind(deviceId).first();
+    if (row && (!row.token_hash || row.token_hash !== await sha256Hex(token))) row = null;
+  }
+  if (!row) {
+    if (countRegisterFailure) await recordRateFailure(env.DB, failKey, TV_REGISTER_FAIL_MAX);
+    throw new HttpError(401, 'device_unauthorized', 'TV device token invalid or revoked; register again');
+  }
+  return row;
+}
+async function tvNewPairingCode(db, deviceId, now) {
+  const active = await db.prepare(
+    'SELECT id, pairing_code_hash FROM tv_devices WHERE paired = 0 AND pairing_code_hash IS NOT NULL AND pairing_expires_at > ? AND id <> ?',
+  ).bind(now, deviceId).all();
+  const others = active.results || [];
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
+    const code = String(n).padStart(6, '0');
+    let clash = false;
+    for (const other of others) {
+      if (await sha256Hex(`${other.id}:${code}`) === other.pairing_code_hash) { clash = true; break; }
+    }
+    if (!clash) {
+      return { code, hash: await sha256Hex(`${deviceId}:${code}`), expires_at: now + TV_PAIRING_TTL_MS };
+    }
+  }
+  throw new HttpError(500, 'pairing_code_unavailable');
+}
+function tvAppVersion(body) {
+  return body && typeof body.app_version === 'string' ? body.app_version.trim().slice(0, 64) : '';
+}
+function tvDataUpdatedAt(body) {
+  const v = body ? body.last_data_updated_at : null;
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return Math.round(v);
+  if (typeof v === 'string' && v.trim()) {
+    const t = Date.parse(v);
+    if (Number.isFinite(t) && t > 0) return t;
+  }
+  return null;
+}
+
+async function handleTvRegister(req, env) {
+  await ensureAuxTables(env.DB);
+  const body = await readJson(req).catch(() => ({}));
+  const appVersion = tvAppVersion(body);
+  const now = Date.now();
+  const hasDeviceHeaders = !!(req.headers.get('X-TV-Device') || req.headers.get('X-TV-Token'));
+  if (hasDeviceHeaders) {
+    const row = await tvDeviceAuth(req, env, { countRegisterFailure: true });
+    await env.DB.prepare(
+      'UPDATE tv_devices SET last_seen_at = ?, app_version = ?, updated_at = ? WHERE id = ?',
+    ).bind(now, appVersion || row.app_version || '', now, row.id).run();
+    if (row.paired === 1) {
+      return json({
+        ok: true, device_id: row.id, paired: true, name: row.name || '',
+        settings: parseTvSettings(row.settings), server_time: now, latest_app: TV_LATEST_APP,
+      }, 200, req);
+    }
+    const pairing = await tvNewPairingCode(env.DB, row.id, now);
+    await env.DB.prepare(
+      'UPDATE tv_devices SET pairing_code_hash = ?, pairing_expires_at = ?, updated_at = ? WHERE id = ? AND paired = 0',
+    ).bind(pairing.hash, pairing.expires_at, now, row.id).run();
+    return json({
+      ok: true, device_id: row.id, paired: false, name: row.name || '',
+      pairing_code: pairing.code, pairing_expires_at: pairing.expires_at,
+      settings: parseTvSettings(row.settings), server_time: now, latest_app: TV_LATEST_APP,
+    }, 200, req);
+  }
+  // No token: create a fresh unpaired device. Creation itself is
+  // rate-limited per IP (reusing login_attempts) so the public
+  // endpoint cannot be used to flood the device list.
+  const createKey = `tv-register-create:${clientIp(req)}`;
+  await checkRateLimit(env.DB, createKey, TV_REGISTER_MAX_PER_WINDOW);
+  const id = crypto.randomUUID();
+  const token = bytesToBase64Url(randomBytes(32));
+  const pairing = await tvNewPairingCode(env.DB, id, now);
+  const settings = tvDefaultSettings();
+  await env.DB.prepare(
+    `INSERT INTO tv_devices (id, name, token_hash, paired, pairing_code_hash,
+       pairing_expires_at, settings, app_version, last_seen_at,
+       last_data_updated_at, created_at, updated_at)
+     VALUES (?, '', ?, 0, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+  ).bind(id, await sha256Hex(token), pairing.hash, pairing.expires_at,
+    JSON.stringify(settings), appVersion, now, now, now).run();
+  await recordRateFailure(env.DB, createKey, TV_REGISTER_MAX_PER_WINDOW);
+  return json({
+    ok: true, device_id: id, device_token: token, paired: false,
+    pairing_code: pairing.code, pairing_expires_at: pairing.expires_at,
+    settings, server_time: now, latest_app: TV_LATEST_APP,
+  }, 200, req);
+}
+
+async function handleTvHeartbeat(req, env) {
+  await ensureAuxTables(env.DB);
+  const row = await tvDeviceAuth(req, env);
+  const body = await readJson(req).catch(() => ({}));
+  const now = Date.now();
+  const appVersion = tvAppVersion(body);
+  const dataUpdatedAt = tvDataUpdatedAt(body);
+  await env.DB.prepare(
+    'UPDATE tv_devices SET last_seen_at = ?, app_version = ?, last_data_updated_at = ?, updated_at = ? WHERE id = ?',
+  ).bind(now, appVersion || row.app_version || '',
+    dataUpdatedAt ?? row.last_data_updated_at ?? null, now, row.id).run();
+  await tvExpireCommands(env.DB, now, row.id);
+  let commands = [];
+  if (row.paired === 1) {
+    // Pending plus delivered-but-unacked: at-least-once delivery, so
+    // a TV that crashes before acking still gets the command again.
+    // Every command type is idempotent on the TV.
+    const res = await env.DB.prepare(
+      `SELECT * FROM tv_commands WHERE device_id = ?
+         AND status IN ('pending', 'delivered') AND expires_at > ?
+       ORDER BY created_at ASC LIMIT 20`,
+    ).bind(row.id, now).all();
+    const rows = res.results || [];
+    for (const cmd of rows) {
+      await env.DB.prepare(
+        "UPDATE tv_commands SET status = 'delivered', delivered_at = ? WHERE id = ? AND status IN ('pending', 'delivered')",
+      ).bind(now, cmd.id).run();
+      cmd.status = 'delivered';
+      cmd.delivered_at = now;
+    }
+    commands = rows.map((cmd) => {
+      const pub = tvPublicCommand(cmd);
+      return {
+        id: pub.id, type: pub.type, payload: pub.payload,
+        created_at: pub.created_at, expires_at: pub.expires_at,
+      };
+    });
+  }
+  return json({
+    ok: true, device_id: row.id, paired: row.paired === 1, name: row.name || '',
+    settings: parseTvSettings(row.settings), commands,
+    server_time: now, latest_app: TV_LATEST_APP,
+  }, 200, req);
+}
+
+async function handleTvAck(req, env) {
+  await ensureAuxTables(env.DB);
+  const row = await tvDeviceAuth(req, env);
+  const body = await readJson(req);
+  if (!Array.isArray(body.results) || body.results.length > 50) {
+    throw new HttpError(400, 'invalid_request', 'results must be an array of at most 50 items');
+  }
+  const now = Date.now();
+  let acked = 0;
+  const results = [];
+  for (const item of body.results) {
+    const id = item && typeof item.id === 'string' ? item.id.trim() : '';
+    const status = item && (item.status === 'done' || item.status === 'failed') ? item.status : '';
+    if (!id || id.length > 128 || !status) {
+      results.push({ id: id || null, status: status || null, updated: false });
+      continue;
+    }
+    let result = null;
+    if (typeof item.result === 'string') result = item.result.slice(0, 500);
+    else if (item.result && typeof item.result === 'object') result = JSON.stringify(item.result).slice(0, 2000);
+    else if (item.result != null) result = String(item.result).slice(0, 500);
+    // Scoped to this device and to un-acked states: a TV can never
+    // ack another TV's command, and an expired command stays expired.
+    const upd = await env.DB.prepare(
+      `UPDATE tv_commands SET status = ?, result = ?, acked_at = ?
+       WHERE id = ? AND device_id = ? AND status IN ('pending', 'delivered')`,
+    ).bind(status, result, now, id, row.id).run();
+    const updated = !!(upd.meta && upd.meta.changes > 0);
+    if (updated) acked++;
+    results.push({ id, status, updated });
+  }
+  return json({ ok: true, acked, results, server_time: now }, 200, req);
+}
+
+async function handleTvListDevices(req, env, user) {
+  requireTvControl(user);
+  const now = Date.now();
+  await tvExpireCommands(env.DB, now);
+  const devRes = await env.DB.prepare(
+    'SELECT * FROM tv_devices ORDER BY paired DESC, last_seen_at DESC, created_at DESC',
+  ).all();
+  const cmdRes = await env.DB.prepare(
+    'SELECT * FROM tv_commands ORDER BY created_at DESC LIMIT 500',
+  ).all();
+  const countRes = await env.DB.prepare(
+    `SELECT device_id, COUNT(*) AS n FROM tv_commands
+     WHERE status IN ('pending', 'delivered') GROUP BY device_id`,
+  ).all();
+  const pendingCounts = new Map((countRes.results || []).map((r) => [r.device_id, r.n]));
+  const recentByDevice = new Map();
+  const pendingByDevice = new Map();
+  for (const cmd of cmdRes.results || []) {
+    const pub = tvPublicCommand(cmd);
+    if (!recentByDevice.has(cmd.device_id)) recentByDevice.set(cmd.device_id, []);
+    if (recentByDevice.get(cmd.device_id).length < 10) recentByDevice.get(cmd.device_id).push(pub);
+    if (cmd.status === 'pending' || cmd.status === 'delivered') {
+      if (!pendingByDevice.has(cmd.device_id)) pendingByDevice.set(cmd.device_id, []);
+      pendingByDevice.get(cmd.device_id).push(pub);
+    }
+  }
+  for (const list of pendingByDevice.values()) list.sort((a, b) => a.created_at - b.created_at);
+  const devices = (devRes.results || []).map((row) => tvPublicDevice(
+    row, now, pendingCounts.get(row.id) || 0,
+    pendingByDevice.get(row.id) || [], recentByDevice.get(row.id) || [],
+  ));
+  return json({ ok: true, devices, server_time: now }, 200, req);
+}
+
+async function handleTvPair(req, env, user) {
+  requireTvControl(user);
+  const body = await readJson(req);
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 64) : '';
+  if (!/^\d{6}$/.test(code)) throw new HttpError(400, 'invalid_request', 'pairing code must be 6 digits');
+  if (!name) throw new HttpError(400, 'invalid_request', 'device name is required');
+  const now = Date.now();
+  const failKey = `tv-pair-fail:${user.id}:${clientIp(req)}`;
+  await checkRateLimit(env.DB, failKey, TV_PAIR_FAIL_MAX);
+  const res = await env.DB.prepare(
+    'SELECT * FROM tv_devices WHERE paired = 0 AND pairing_code_hash IS NOT NULL AND pairing_expires_at > ?',
+  ).bind(now).all();
+  let match = null;
+  for (const row of res.results || []) {
+    if (await sha256Hex(`${row.id}:${code}`) === row.pairing_code_hash) { match = row; break; }
+  }
+  if (!match) {
+    await recordRateFailure(env.DB, failKey, TV_PAIR_FAIL_MAX);
+    throw new HttpError(400, 'pairing_code_invalid', 'pairing code invalid, expired or already used');
+  }
+  // Atomic one-time bind: the hash is cleared in the same update, so
+  // the same code can never pair twice.
+  const upd = await env.DB.prepare(
+    `UPDATE tv_devices SET paired = 1, name = ?, pairing_code_hash = NULL,
+       pairing_expires_at = NULL, paired_at = ?, paired_by = ?, updated_at = ?
+     WHERE id = ? AND paired = 0 AND pairing_code_hash = ?`,
+  ).bind(name, now, user.id, now, match.id, match.pairing_code_hash).run();
+  if (!upd.meta || upd.meta.changes !== 1) {
+    await recordRateFailure(env.DB, failKey, TV_PAIR_FAIL_MAX);
+    throw new HttpError(400, 'pairing_code_invalid', 'pairing code invalid, expired or already used');
+  }
+  await clearRateLimit(env.DB, failKey);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'tv_pair',
+    tableName: 'tv_devices', rowId: match.id,
+    detail: JSON.stringify({ name }),
+  });
+  const fresh = await env.DB.prepare('SELECT * FROM tv_devices WHERE id = ?').bind(match.id).first();
+  const device = tvPublicDevice(fresh, now);
+  return json({ ok: true, device_id: match.id, name, paired: true, device }, 200, req);
+}
+
+async function tvGetDeviceOr404(env, id) {
+  const row = await env.DB.prepare('SELECT * FROM tv_devices WHERE id = ?').bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found', 'TV device not found');
+  return row;
+}
+
+async function handleTvCommand(req, env, user, deviceId) {
+  requireTvControl(user);
+  const body = await readJson(req);
+  const type = typeof body.type === 'string' ? body.type.trim() : '';
+  if (!TV_COMMAND_TYPES.includes(type)) {
+    throw new HttpError(400, 'invalid_request', `type must be one of ${TV_COMMAND_TYPES.join('/')}`);
+  }
+  const row = await tvGetDeviceOr404(env, deviceId);
+  if (row.paired !== 1) throw new HttpError(409, 'device_not_paired', 'TV is not paired yet');
+  const now = Date.now();
+  let payload = {};
+  if (body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+      && JSON.stringify(body.payload).length <= 2000) {
+    payload = body.payload;
+  }
+  const settings = parseTvSettings(row.settings);
+  if (type === 'hide_all' || type === 'show_data') {
+    // Keep settings.hide_all in sync at send time, so the state is
+    // right even while the command is still queued offline; the
+    // queued command itself is acked like any other.
+    settings.hide_all = type === 'hide_all';
+    payload = { ...payload, hide_all: settings.hide_all };
+    await env.DB.prepare('UPDATE tv_devices SET settings = ?, updated_at = ? WHERE id = ?')
+      .bind(JSON.stringify(settings), now, row.id).run();
+  }
+  const id = crypto.randomUUID();
+  const expiresAt = now + (type === 'refresh' ? 2 : 24) * 60 * 60 * 1000;
+  await env.DB.prepare(
+    `INSERT INTO tv_commands (id, device_id, type, payload, status,
+       created_by, created_by_name, created_at, expires_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+  ).bind(id, row.id, type, JSON.stringify(payload), user.id, user.username, now, expiresAt).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'tv_command',
+    tableName: 'tv_commands', rowId: id,
+    detail: JSON.stringify({ device_id: row.id, device_name: row.name || '', type, hide_all: settings.hide_all }),
+  });
+  const command = tvPublicCommand({
+    id, device_id: row.id, type, payload: JSON.stringify(payload),
+    status: 'pending', result: null, created_by_name: user.username,
+    created_at: now, expires_at: expiresAt, delivered_at: null, acked_at: null,
+  });
+  return json({ ok: true, command, settings }, 200, req);
+}
+
+async function handleTvSettings(req, env, user, deviceId) {
+  requireTvControl(user);
+  const body = await readJson(req);
+  if (!body.settings || typeof body.settings !== 'object' || Array.isArray(body.settings)) {
+    throw new HttpError(400, 'invalid_request', 'settings object is required');
+  }
+  const row = await tvGetDeviceOr404(env, deviceId);
+  const now = Date.now();
+  const settings = sanitizeTvSettings(body.settings, parseTvSettings(row.settings));
+  await env.DB.prepare('UPDATE tv_devices SET settings = ?, updated_at = ? WHERE id = ?')
+    .bind(JSON.stringify(settings), now, row.id).run();
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'tv_settings',
+    tableName: 'tv_devices', rowId: row.id,
+    detail: JSON.stringify({ device_name: row.name || '', settings }),
+  });
+  const fresh = { ...row, settings: JSON.stringify(settings) };
+  return json({ ok: true, settings, device: tvPublicDevice(fresh, now) }, 200, req);
+}
+
+async function handleTvUnpair(req, env, user, deviceId) {
+  requireTvControl(user);
+  const row = await tvGetDeviceOr404(env, deviceId);
+  // Revoke token + pairing by deleting the device (and its queued
+  // commands): the TV's next heartbeat gets 401 and it registers
+  // again for a fresh pairing code.
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM tv_commands WHERE device_id = ?').bind(row.id),
+    env.DB.prepare('DELETE FROM tv_devices WHERE id = ?').bind(row.id),
+  ]);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'tv_unpair',
+    tableName: 'tv_devices', rowId: row.id,
+    detail: JSON.stringify({ device_name: row.name || '' }),
+  });
+  return json({ ok: true, device_id: row.id, unpaired: true }, 200, req);
+}
+
 // ---------- PDA app self-update (public, fixed keys only) ----------
 // The PDA shell checks /api/pda/version.json on launch and downloads
 // /api/pda/ZPTB-PDA.apk when a newer versionCode is published. Both
@@ -13972,9 +14471,24 @@ const PDA_UPDATE_FILES = {
     disposition: 'attachment; filename="ZPTB-PDA.apk"',
   },
 };
+// TV shell self-update, same pattern: the factory-overview TV checks
+// /api/tv/version.json and downloads the APK from R2 under tv/.
+const TV_UPDATE_FILES = {
+  '/api/tv/version.json': {
+    key: 'tv/version.json',
+    contentType: 'application/json',
+    disposition: 'inline',
+  },
+  '/api/tv/ZPTB-Factory-Overview-TV.apk': {
+    key: 'tv/ZPTB-Factory-Overview-TV.apk',
+    contentType: 'application/vnd.android.package-archive',
+    disposition: 'attachment; filename="ZPTB-Factory-Overview-TV.apk"',
+  },
+};
+const PUBLIC_UPDATE_FILES = { ...PDA_UPDATE_FILES, ...TV_UPDATE_FILES };
 
-async function handlePdaUpdateFile(req, env, path) {
-  const spec = PDA_UPDATE_FILES[path];
+async function handlePublicUpdateFile(req, env, path) {
+  const spec = PUBLIC_UPDATE_FILES[path];
   const obj = await env.PHOTOS.get(spec.key);
   if (!obj) throw new HttpError(404, 'not_found', 'update file not published yet');
   const headers = {
@@ -14006,10 +14520,21 @@ export default {
       if (path === '/api/health' && method === 'GET') {
         return json({ ok: true, version: ZPTB_VERSION }, 200, request);
       }
-      // PDA shell self-update: two fixed public files (see
-      // handlePdaUpdateFile). Before authenticate() on purpose.
-      if ((method === 'GET' || method === 'HEAD') && PDA_UPDATE_FILES[path]) {
-        return await handlePdaUpdateFile(request, env, path);
+      // PDA / TV shell self-update: fixed public files only (see
+      // handlePublicUpdateFile). Before authenticate() on purpose.
+      if ((method === 'GET' || method === 'HEAD') && PUBLIC_UPDATE_FILES[path]) {
+        return await handlePublicUpdateFile(request, env, path);
+      }
+      // TV device endpoints: authenticated by the device token
+      // headers (X-TV-Device / X-TV-Token), not a user account.
+      if (path === '/api/tv/device/register' && method === 'POST') {
+        return await handleTvRegister(request, env);
+      }
+      if (path === '/api/tv/device/heartbeat' && method === 'POST') {
+        return await handleTvHeartbeat(request, env);
+      }
+      if (path === '/api/tv/device/ack' && method === 'POST') {
+        return await handleTvAck(request, env);
       }
       if (path === '/api/auth/login' && method === 'POST') {
         return await handleLogin(request, env);
@@ -14184,6 +14709,26 @@ export default {
       }
       if (path === '/api/announcements/ack' && method === 'POST') {
         return await handleAckAnnouncement(request, env, user);
+      }
+      // TV big-screen control （老板 / 文员A / admin only, enforced in
+      // each handler via requireTvControl).
+      if (path === '/api/tv/devices' && method === 'GET') {
+        return await handleTvListDevices(request, env, user);
+      }
+      if (path === '/api/tv/devices/pair' && method === 'POST') {
+        return await handleTvPair(request, env, user);
+      }
+      const tvCommandMatch = /^\/api\/tv\/devices\/([^/]+)\/command$/.exec(path);
+      if (tvCommandMatch && method === 'POST') {
+        return await handleTvCommand(request, env, user, decodeURIComponent(tvCommandMatch[1]));
+      }
+      const tvSettingsMatch = /^\/api\/tv\/devices\/([^/]+)\/settings$/.exec(path);
+      if (tvSettingsMatch && method === 'POST') {
+        return await handleTvSettings(request, env, user, decodeURIComponent(tvSettingsMatch[1]));
+      }
+      const tvUnpairMatch = /^\/api\/tv\/devices\/([^/]+)\/unpair$/.exec(path);
+      if (tvUnpairMatch && method === 'POST') {
+        return await handleTvUnpair(request, env, user, decodeURIComponent(tvUnpairMatch[1]));
       }
       if (path === '/api/settings' && method === 'GET') {
         return await handleGetSettings(request, env, user);
