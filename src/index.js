@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.13';
+const ZPTB_VERSION = '2026.12.28.14';
 
 // ---------- small helpers ----------
 
@@ -236,6 +236,10 @@ function defaultPermissions(role) {
       // regardless of a stored false, same as the other admin gates).
       learn: { access: true, manage: true },
       fsa: { view: true, deduct: true, manage: true, employees: true, standards: true },
+      // v44 attendance: view/import/edit for clerks; manage
+      // (settings/audit/month export/past edits) is additionally
+      // duty-gated to boss / Clerk A / admin on the server.
+      attendance: { view: true, edit: true, history: true, import: true, manage: true },
       ai: { chat: true },
       // v22 approval permissions: five approval types, per person.
       // v33 adds factory_edit / factory_delete /
@@ -277,6 +281,9 @@ function defaultPermissions(role) {
     // 扣分标准 (rules/points + bonus tiers); manage (appeals) also
     // covers both settings writes on the server.
     fsa: { view: false, deduct: false, manage: false, employees: false, standards: false },
+    // v44 attendance: opt-in; duty derivation in parsePermissions
+    // covers accounts stored before the attendance key existed.
+    attendance: { view: false, edit: false, history: false, import: false, manage: false },
     // v20 AI assistant: opt-in; duty derivation in parsePermissions
     // (老板/文员A) covers accounts stored before the ai key existed.
     ai: { chat: false },
@@ -319,6 +326,19 @@ const FSA_DUTY_PRESETS = {
   '稽核': { view: true, deduct: true, manage: false, employees: false, standards: false },
   '老板': { view: true, deduct: true, manage: true, employees: true, standards: true },
   '文员A': { view: true, deduct: false, manage: true, employees: true, standards: true },
+};
+
+// v44 attendance duty presets, applied ONLY when stored permissions
+// have no attendance key at all. Clerks import punches, view past
+// records read-only and enter/confirm today's exceptions; boss and
+// Clerk A also manage (settings, audit, month export, past edits).
+const ATTENDANCE_DUTY_PRESETS = {
+  // Clerks: 查看考勤 + 考勤登记 + 查看往日 on; 导入考勤机 +
+  // 管理考勤 off. Boss / Clerk A: all five on.
+  '文员': { view: true, edit: true, history: true, import: false, manage: false },
+  '文员B': { view: true, edit: true, history: true, import: false, manage: false },
+  '文员A': { view: true, edit: true, history: true, import: true, manage: true },
+  '老板': { view: true, edit: true, history: true, import: true, manage: true },
 };
 
 function normalizePermissions(role, input, base = defaultPermissions(role)) {
@@ -517,6 +537,8 @@ function parsePermissions(raw, role, duty = '', username = '') {
     deriveFactoryCrmPermissions(blank, parsed, duty);
     const derived = duty === '老板' || duty === '文员A';
     for (const k of Object.keys(blank.approve)) blank.approve[k] = derived;
+    const attPreset = ATTENDANCE_DUTY_PRESETS[duty];
+    if (attPreset) blank.attendance = { ...attPreset };
     return blank;
   }
   // Stored staff permissions are authoritative: missing keys are
@@ -557,6 +579,15 @@ function parsePermissions(raw, role, duty = '', username = '') {
   if (!('fsa' in parsed)) {
     const preset = FSA_DUTY_PRESETS[duty];
     if (preset) out.fsa = { ...preset };
+  }
+  if (!('attendance' in parsed)) {
+    const preset = ATTENDANCE_DUTY_PRESETS[duty];
+    if (preset) out.attendance = { ...preset };
+  } else if (parsed.attendance && typeof parsed.attendance === 'object' &&
+      typeof parsed.attendance.history !== 'boolean') {
+    // Stored before the 查看往日 switch existed: past viewing
+    // followed 查看考勤 then, keep that until an admin saves.
+    out.attendance.history = out.attendance.view === true;
   }
   // v20 AI assistant: accounts stored before the ai key existed get
   // chat access only for 老板/文员A (admins handled above); everyone
@@ -602,7 +633,7 @@ function corsHeaders(req) {
   const origin = req.headers.get('Origin');
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, X-TV-Device, X-TV-Token, Range',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Photo-Id, X-Photo-Site, X-TV-Device, X-TV-Token, X-Attendance-Key, Range',
     // The learning site's video player reads these off 206 responses.
     'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length',
     'Access-Control-Max-Age': '86400',
@@ -908,6 +939,58 @@ async function ensureAuxTables(db) {
       user_id TEXT, created_at INTEGER NOT NULL)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS wh2_guard (
       x INTEGER NOT NULL CHECK (x = 1))`),
+    // v44 attendance （考勤）: machine punches (imported / API-pushed,
+    // deduped), exception records only (late / leave / absent /
+    // early — normal attendance is never confirmed person by
+    // person), import batches and a full audit trail. Employees
+    // are the FSA list (fsa_employees); settings live in `settings`
+    // under attendance_config. Machine value vs clerk-confirmed
+    // value are both kept on each record; the clerk value wins.
+    db.prepare(`CREATE TABLE IF NOT EXISTS attendance_punches (
+      id TEXT PRIMARY KEY, emp_no TEXT NOT NULL,
+      employee_name TEXT NOT NULL DEFAULT '', team TEXT NOT NULL DEFAULT '',
+      date TEXT NOT NULL, punch_time TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'import', device_id TEXT NOT NULL DEFAULT '',
+      external_id TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL UNIQUE,
+      raw TEXT NOT NULL DEFAULT '{}',
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_punches_emp_date ON attendance_punches(emp_no, date)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_punches_date ON attendance_punches(date)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS attendance_records (
+      id TEXT PRIMARY KEY, client_id TEXT UNIQUE,
+      emp_no TEXT NOT NULL, employee_name TEXT NOT NULL DEFAULT '',
+      team TEXT NOT NULL DEFAULT '', date TEXT NOT NULL,
+      type TEXT NOT NULL, leave_type TEXT NOT NULL DEFAULT '',
+      start_date TEXT NOT NULL DEFAULT '', end_date TEXT NOT NULL DEFAULT '',
+      start_time TEXT NOT NULL DEFAULT '', end_time TEXT NOT NULL DEFAULT '',
+      half_day TEXT NOT NULL DEFAULT '', minutes INTEGER,
+      arrival_time TEXT NOT NULL DEFAULT '', leave_time TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'clerk',
+      machine_value TEXT, clerk_value TEXT,
+      diff_reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'active', version INTEGER NOT NULL DEFAULT 1,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      updated_by TEXT, updated_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_records_date ON attendance_records(date, status)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_records_emp ON attendance_records(emp_no, date)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS attendance_imports (
+      id TEXT PRIMARY KEY, client_id TEXT UNIQUE,
+      filename TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'import',
+      rows INTEGER NOT NULL DEFAULT 0, inserted INTEGER NOT NULL DEFAULT 0,
+      duplicates INTEGER NOT NULL DEFAULT 0, unmatched TEXT NOT NULL DEFAULT '[]',
+      finalize INTEGER NOT NULL DEFAULT 0, dates TEXT NOT NULL DEFAULT '[]',
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS attendance_audit (
+      id TEXT PRIMARY KEY, record_id TEXT, emp_no TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL, actor_id TEXT,
+      actor_name TEXT NOT NULL DEFAULT '',
+      before_json TEXT, after_json TEXT,
+      diff_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_created ON attendance_audit(created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_record ON attendance_audit(record_id, created_at)'),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -1550,10 +1633,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.13',
+    version: 'hub-2026.12.28.14',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Attendance is live (2026.12.28.14): the Workbench home now has Attendance. Clerks use Register to enter today\'s late / leave / absent / early departures (leave may be entered in advance; normal attendance needs no person-by-person confirmation) and Records to view by date or month — past days are read-only for clerks, and submitted records are changed through Clerk A or the boss. Import Clock (Excel/CSV from the time clock), Monthly Export and Attendance Settings are for the boss, Clerk A and admins only. Default hours are 08:00-17:00 with 5 minutes grace and Sunday rest — management please confirm these in Attendance Settings. The factory overview TV now shows today\'s Present / Late / Leave / Absent (four numbers only, no names) and updates within about 30 seconds after a change is uploaded. Please refresh once and check the version is 2026.12.28.14.',
+        zh: '考勤上线（2026.12.28.14）：工作台首页新增「考勤」。文员用「考勤登记」登记今日迟到、请假、旷工、早退（请假可以提前登记，正常上班不用逐个确认），用「考勤记录」按日期或月份查看，往日记录文员只能看、不能改，提交后的修改找文员A或老板。「导入考勤机」（考勤机导出的 Excel/CSV）、月统计导出和考勤设置只限老板、文员A和管理员。默认作息 08:00-17:00、宽限 5 分钟、周日休息，请管理层在考勤设置里确认。工厂总览电视现在显示今日在岗、迟到、请假、旷工四个数字（不显示姓名），改动上传后约 30 秒内更新。请刷新一次，确认版本是 2026.12.28.14。',
+      },
       {
         en: 'Goods specs restored (2026.12.28.13): Warehouse Goods Catalog fabric add/edit again has composition, GSM (g/m²), width (cm), weave/fabric type, yarn count, density, warp, weft, shrinkage, lot requirement, supplier and remark, grouped in sections. Accessories have size/spec, material, unit (pcs/kg/g/m/box/pack/roll/custom), packaging, supplier and remark. Existing goods keep their old spec fields after saving. Key specs now show in the catalog list, goods lookup/detail, book codes, procurement item picker/add-goods form, and PDA stock-in/issue/return/domestic check. Please refresh once and check the version is 2026.12.28.13.',
         zh: '货品规格恢复（2026.12.28.13）：仓储货品资料布料新增/修改恢复成分、克重 g/m²、幅宽 cm、织法/布种、纱支、密度、经向、纬向、缩水率、缸号要求、供应商和备注，分组显示不挤在一起。辅料可填规格尺寸、材质、单位 pcs/kg/g/m/盒/包/卷/自定义、包装、供应商和备注。已有货品旧规格保存后不丢。关键规格会显示在货品列表、仓库查询/详情、册子码、采购选货/新增货品、巴枪入库领料退料和国内查货。请刷新一次，确认版本是 2026.12.28.13。',
@@ -2085,7 +2172,8 @@ const BACKUP_TABLES = [
   ['audit_log', 'SELECT * FROM audit_log', true],
   ['edit_requests', 'SELECT * FROM edit_requests', false],
   // vapid_keys holds the Web Push private key: never export it.
-  ['settings', "SELECT key, value, updated_at FROM settings WHERE key != 'vapid_keys'", false],
+  // vapid_keys + the attendance API-key hash never leave the server.
+  ['settings', "SELECT key, value, updated_at FROM settings WHERE key NOT IN ('vapid_keys', 'attendance_api_key')", false],
   ['low_stock_alerts', 'SELECT code, notified, threshold, quantity, updated_at FROM low_stock_alerts', false],
   ['po_stocked_in', 'SELECT po_id, stocked_in_at, stocked_in_by, session_id FROM po_stocked_in', false],
   ['codes', 'SELECT code, item_key, session_id, updated_at FROM codes', false],
@@ -2125,6 +2213,12 @@ const BACKUP_TABLES = [
   ['wh2_approvals', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_approvals', false],
   ['wh2_exceptions', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_exceptions', false],
   ['wh2_operations', 'SELECT client_id, type, payload_hash, result, user_id, created_at FROM wh2_operations', false],
+  // v44 attendance (config rides in settings; the API-key hash is
+  // excluded above).
+  ['attendance_punches', 'SELECT * FROM attendance_punches', false],
+  ['attendance_records', 'SELECT * FROM attendance_records', false],
+  ['attendance_imports', 'SELECT * FROM attendance_imports', false],
+  ['attendance_audit', 'SELECT * FROM attendance_audit', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -7298,11 +7392,11 @@ const ALL_BUSINESS_TABLES = [
 const CLEAR_SCOPES = new Set([
   'all', 'warehouse', 'suit', 'procurement', 'bulk',
   'hardware', 'furniture', 'customers', 'surveys', 'fsa',
-  'approvals', 'notifications',
+  'approvals', 'notifications', 'attendance',
 ]);
 const CLEAR_EPOCH_SCOPES = [
   'warehouse', 'suit', 'procurement', 'bulk', 'hardware', 'furniture',
-  'customers', 'surveys', 'fsa', 'approvals', 'notifications',
+  'customers', 'surveys', 'fsa', 'approvals', 'notifications', 'attendance',
 ];
 const APPROVAL_TABLES = [
   'delete_requests', 'edit_requests', 'order_status_requests',
@@ -7334,6 +7428,7 @@ async function handleAdminClear(req, env, user) {
   const clearCustomers = isAll || scope === 'customers';
   const clearAllSurveys = isAll || scope === 'customers' || scope === 'surveys';
   const clearFsa = isAll || scope === 'fsa';
+  const clearAttendance = isAll || scope === 'attendance';
   const clearApprovals = isAll || scope === 'approvals';
   const clearAllNotifications = isAll || scope === 'notifications';
   const clearWarehouseV2 = isAll || scope === 'warehouse';
@@ -7345,7 +7440,7 @@ async function handleAdminClear(req, env, user) {
   await ensureAuxTables(env.DB);
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles', 'wh2_items', 'wh2_people', ...WH2_CLEAR_TABLES]) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles', 'wh2_items', 'wh2_people', 'attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit', ...WH2_CLEAR_TABLES]) {
     has[t] = await optional(t);
   }
   const rowsOf = async (table, where = '', binds = []) => {
@@ -7520,6 +7615,13 @@ async function handleAdminClear(req, env, user) {
   }
   if (clearFsa && has.fsa_deductions) {
     add('fsa_deductions', env.DB.prepare('DELETE FROM fsa_deductions'));
+  }
+  // v44 attendance: punches / records / imports / audit go; the FSA
+  // employee list and attendance settings (incl. API key) stay.
+  if (clearAttendance) {
+    for (const t of ['attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit']) {
+      if (has[t]) add(t, env.DB.prepare(`DELETE FROM ${t}`));
+    }
   }
   // Approvals: full clear for approvals/all; linked rows for factory,
   // customer and survey clears; legacy scope filtering otherwise.
@@ -9444,6 +9546,1291 @@ async function handleFsaRanking(req, env, user) {
   return json({ month, bonus: config.bonus, full_score: FSA_FULL_SCORE, rows }, 200, req);
 }
 
+// ---------- attendance 考勤 (v44) ----------
+// Exception-only attendance: late / leave / absent / early. Normal
+// attendance is never confirmed person by person and overtime is not
+// recorded. Two sources, double confirmation: the time clock
+// (Excel/CSV import today; a keyed API push endpoint is reserved for
+// when the Deli 1375CS vendor supplies push documentation — no
+// direct device connection is claimed) produces a machine value,
+// and the clerk's confirmed value is final. Both values, the
+// difference reason and every submit/edit are kept (attendance_audit
+// + the global audit_log). Employees are the FSA list.
+//
+// Rights (server-enforced, never UI-only):
+//   attendance.view   — 查看考勤： see today's attendance + summary
+//   attendance.history— 查看往日： see past days (read-only)
+//   attendance.import — import clock punches (Excel/CSV rows);
+//                       management-only like manage (duty-gated),
+//                       clerks never import
+//   attendance.edit   — 考勤登记： enter/confirm TODAY's (or future leave)
+//                       exceptions; once submitted, a clerk can no
+//                       longer modify or delete the record
+//   attendance.manage — settings, audit, month export, past-day
+//                       edits/deletes. Additionally duty-gated:
+//                       only 老板 / 文员A / admin can ever manage,
+//                       even if the switch is ticked for someone else.
+
+const ATT_TYPES = ['late', 'leave', 'absent', 'early'];
+const ATT_CONFIG_KEY = 'attendance_config';
+const ATT_API_KEY_KEY = 'attendance_api_key';
+const DEFAULT_ATT_CONFIG = {
+  work_start: '08:00', work_end: '17:00',
+  late_grace_minutes: 5, early_grace_minutes: 5,
+  rest_days: [0], // 0=Sunday .. 6=Saturday
+  holidays: [], // ['YYYY-MM-DD', ...]
+  half_day_enabled: true,
+  leave_types: ['病假 Sick Leave', '事假 Personal Leave', '年假 Annual Leave',
+    '产假 Maternity Leave', '其他 Other'],
+};
+
+function attPerm(user, key) {
+  return hasPerm(user.permissions, 'attendance', key);
+}
+function requireAtt(user, key) {
+  if (!attPerm(user, key)) {
+    throw new HttpError(403, 'forbidden', `missing permission attendance.${key}`);
+  }
+}
+// Management = manage switch AND boss / Clerk A / admin duty. A clerk
+// with the switch ticked by mistake still cannot manage.
+function attIsManager(user) {
+  return attPerm(user, 'manage') &&
+    (user.role === 'admin' || user.duty === '老板' || user.duty === '文员A');
+}
+function requireAttManage(user) {
+  if (!attIsManager(user)) {
+    throw new HttpError(403, 'forbidden',
+      'attendance settings / audit / month export / past edits are for the boss, Clerk A and admins only 考勤设置、审计、月导出和往日修改只限老板、文员A和管理员');
+  }
+}
+function attCanHistory(user) {
+  return attIsManager(user) || attPerm(user, 'history');
+}
+function requireAttViewOrEdit(user) {
+  if (!attPerm(user, 'view') && !attPerm(user, 'edit')) {
+    throw new HttpError(403, 'forbidden', 'missing permission attendance.view');
+  }
+}
+// Factory-local date (Chongwe, Zambia — Africa/Lusaka, UTC+2).
+function attToday(now = Date.now()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Lusaka', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date(now));
+    const get = (t) => parts.find((p) => p.type === t).value;
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  } catch {
+    return new Date(now + 2 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  }
+}
+function attValidDate(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+function attAddDays(date, n) {
+  const d = new Date(date + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+function attWeekday(date) {
+  return new Date(date + 'T00:00:00Z').getUTCDay();
+}
+function attTimeToMin(t) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(t || '').trim());
+  if (!m) return null;
+  const h = Number(m[1]), mi = Number(m[2]), se = Number(m[3] || 0);
+  if (h > 23 || mi > 59 || se > 59) return null;
+  return h * 60 + mi + se / 60;
+}
+function attNormTime(t) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(t || '').trim());
+  if (!m || attTimeToMin(t) === null) return null;
+  return `${m[1].padStart(2, '0')}:${m[2]}`;
+}
+function attIsWorkday(config, date) {
+  return !config.rest_days.includes(attWeekday(date)) &&
+    !config.holidays.includes(date);
+}
+function validAttConfig(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const workStart = attNormTime(value.work_start);
+  const workEnd = attNormTime(value.work_end);
+  if (!workStart || !workEnd) return null;
+  if (attTimeToMin(workEnd) <= attTimeToMin(workStart)) return null;
+  const lateGrace = Number(value.late_grace_minutes);
+  const earlyGrace = Number(value.early_grace_minutes);
+  if (!Number.isInteger(lateGrace) || lateGrace < 0 || lateGrace > 240) return null;
+  if (!Number.isInteger(earlyGrace) || earlyGrace < 0 || earlyGrace > 240) return null;
+  if (!Array.isArray(value.rest_days) || value.rest_days.length > 7) return null;
+  const restDays = [];
+  for (const d of value.rest_days) {
+    const n = Number(d);
+    if (!Number.isInteger(n) || n < 0 || n > 6) return null;
+    if (!restDays.includes(n)) restDays.push(n);
+  }
+  if (!Array.isArray(value.holidays) || value.holidays.length > 366) return null;
+  const holidays = [];
+  for (const h of value.holidays) {
+    const s = typeof h === 'string' ? h.trim() : '';
+    if (!attValidDate(s)) return null;
+    if (!holidays.includes(s)) holidays.push(s);
+  }
+  holidays.sort();
+  if (typeof value.half_day_enabled !== 'boolean') return null;
+  if (!Array.isArray(value.leave_types) || value.leave_types.length > 30) return null;
+  const leaveTypes = [];
+  for (const t of value.leave_types) {
+    const s = typeof t === 'string' ? t.trim().slice(0, 60) : '';
+    if (!s) return null;
+    if (!leaveTypes.includes(s)) leaveTypes.push(s);
+  }
+  return {
+    work_start: workStart, work_end: workEnd,
+    late_grace_minutes: lateGrace, early_grace_minutes: earlyGrace,
+    rest_days: restDays.sort(), holidays,
+    half_day_enabled: value.half_day_enabled, leave_types: leaveTypes,
+  };
+}
+async function readAttConfig(db) {
+  try {
+    const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(ATT_CONFIG_KEY).first();
+    if (row) {
+      const cfg = validAttConfig(JSON.parse(row.value));
+      if (cfg) return cfg;
+    }
+  } catch { /* defaults below */ }
+  return JSON.parse(JSON.stringify(DEFAULT_ATT_CONFIG));
+}
+async function attApiKeyState(db) {
+  try {
+    const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(ATT_API_KEY_KEY).first();
+    if (!row) return { set: false };
+    const v = JSON.parse(row.value);
+    return { set: !!v.hash, hint: v.hint || '', created_at: v.created_at || null };
+  } catch { return { set: false }; }
+}
+async function attAudit(db, { recordId = null, empNo = '', action, actor, before = null, after = null, diffReason = '' }) {
+  try {
+    await db.prepare(
+      `INSERT INTO attendance_audit (id, record_id, emp_no, action, actor_id,
+         actor_name, before_json, after_json, diff_reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(crypto.randomUUID(), recordId, empNo, action,
+      actor ? actor.id : null, actor ? actor.username : 'machine',
+      before ? JSON.stringify(before) : null,
+      after ? JSON.stringify(after) : null,
+      diffReason || '', Date.now()).run();
+  } catch { /* audit table is created lazily; never fail the write */ }
+}
+function attRecordOut(r) {
+  const parse = (v) => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
+  return {
+    id: r.id, client_id: r.client_id || null,
+    emp_no: r.emp_no, employee_name: r.employee_name, team: r.team || '',
+    date: r.date, type: r.type, leave_type: r.leave_type || '',
+    start_date: r.start_date || '', end_date: r.end_date || '',
+    start_time: r.start_time || '', end_time: r.end_time || '',
+    half_day: r.half_day || '', minutes: r.minutes,
+    arrival_time: r.arrival_time || '', leave_time: r.leave_time || '',
+    reason: r.reason || '', source: r.source,
+    machine_value: parse(r.machine_value), clerk_value: parse(r.clerk_value),
+    diff_reason: r.diff_reason || '', status: r.status, version: r.version,
+    created_by_name: r.created_by_name || '', updated_by_name: r.updated_by_name || '',
+    created_at: r.created_at, updated_at: r.updated_at,
+  };
+}
+async function attEmployees(db) {
+  const res = await db.prepare(
+    'SELECT * FROM fsa_employees WHERE active = 1 ORDER BY emp_no ASC',
+  ).all();
+  return res.results || [];
+}
+async function attEmployeeByNo(db, empNo) {
+  const row = await db.prepare('SELECT * FROM fsa_employees WHERE emp_no = ?')
+    .bind(empNo).first();
+  return row && row.active !== 0 ? row : null;
+}
+// Leave days inside [from, to]: workdays only; a half day counts 0.5.
+function attLeaveDays(config, rec, from, to) {
+  const start = rec.start_date || rec.date;
+  const end = rec.end_date || rec.date;
+  let days = 0;
+  for (let d = start; d <= end; d = attAddDays(d, 1)) {
+    if (d < from || d > to) continue;
+    if (!attIsWorkday(config, d)) continue;
+    days += rec.half_day ? 0.5 : 1;
+  }
+  return days;
+}
+// Validate + normalize a clerk/manager-submitted exception. Returns
+// the final-value fields (also stored as clerk_value).
+function attNormalizeInput(body, config) {
+  const type = typeof body.type === 'string' ? body.type.trim() : '';
+  if (!ATT_TYPES.includes(type)) {
+    throw new HttpError(400, 'invalid_request', 'type must be late, leave, absent or early');
+  }
+  const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const out = {
+    type, date: '', leave_type: '', start_date: '', end_date: '',
+    start_time: '', end_time: '', half_day: '', minutes: null,
+    arrival_time: '', leave_time: '', reason: str(body.reason, 500),
+  };
+  const needDate = (v, label) => {
+    const s = str(v, 10);
+    if (!attValidDate(s)) throw new HttpError(400, 'invalid_request', `${label} must be YYYY-MM-DD`);
+    return s;
+  };
+  const optTime = (v, label) => {
+    if (v === undefined || v === null || v === '') return '';
+    const t = attNormTime(v);
+    if (!t) throw new HttpError(400, 'invalid_request', `${label} must be HH:MM`);
+    return t;
+  };
+  const optMinutes = (v) => {
+    if (v === undefined || v === null || v === '') return null;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0 || n > 24 * 60) {
+      throw new HttpError(400, 'invalid_request', 'minutes must be an integer 0-1440');
+    }
+    return n;
+  };
+  if (type === 'leave') {
+    out.start_date = needDate(body.start_date || body.date, 'start_date');
+    out.end_date = body.end_date ? needDate(body.end_date, 'end_date') : out.start_date;
+    if (out.end_date < out.start_date) {
+      throw new HttpError(400, 'invalid_request', 'end_date is before start_date');
+    }
+    // Cap a single leave record at one year so day loops stay bounded.
+    if (out.end_date > attAddDays(out.start_date, 366)) {
+      throw new HttpError(400, 'invalid_request', 'leave range is longer than a year');
+    }
+    out.date = out.start_date;
+    out.leave_type = str(body.leave_type, 60);
+    if (!out.leave_type) throw new HttpError(400, 'invalid_request', 'leave_type is required');
+    if (config.leave_types.length && !config.leave_types.includes(out.leave_type)) {
+      throw new HttpError(400, 'invalid_request', 'unknown leave_type');
+    }
+    out.start_time = optTime(body.start_time, 'start_time');
+    out.end_time = optTime(body.end_time, 'end_time');
+    out.half_day = str(body.half_day, 4);
+    if (!['', 'am', 'pm'].includes(out.half_day)) {
+      throw new HttpError(400, 'invalid_request', "half_day must be '', 'am' or 'pm'");
+    }
+    if (out.half_day && !config.half_day_enabled) {
+      throw new HttpError(400, 'invalid_request', 'half-day leave is disabled in settings');
+    }
+    if (out.half_day && out.start_date !== out.end_date) {
+      throw new HttpError(400, 'invalid_request', 'half-day leave must be a single day');
+    }
+    if (!out.reason) throw new HttpError(400, 'invalid_request', 'leave reason is required');
+  } else {
+    out.date = needDate(body.date, 'date');
+    out.start_date = out.date;
+    out.end_date = out.date;
+    if (type === 'late') {
+      out.arrival_time = optTime(body.arrival_time, 'arrival_time');
+      out.minutes = optMinutes(body.minutes);
+      if (!out.arrival_time && out.minutes === null) {
+        throw new HttpError(400, 'invalid_request', 'late needs arrival_time or minutes');
+      }
+      if (out.arrival_time && out.minutes === null) {
+        out.minutes = Math.max(0, Math.round(
+          attTimeToMin(out.arrival_time) - attTimeToMin(config.work_start)));
+      }
+    } else if (type === 'early') {
+      out.leave_time = optTime(body.leave_time, 'leave_time');
+      out.minutes = optMinutes(body.minutes);
+      if (!out.leave_time && out.minutes === null) {
+        throw new HttpError(400, 'invalid_request', 'early needs leave_time or minutes');
+      }
+      if (out.leave_time && out.minutes === null) {
+        out.minutes = Math.max(0, Math.round(
+          attTimeToMin(config.work_end) - attTimeToMin(out.leave_time)));
+      }
+    }
+  }
+  return out;
+}
+// Does the clerk value differ from the machine value in a way that
+// needs a written difference reason?
+function attDiffers(machine, clerk) {
+  if (!machine || !clerk) return false;
+  if (machine.type !== clerk.type) return true;
+  const num = (v) => (v === null || v === undefined ? null : Number(v));
+  if (num(machine.minutes) !== num(clerk.minutes)) return true;
+  if ((machine.arrival_time || '') !== (clerk.arrival_time || '')) return true;
+  if ((machine.leave_time || '') !== (clerk.leave_time || '')) return true;
+  return false;
+}
+function attFinalColumns(v) {
+  return [v.date, v.type, v.leave_type || '', v.start_date || v.date,
+    v.end_date || v.date, v.start_time || '', v.end_time || '',
+    v.half_day || '', v.minutes ?? null, v.arrival_time || '',
+    v.leave_time || '', v.reason || ''];
+}
+// Recompute machine exceptions for one date from stored punches.
+// finalize=true (a full-day clock export) also yields early/absent;
+// a date once finalized stays finalized on later recomputes.
+// Clerk-confirmed finals are never overwritten; a human-cancelled
+// machine record is never resurrected by a re-import.
+async function attRecomputeDate(db, date, actor, { finalize = false } = {}) {
+  const config = await readAttConfig(db);
+  if (!finalize) {
+    try {
+      const imp = await db.prepare(
+        "SELECT id FROM attendance_imports WHERE finalize = 1 AND dates LIKE ? LIMIT 1",
+      ).bind(`%"${date}"%`).first();
+      if (imp) finalize = true;
+    } catch { /* imports table may not exist yet */ }
+  }
+  const employees = await attEmployees(db);
+  const punchRes = await db.prepare(
+    'SELECT * FROM attendance_punches WHERE date = ? ORDER BY punch_time ASC',
+  ).bind(date).all();
+  const byEmp = new Map();
+  for (const p of punchRes.results || []) {
+    if (!byEmp.has(p.emp_no)) byEmp.set(p.emp_no, []);
+    byEmp.get(p.emp_no).push(p.punch_time);
+  }
+  const leaveRes = await db.prepare(
+    `SELECT * FROM attendance_records WHERE type = 'leave' AND status = 'active'
+       AND start_date <= ? AND end_date >= ?`,
+  ).bind(date, date).all();
+  const leaveByEmp = new Map();
+  for (const r of leaveRes.results || []) leaveByEmp.set(r.emp_no, r);
+  const desired = new Map(); // emp_no|type -> machine value
+  if (attIsWorkday(config, date)) {
+    const startMin = attTimeToMin(config.work_start);
+    const endMin = attTimeToMin(config.work_end);
+    for (const emp of employees) {
+      const times = (byEmp.get(emp.emp_no) || []).slice().sort();
+      const leave = leaveByEmp.get(emp.emp_no);
+      const fullLeave = !!leave && !leave.half_day;
+      if (!times.length) {
+        if (finalize && !leave) {
+          desired.set(emp.emp_no + '|absent', {
+            type: 'absent', date, minutes: null, arrival_time: '',
+            leave_time: '', first_punch: '', last_punch: '', punch_count: 0,
+          });
+        }
+        continue;
+      }
+      const first = times[0];
+      const last = times[times.length - 1];
+      if (!fullLeave && !(leave && leave.half_day === 'am') &&
+          attTimeToMin(first) > startMin + config.late_grace_minutes) {
+        desired.set(emp.emp_no + '|late', {
+          type: 'late', date,
+          minutes: Math.round(attTimeToMin(first) - startMin),
+          arrival_time: first.slice(0, 5), leave_time: '',
+          first_punch: first, last_punch: last, punch_count: times.length,
+        });
+      }
+      // Early needs an out-punch: a single punch proves arrival only.
+      if (finalize && times.length >= 2 && !fullLeave &&
+          !(leave && leave.half_day === 'pm') &&
+          attTimeToMin(last) < endMin - config.early_grace_minutes) {
+        desired.set(emp.emp_no + '|early', {
+          type: 'early', date,
+          minutes: Math.round(endMin - attTimeToMin(last)),
+          arrival_time: '', leave_time: last.slice(0, 5),
+          first_punch: first, last_punch: last, punch_count: times.length,
+        });
+      }
+    }
+  }
+  const existingRes = await db.prepare(
+    "SELECT * FROM attendance_records WHERE date = ? AND client_id LIKE 'machine:%'",
+  ).bind(date).all();
+  const existing = new Map();
+  for (const r of existingRes.results || []) {
+    existing.set(r.emp_no + '|' + r.type, r);
+  }
+  const now = Date.now();
+  const actorId = actor ? actor.id : null;
+  const actorName = actor ? actor.username : 'machine';
+  let created = 0, updated = 0, cancelled = 0;
+  for (const [key, mv] of desired) {
+    const [empNo, type] = key.split('|');
+    const emp = employees.find((e) => e.emp_no === empNo);
+    const row = existing.get(key);
+    const final = {
+      type, date, leave_type: '', start_date: date, end_date: date,
+      start_time: '', end_time: '', half_day: '', minutes: mv.minutes,
+      arrival_time: mv.arrival_time, leave_time: mv.leave_time, reason: '',
+    };
+    if (!row) {
+      const id = crypto.randomUUID();
+      await db.prepare(
+        `INSERT INTO attendance_records (id, client_id, emp_no, employee_name,
+           team, date, type, leave_type, start_date, end_date, start_time,
+           end_time, half_day, minutes, arrival_time, leave_time, reason,
+           source, machine_value, clerk_value, diff_reason, status, version,
+           created_by, created_by_name, updated_by, updated_by_name,
+           created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', ?, ?, ?, '',
+           'machine', ?, NULL, '', 'active', 1, ?, ?, ?, ?, ?, ?)`,
+      ).bind(id, `machine:${empNo}:${date}:${type}`, empNo,
+        emp ? emp.name : '', emp ? emp.team || '' : '', date, type, date, date,
+        mv.minutes, mv.arrival_time, mv.leave_time, JSON.stringify(mv),
+        actorId, actorName, actorId, actorName, now, now).run();
+      created++;
+      await attAudit(db, {
+        recordId: id, empNo, action: 'machine_create', actor, after: mv,
+      });
+    } else if (row.status === 'superseded' && !row.clerk_value) {
+      // Machine-cancelled earlier (leave added / settings changed)
+      // and applicable again: reactivate with the machine final.
+      await db.prepare(
+        `UPDATE attendance_records SET status = 'active', date = ?, type = ?,
+           minutes = ?, arrival_time = ?, leave_time = ?, machine_value = ?,
+           version = version + 1, updated_by = ?, updated_by_name = ?,
+           updated_at = ? WHERE id = ?`,
+      ).bind(date, type, mv.minutes, mv.arrival_time, mv.leave_time,
+        JSON.stringify(mv), actorId, actorName, now, row.id).run();
+      created++;
+      await attAudit(db, {
+        recordId: row.id, empNo, action: 'machine_create', actor, after: mv,
+      });
+    } else if (row.status === 'active') {
+      const clerk = row.clerk_value ? JSON.parse(row.clerk_value) : null;
+      const machineJson = JSON.stringify(mv);
+      if (row.machine_value !== machineJson) {
+        if (clerk) {
+          // Clerk final stands; only the machine reference moves.
+          await db.prepare(
+            `UPDATE attendance_records SET machine_value = ?, source = 'both',
+               version = version + 1, updated_by = ?, updated_by_name = ?,
+               updated_at = ? WHERE id = ?`,
+          ).bind(machineJson, actorId, actorName, now, row.id).run();
+        } else {
+          await db.prepare(
+            `UPDATE attendance_records SET date = ?, type = ?, minutes = ?,
+               arrival_time = ?, leave_time = ?, machine_value = ?,
+               version = version + 1, updated_by = ?, updated_by_name = ?,
+               updated_at = ? WHERE id = ?`,
+          ).bind(date, type, mv.minutes, mv.arrival_time, mv.leave_time,
+            machineJson, actorId, actorName, now, row.id).run();
+        }
+        updated++;
+        await attAudit(db, {
+          recordId: row.id, empNo, action: 'machine_update', actor,
+          before: row.machine_value ? JSON.parse(row.machine_value) : null,
+          after: mv,
+        });
+      }
+    }
+    // Cancelled machine records stay cancelled (human decision).
+  }
+  for (const [key, row] of existing) {
+    if (desired.has(key) || row.status !== 'active') continue;
+    const clerk = row.clerk_value ? JSON.parse(row.clerk_value) : null;
+    if (clerk) {
+      if (row.machine_value !== null) {
+        await db.prepare(
+          `UPDATE attendance_records SET machine_value = NULL,
+             version = version + 1, updated_by = ?, updated_by_name = ?,
+             updated_at = ? WHERE id = ?`,
+        ).bind(actorId, actorName, now, row.id).run();
+        await attAudit(db, {
+          recordId: row.id, empNo: row.emp_no, action: 'machine_cleared',
+          actor, before: row.machine_value ? JSON.parse(row.machine_value) : null,
+        });
+      }
+    } else {
+      // 'superseded', not 'cancelled': a machine record that stops
+      // applying (leave recorded, settings changed) can come back
+      // if it applies again; only a human cancel is final.
+      await db.prepare(
+        `UPDATE attendance_records SET status = 'superseded',
+           version = version + 1, updated_by = ?, updated_by_name = ?,
+           updated_at = ? WHERE id = ?`,
+      ).bind(actorId, actorName, now, row.id).run();
+      cancelled++;
+      await attAudit(db, {
+        recordId: row.id, empNo: row.emp_no, action: 'machine_cancel', actor,
+        before: row.machine_value ? JSON.parse(row.machine_value) : null,
+      });
+    }
+  }
+  return { created, updated, cancelled, finalize };
+}
+// Ingest normalized punches [{emp_no?, name?, date, time, external_id?,
+// raw?}]. Idempotent: the same employee+datetime is stored once, so
+// re-importing the same file changes nothing.
+async function attIngestPunches(db, punches, { source, actor, deviceId = '', finalize = false }) {
+  const employees = await attEmployees(db);
+  const byNo = new Map(employees.map((e) => [e.emp_no, e]));
+  const byName = new Map();
+  for (const e of employees) {
+    const k = e.name.trim().toLowerCase();
+    byName.set(k, byName.has(k) ? null : e); // ambiguous name -> null
+  }
+  const today = attToday();
+  const unmatched = [];
+  const rows = [];
+  for (const p of punches) {
+    const empNo = typeof p.emp_no === 'string' ? p.emp_no.trim() : '';
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    const date = typeof p.date === 'string' ? p.date.trim() : '';
+    const timeRaw = typeof p.time === 'string' ? p.time.trim() : '';
+    const time = attNormTime(timeRaw);
+    let emp = empNo ? byNo.get(empNo) : null;
+    if (!emp && name) emp = byName.get(name.toLowerCase()) || null;
+    if (!emp || !attValidDate(date) || !time || date > today) {
+      unmatched.push({
+        emp_no: empNo, name, date, time: timeRaw,
+        reason: !emp ? 'employee_not_found'
+          : date > today ? 'future_date' : 'invalid_datetime',
+      });
+      continue;
+    }
+    const sec = /^\d{1,2}:\d{2}:(\d{2})$/.test(timeRaw)
+      ? timeRaw.slice(-2) : '00';
+    rows.push({
+      emp, date, punchTime: `${time}:${sec}`,
+      externalId: typeof p.external_id === 'string' ? p.external_id.slice(0, 128) : '',
+      raw: p.raw && typeof p.raw === 'object' ? p.raw : {},
+    });
+  }
+  const dates = [...new Set(rows.map((r) => r.date))].sort();
+  const existingKeys = new Set();
+  for (const d of dates) {
+    const res = await db.prepare(
+      'SELECT dedupe_key FROM attendance_punches WHERE date = ?',
+    ).bind(d).all();
+    for (const r of res.results || []) existingKeys.add(r.dedupe_key);
+  }
+  const now = Date.now();
+  let inserted = 0, duplicates = 0;
+  const stmts = [];
+  for (const r of rows) {
+    const key = `${r.emp.emp_no}|${r.date} ${r.punchTime}`;
+    if (existingKeys.has(key)) { duplicates++; continue; }
+    existingKeys.add(key);
+    inserted++;
+    stmts.push(db.prepare(
+      `INSERT OR IGNORE INTO attendance_punches (id, emp_no, employee_name,
+         team, date, punch_time, source, device_id, external_id, dedupe_key,
+         raw, created_by, created_by_name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(crypto.randomUUID(), r.emp.emp_no, r.emp.name, r.emp.team || '',
+      r.date, r.punchTime, source, deviceId, r.externalId, key,
+      JSON.stringify(r.raw).slice(0, 2000),
+      actor ? actor.id : null, actor ? actor.username : 'api', now));
+  }
+  if (stmts.length) await runBatches(db, stmts);
+  const recomputed = {};
+  for (const d of dates) {
+    recomputed[d] = await attRecomputeDate(db, d, actor, { finalize });
+  }
+  return { inserted, duplicates, unmatched, dates, recomputed };
+}
+// Expand import rows: one row per punch {emp_no/name, date, time} or
+// one row per day {emp_no/name, date, in_time, out_time}; a combined
+// datetime field is also accepted.
+function attExpandImportRows(rows) {
+  const punches = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const base = { emp_no: row.emp_no, name: row.name, raw: row };
+    const dt = typeof row.datetime === 'string' ? row.datetime.trim() : '';
+    if (dt) {
+      const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}:\d{2}(?::\d{2})?)/.exec(dt);
+      if (m) punches.push({ ...base, date: m[1], time: m[2] });
+      else punches.push({ ...base, date: '', time: dt });
+      continue;
+    }
+    const date = typeof row.date === 'string' ? row.date.trim() : '';
+    let any = false;
+    for (const field of ['time', 'in_time', 'out_time']) {
+      const v = row[field];
+      if (typeof v === 'string' && v.trim()) {
+        punches.push({ ...base, date, time: v.trim() });
+        any = true;
+      }
+    }
+    if (!any) punches.push({ ...base, date, time: '' });
+  }
+  return punches;
+}
+
+async function attTodaySummary(db, date) {
+  const config = await readAttConfig(db);
+  const employees = await attEmployees(db);
+  const res = await db.prepare(
+    `SELECT * FROM attendance_records WHERE status = 'active'
+       AND start_date <= ? AND end_date >= ?`,
+  ).bind(date, date).all();
+  const lateEmps = new Set(), leaveEmps = new Set(),
+    fullLeaveEmps = new Set(), absentEmps = new Set();
+  let updatedAt = null;
+  for (const r of res.results || []) {
+    if (r.type === 'late' && r.date === date) lateEmps.add(r.emp_no);
+    if (r.type === 'absent' && r.date === date) absentEmps.add(r.emp_no);
+    if (r.type === 'leave') {
+      leaveEmps.add(r.emp_no);
+      if (!r.half_day) fullLeaveEmps.add(r.emp_no);
+    }
+    if (!updatedAt || r.updated_at > updatedAt) updatedAt = r.updated_at;
+  }
+  try {
+    const imp = await db.prepare(
+      'SELECT MAX(created_at) AS m FROM attendance_imports WHERE dates LIKE ?',
+    ).bind(`%"${date}"%`).first();
+    if (imp && imp.m && (!updatedAt || imp.m > updatedAt)) updatedAt = imp.m;
+  } catch { /* imports optional */ }
+  // Exception-only model: everyone not absent / on full-day leave is
+  // present (late and half-day leave still count as present).
+  const away = new Set([...absentEmps, ...fullLeaveEmps]);
+  return {
+    present: Math.max(0, employees.length - away.size),
+    late: lateEmps.size, leave: leaveEmps.size, absent: absentEmps.size,
+    date, updated_at: updatedAt,
+  };
+}
+
+// GET /api/attendance/bootstrap?month=YYYY-MM
+async function handleAttBootstrap(req, env, user) {
+  requireAttViewOrEdit(user);
+  const url = new URL(req.url);
+  const today = attToday();
+  const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '')
+    ? url.searchParams.get('month') : today.slice(0, 7);
+  const config = await readAttConfig(env.DB);
+  const employees = await attEmployees(env.DB);
+  const from = month + '-01';
+  const to = attAddDays(from, 40).slice(0, 7) === month
+    ? month + '-31' : attAddDays(month + '-01', 31);
+  const canView = attPerm(user, 'view');
+  const res = canView ? await env.DB.prepare(
+    `SELECT * FROM attendance_records WHERE status = 'active'
+       AND start_date <= ? AND end_date >= ?
+       ${attCanHistory(user) ? '' : 'AND end_date >= ?'}
+     ORDER BY date DESC, emp_no ASC LIMIT 2000`,
+  ).bind(...(attCanHistory(user) ? [to, from] : [to, from, today])).all()
+    : { results: [] };
+  const out = {
+    today, month, config,
+    employees: employees.map(fsaEmployeeOut),
+    records: (res.results || []).map(attRecordOut),
+    summary: canView ? await attTodaySummary(env.DB, today) : null,
+    permissions: {
+      ...user.permissions.attendance, manage: attIsManager(user),
+    },
+    clear_epoch_attendance: (await readClearEpochs(env.DB)).attendance || 0,
+  };
+  if (attIsManager(user)) out.api_key = await attApiKeyState(env.DB);
+  return json(out, 200, req);
+}
+// GET /api/attendance/employees?q=
+async function handleAttEmployees(req, env, user) {
+  requireAttViewOrEdit(user);
+  const q = (new URL(req.url).searchParams.get('q') || '').trim().toLowerCase();
+  const employees = await attEmployees(env.DB);
+  const list = employees.filter((e) => !q ||
+    e.emp_no.toLowerCase().includes(q) || e.name.toLowerCase().includes(q));
+  return json({ employees: list.slice(0, 200).map(fsaEmployeeOut) }, 200, req);
+}
+// GET /api/attendance/records?date=&month=&q=&type=&include_cancelled=1
+// Past days are readable by every attendance viewer (read-only for
+// clerks; writes are gated in the create/update/cancel handlers).
+async function handleAttListRecords(req, env, user) {
+  requireAtt(user, 'view');
+  const url = new URL(req.url);
+  const date = url.searchParams.get('date') || '';
+  const month = url.searchParams.get('month') || '';
+  const q = (url.searchParams.get('q') || '').trim();
+  const type = url.searchParams.get('type') || '';
+  const where = [], params = [];
+  if (url.searchParams.get('include_cancelled') !== '1') {
+    where.push("status = 'active'");
+  }
+  if (attValidDate(date)) {
+    if (date < attToday() && !attCanHistory(user)) {
+      throw new HttpError(403, 'history_forbidden',
+        'past attendance viewing is off for this account 查看往日权限未开通');
+    }
+    where.push('start_date <= ? AND end_date >= ?');
+    params.push(date, date);
+  } else if (/^\d{4}-\d{2}$/.test(month)) {
+    where.push('start_date <= ? AND end_date >= ?');
+    params.push(month + '-31', month + '-01');
+    if (!attCanHistory(user)) {
+      where.push('end_date >= ?');
+      params.push(attToday());
+    }
+  } else if (!attCanHistory(user)) {
+    where.push('end_date >= ?');
+    params.push(attToday());
+  }
+  if (ATT_TYPES.includes(type)) { where.push('type = ?'); params.push(type); }
+  if (q) {
+    where.push('(emp_no LIKE ? OR employee_name LIKE ?)');
+    params.push(`%${q}%`, `%${q}%`);
+  }
+  const res = await env.DB.prepare(
+    `SELECT * FROM attendance_records
+     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+     ORDER BY date DESC, emp_no ASC, created_at DESC LIMIT 2000`,
+  ).bind(...params).all();
+  return json({ records: (res.results || []).map(attRecordOut) }, 200, req);
+}
+// POST /api/attendance/records — enter an exception (offline-queue
+// friendly: client_id makes re-uploads idempotent). Confirming an
+// existing machine-only record for the same person/day/type applies
+// the clerk value to it instead of creating a duplicate.
+async function handleAttCreateRecord(req, env, user) {
+  requireAtt(user, 'edit');
+  const body = await readJson(req);
+  const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(clientId)) {
+    throw new HttpError(400, 'invalid_request', 'client_id is required (8-80 chars)');
+  }
+  const existingClient = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE client_id = ?',
+  ).bind(clientId).first();
+  if (existingClient) {
+    return json({ record: attRecordOut(existingClient), duplicate: true }, 200, req);
+  }
+  const empNo = typeof body.emp_no === 'string' ? body.emp_no.trim() : '';
+  const emp = empNo ? await attEmployeeByNo(env.DB, empNo) : null;
+  if (!emp) {
+    throw new HttpError(400, 'employee_not_found',
+      `employee ${empNo} not found — check the FSA employee list`);
+  }
+  const config = await readAttConfig(env.DB);
+  const value = attNormalizeInput(body, config);
+  const manager = attIsManager(user);
+  if (!manager && value.start_date < attToday()) {
+    throw new HttpError(403, 'past_read_only',
+      'past attendance is read-only for clerks; ask Clerk A or the boss 往日考勤文员只能看，修改请找文员A或老板');
+  }
+  const diffReason = typeof body.diff_reason === 'string'
+    ? body.diff_reason.trim().slice(0, 500) : '';
+  // Same person/day/type already there?
+  const same = await env.DB.prepare(
+    `SELECT * FROM attendance_records WHERE emp_no = ? AND date = ?
+       AND type = ? AND status = 'active' ORDER BY created_at ASC LIMIT 1`,
+  ).bind(empNo, value.date, value.type).first();
+  const now = Date.now();
+  if (same) {
+    const clerk = same.clerk_value ? JSON.parse(same.clerk_value) : null;
+    if (clerk) {
+      const e = new HttpError(409, 'record_exists',
+        'this exception was already submitted; changes need Clerk A or the boss 这条异常已提交，修改请找文员A或老板');
+      e.extra = { record_id: same.id };
+      throw e;
+    }
+    // Confirm / correct the machine record (double confirmation).
+    const machine = same.machine_value ? JSON.parse(same.machine_value) : null;
+    if (attDiffers(machine, value) && !diffReason) {
+      throw new HttpError(400, 'diff_reason_required',
+        'clerk value differs from the machine — write the difference reason 与机器不一致，请写差异原因');
+    }
+    await env.DB.prepare(
+      `UPDATE attendance_records SET date = ?, type = ?, leave_type = ?,
+         start_date = ?, end_date = ?, start_time = ?, end_time = ?,
+         half_day = ?, minutes = ?, arrival_time = ?, leave_time = ?,
+         reason = ?, source = 'both', clerk_value = ?, diff_reason = ?,
+         version = version + 1, updated_by = ?, updated_by_name = ?,
+         updated_at = ? WHERE id = ?`,
+    ).bind(...attFinalColumns(value), JSON.stringify(value), diffReason,
+      user.id, user.username, now, same.id).run();
+    await attAudit(env.DB, {
+      recordId: same.id, empNo, action: 'clerk_confirm', actor: user,
+      before: machine, after: value, diffReason,
+    });
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username, action: 'attendance_confirm',
+      tableName: 'attendance_records', rowId: same.id,
+      detail: `${empNo} ${value.date} ${value.type}`,
+    });
+    const fresh = await env.DB.prepare(
+      'SELECT * FROM attendance_records WHERE id = ?',
+    ).bind(same.id).first();
+    return json({ record: attRecordOut(fresh), confirmed_existing: true }, 200, req);
+  }
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO attendance_records (id, client_id, emp_no, employee_name,
+       team, date, type, leave_type, start_date, end_date, start_time,
+       end_time, half_day, minutes, arrival_time, leave_time, reason,
+       source, machine_value, clerk_value, diff_reason, status, version,
+       created_by, created_by_name, updated_by, updated_by_name,
+       created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+       'clerk', NULL, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)`,
+  ).bind(id, clientId, empNo, emp.name, emp.team || '',
+    ...attFinalColumns(value), JSON.stringify(value), diffReason,
+    user.id, user.username, user.id, user.username, now, now).run();
+  await attAudit(env.DB, {
+    recordId: id, empNo, action: 'clerk_create', actor: user, after: value,
+    diffReason,
+  });
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'attendance_create',
+    tableName: 'attendance_records', rowId: id,
+    detail: `${empNo} ${value.date} ${value.type}`,
+  });
+  // A new leave can suppress a machine absent/late/early that day.
+  if (value.type === 'leave') {
+    for (let d = value.start_date; d <= value.end_date && d <= attToday();
+         d = attAddDays(d, 1)) {
+      await attRecomputeDate(env.DB, d, user, {});
+    }
+  }
+  const fresh = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE id = ?',
+  ).bind(id).first();
+  return json({ record: attRecordOut(fresh) }, 201, req);
+}
+// POST /api/attendance/records/:id — confirm a machine record
+// (clerk, today/future, first confirmation only) or edit any record
+// (management). Submitted records are locked for clerks.
+async function handleAttUpdateRecord(req, env, user, id) {
+  requireAtt(user, 'edit');
+  const body = await readJson(req);
+  const row = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE id = ?',
+  ).bind(id).first();
+  if (!row || row.status !== 'active') throw new HttpError(404, 'not_found');
+  const manager = attIsManager(user);
+  const clerk = row.clerk_value ? JSON.parse(row.clerk_value) : null;
+  if (!manager) {
+    if (row.start_date < attToday()) {
+      throw new HttpError(403, 'past_read_only',
+        'past attendance is read-only for clerks; ask Clerk A or the boss 往日考勤文员只能看，修改请找文员A或老板');
+    }
+    if (clerk) {
+      throw new HttpError(403, 'submitted_locked',
+        'already submitted; changes need Clerk A or the boss 已提交，修改请找文员A或老板');
+    }
+  }
+  if (body.version !== undefined && Number(body.version) !== row.version) {
+    throw new HttpError(409, 'conflict',
+      'this record was just changed by someone else — refresh first 这条刚被别人改过，请刷新后再改');
+  }
+  const empNo = typeof body.emp_no === 'string' && body.emp_no.trim()
+    ? body.emp_no.trim() : row.emp_no;
+  if (!manager && empNo !== row.emp_no) {
+    throw new HttpError(403, 'forbidden', 'clerks cannot move a record to another employee');
+  }
+  const emp = await attEmployeeByNo(env.DB, empNo);
+  if (!emp) throw new HttpError(400, 'employee_not_found', `employee ${empNo} not found`);
+  const config = await readAttConfig(env.DB);
+  const value = attNormalizeInput({ ...body, type: body.type || row.type }, config);
+  if (!manager && (value.type !== row.type || value.start_date < attToday())) {
+    throw new HttpError(403, 'past_read_only',
+      'clerks can only confirm today\'s machine record as-is 文员只能确认今日机器记录');
+  }
+  const diffReason = typeof body.diff_reason === 'string'
+    ? body.diff_reason.trim().slice(0, 500) : (row.diff_reason || '');
+  const machine = row.machine_value ? JSON.parse(row.machine_value) : null;
+  if (attDiffers(machine, value) && !diffReason) {
+    throw new HttpError(400, 'diff_reason_required',
+      'clerk value differs from the machine — write the difference reason 与机器不一致，请写差异原因');
+  }
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE attendance_records SET emp_no = ?, employee_name = ?, team = ?,
+       date = ?, type = ?, leave_type = ?, start_date = ?, end_date = ?,
+       start_time = ?, end_time = ?, half_day = ?, minutes = ?,
+       arrival_time = ?, leave_time = ?, reason = ?,
+       source = CASE WHEN machine_value IS NULL THEN 'clerk' ELSE 'both' END,
+       clerk_value = ?, diff_reason = ?, version = version + 1,
+       updated_by = ?, updated_by_name = ?, updated_at = ? WHERE id = ?`,
+  ).bind(empNo, emp.name, emp.team || '', ...attFinalColumns(value),
+    JSON.stringify(value), diffReason, user.id, user.username, now, id).run();
+  await attAudit(env.DB, {
+    recordId: id, empNo, action: manager ? 'manager_edit' : 'clerk_confirm',
+    actor: user, before: clerk || machine, after: value, diffReason,
+  });
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'attendance_update',
+    tableName: 'attendance_records', rowId: id,
+    detail: `${empNo} ${value.date} ${value.type}`,
+  });
+  if (value.type === 'leave' || row.type === 'leave') {
+    const dates = new Set();
+    for (let d = row.start_date; d <= row.end_date && d <= attToday();
+         d = attAddDays(d, 1)) dates.add(d);
+    for (let d = value.start_date; d <= value.end_date && d <= attToday();
+         d = attAddDays(d, 1)) dates.add(d);
+    for (const d of dates) await attRecomputeDate(env.DB, d, user, {});
+  }
+  const fresh = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE id = ?',
+  ).bind(id).first();
+  return json({ record: attRecordOut(fresh) }, 200, req);
+}
+// POST /api/attendance/records/:id/cancel {reason} — management only.
+async function handleAttCancelRecord(req, env, user, id) {
+  requireAttManage(user);
+  const body = await readJson(req);
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+  if (!reason) throw new HttpError(400, 'invalid_request', 'cancel needs a reason');
+  const row = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE id = ?',
+  ).bind(id).first();
+  if (!row) throw new HttpError(404, 'not_found');
+  if (row.status === 'active') {
+    const now = Date.now();
+    await env.DB.prepare(
+      `UPDATE attendance_records SET status = 'cancelled',
+         version = version + 1, updated_by = ?, updated_by_name = ?,
+         updated_at = ? WHERE id = ?`,
+    ).bind(user.id, user.username, now, id).run();
+    await attAudit(env.DB, {
+      recordId: id, empNo: row.emp_no, action: 'manager_cancel', actor: user,
+      before: attRecordOut(row), diffReason: reason,
+    });
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username, action: 'attendance_cancel',
+      tableName: 'attendance_records', rowId: id,
+      detail: `${row.emp_no} ${row.date} ${row.type}: ${reason}`,
+    });
+    if (row.type === 'leave') {
+      for (let d = row.start_date; d <= row.end_date && d <= attToday();
+           d = attAddDays(d, 1)) {
+        await attRecomputeDate(env.DB, d, user, {});
+      }
+    }
+  }
+  const fresh = await env.DB.prepare(
+    'SELECT * FROM attendance_records WHERE id = ?',
+  ).bind(id).first();
+  return json({ record: attRecordOut(fresh) }, 200, req);
+}
+// POST /api/attendance/import {client_id, filename, finalize, rows}
+// Rows are parsed in the browser from the clock's Excel/CSV export.
+// Re-uploading the same batch (client_id) or the same file (punch
+// dedupe) never double-counts.
+async function handleAttImport(req, env, user) {
+  // Importing clock punches is management work: clerks register and
+  // view only. Duty-gated like settings/export, so a ticked import
+  // switch on a clerk account still gets 403.
+  requireAttManage(user);
+  requireAtt(user, 'import');
+  const body = await readJson(req);
+  const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(clientId)) {
+    throw new HttpError(400, 'invalid_request', 'client_id is required (8-80 chars)');
+  }
+  const prev = await env.DB.prepare(
+    'SELECT * FROM attendance_imports WHERE client_id = ?',
+  ).bind(clientId).first();
+  if (prev) {
+    return json({
+      duplicate: true, inserted: prev.inserted, duplicates: prev.duplicates,
+      unmatched: JSON.parse(prev.unmatched || '[]'),
+      dates: JSON.parse(prev.dates || '[]'),
+    }, 200, req);
+  }
+  const rows = Array.isArray(body.rows) ? body.rows : null;
+  if (!rows || !rows.length || rows.length > 10000) {
+    throw new HttpError(400, 'invalid_request', 'rows must be 1-10000');
+  }
+  const filename = typeof body.filename === 'string'
+    ? body.filename.trim().slice(0, 200) : '';
+  const finalize = body.finalize === true;
+  const punches = attExpandImportRows(rows);
+  const result = await attIngestPunches(env.DB, punches, {
+    source: 'import', actor: user, finalize,
+  });
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO attendance_imports (id, client_id, filename, source, rows,
+       inserted, duplicates, unmatched, finalize, dates, created_by,
+       created_by_name, created_at)
+     VALUES (?, ?, ?, 'import', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), clientId, filename, rows.length,
+    result.inserted, result.duplicates,
+    JSON.stringify(result.unmatched.slice(0, 200)), finalize ? 1 : 0,
+    JSON.stringify(result.dates), user.id, user.username, now).run();
+  await attAudit(env.DB, {
+    action: 'import', actor: user,
+    after: {
+      filename, rows: rows.length, inserted: result.inserted,
+      duplicates: result.duplicates, unmatched: result.unmatched.length,
+      finalize, dates: result.dates,
+    },
+  });
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'attendance_import',
+    tableName: 'attendance_imports', rowId: clientId,
+    detail: `${filename} rows=${rows.length} inserted=${result.inserted} duplicates=${result.duplicates} unmatched=${result.unmatched.length}`,
+  });
+  return json({
+    inserted: result.inserted, duplicates: result.duplicates,
+    unmatched: result.unmatched, dates: result.dates,
+    summary: await attTodaySummary(env.DB, attToday()),
+  }, 201, req);
+}
+// GET /api/attendance/settings — config for viewers; API-key state
+// only for management.
+async function handleAttGetSettings(req, env, user) {
+  requireAttViewOrEdit(user);
+  const out = { config: await readAttConfig(env.DB) };
+  if (attIsManager(user)) out.api_key = await attApiKeyState(env.DB);
+  return json(out, 200, req);
+}
+// POST /api/attendance/settings {config} — management only. Saving
+// recomputes machine exceptions for every date that has punches.
+async function handleAttPostSettings(req, env, user) {
+  requireAttManage(user);
+  const body = await readJson(req);
+  const config = validAttConfig(body.config || body);
+  if (!config) throw new HttpError(400, 'invalid_request', 'invalid attendance settings');
+  const before = await readAttConfig(env.DB);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+       updated_at = excluded.updated_at`,
+  ).bind(ATT_CONFIG_KEY, JSON.stringify(config), now).run();
+  const dateRes = await env.DB.prepare(
+    `SELECT DISTINCT date FROM attendance_punches
+     UNION SELECT DISTINCT date FROM attendance_records
+       WHERE client_id LIKE 'machine:%'
+     ORDER BY date DESC LIMIT 400`,
+  ).all();
+  for (const r of dateRes.results || []) {
+    await attRecomputeDate(env.DB, r.date, user, {});
+  }
+  await attAudit(env.DB, {
+    action: 'settings_update', actor: user, before, after: config,
+  });
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: 'attendance_settings_update', tableName: 'settings',
+    rowId: ATT_CONFIG_KEY, detail: JSON.stringify(config),
+  });
+  return json({ config }, 200, req);
+}
+// POST /api/attendance/settings/api-key {action:'generate'|'revoke'}
+// Management only. The generated key is shown once; only its hash is
+// stored. This reserves the push endpoint for a future clock/vendor
+// integration — the Deli 1375CS has no documented push API yet, so
+// Excel/CSV import remains the way punches get in.
+async function handleAttApiKey(req, env, user) {
+  requireAttManage(user);
+  const body = await readJson(req);
+  if (body.action === 'revoke') {
+    await env.DB.prepare('DELETE FROM settings WHERE key = ?')
+      .bind(ATT_API_KEY_KEY).run();
+    await attAudit(env.DB, { action: 'api_key_revoke', actor: user });
+    await logAudit(env.DB, {
+      userId: user.id, username: user.username,
+      action: 'attendance_api_key_revoke', tableName: 'settings',
+      rowId: ATT_API_KEY_KEY, detail: null,
+    });
+    return json({ ok: true, api_key: { set: false } }, 200, req);
+  }
+  if (body.action !== 'generate') {
+    throw new HttpError(400, 'invalid_request', "action must be 'generate' or 'revoke'");
+  }
+  const key = 'zptb_att_' + bytesToBase64Url(randomBytes(32));
+  const state = {
+    hash: await sha256Hex(key), hint: key.slice(-4),
+    created_at: Date.now(), created_by: user.username,
+  };
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+       updated_at = excluded.updated_at`,
+  ).bind(ATT_API_KEY_KEY, JSON.stringify(state), Date.now()).run();
+  await attAudit(env.DB, { action: 'api_key_generate', actor: user });
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: 'attendance_api_key_generate', tableName: 'settings',
+    rowId: ATT_API_KEY_KEY, detail: 'hint …' + state.hint,
+  });
+  return json({
+    ok: true, key, api_key: { set: true, hint: state.hint, created_at: state.created_at },
+    endpoint: 'POST /api/attendance/punches/push',
+  }, 200, req);
+}
+// POST /api/attendance/punches/push — reserved device/vendor push.
+// Auth: X-Attendance-Key header (or Bearer) with the key generated
+// in settings. Body: {device_id?, finalize?, punches:[{emp_no|name,
+// datetime | date+time, external_id?}]}. Same dedupe + machine
+// calculation as file import; clerk finals are never overwritten.
+async function handleAttPunchPush(req, env) {
+  await ensureAuxTables(env.DB);
+  const failKey = `attendance-push-fail:${clientIp(req)}`;
+  await checkRateLimit(env.DB, failKey, 20);
+  const headerKey = req.headers.get('X-Attendance-Key') || '';
+  const bearer = /^Bearer\s+(.+)$/.exec(req.headers.get('Authorization') || '');
+  const presented = headerKey || (bearer ? bearer[1] : '');
+  let stored = null;
+  try {
+    const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(ATT_API_KEY_KEY).first();
+    if (row) stored = JSON.parse(row.value);
+  } catch { stored = null; }
+  const ok = !!(stored && stored.hash && presented &&
+    timingSafeEqual(await sha256Hex(presented), stored.hash));
+  if (!ok) {
+    await recordRateFailure(env.DB, failKey, 20);
+    throw new HttpError(401, 'unauthorized', 'invalid attendance API key');
+  }
+  await clearRateLimit(env.DB, failKey);
+  const body = await readJson(req);
+  const list = Array.isArray(body.punches) ? body.punches : null;
+  if (!list || !list.length || list.length > 5000) {
+    throw new HttpError(400, 'invalid_request', 'punches must be 1-5000');
+  }
+  const deviceId = typeof body.device_id === 'string'
+    ? body.device_id.trim().slice(0, 64) : '';
+  // ISO timestamps with a zone are converted to factory-local time;
+  // naive datetimes are taken as factory-local already.
+  const rows = list.map((p) => {
+    if (!p || typeof p !== 'object') return p;
+    const dt = typeof p.datetime === 'string' ? p.datetime.trim() : '';
+    if (dt && /(Z|[+-]\d{2}:?\d{2})$/.test(dt)) {
+      const ms = Date.parse(dt);
+      if (!Number.isNaN(ms)) {
+        const local = new Date(ms + 2 * 60 * 60 * 1000).toISOString();
+        return { ...p, date: local.slice(0, 10), time: local.slice(11, 19), datetime: '' };
+      }
+    }
+    return p;
+  });
+  const punches = attExpandImportRows(rows).map((p, i) => ({
+    ...p, external_id: list[i] && list[i].external_id,
+  }));
+  const result = await attIngestPunches(env.DB, punches, {
+    source: 'api', actor: null, deviceId, finalize: body.finalize === true,
+  });
+  await attAudit(env.DB, {
+    action: 'api_push', actor: null,
+    after: {
+      device_id: deviceId, inserted: result.inserted,
+      duplicates: result.duplicates, unmatched: result.unmatched.length,
+      dates: result.dates,
+    },
+  });
+  return json({
+    inserted: result.inserted, duplicates: result.duplicates,
+    unmatched: result.unmatched, dates: result.dates,
+  }, 201, req);
+}
+// GET /api/attendance/audit?limit=&offset= — management only.
+async function handleAttAudit(req, env, user) {
+  requireAttManage(user);
+  const url = new URL(req.url);
+  let limit = Number.parseInt(url.searchParams.get('limit') || '100', 10);
+  if (!Number.isFinite(limit)) limit = 100;
+  limit = Math.min(500, Math.max(1, limit));
+  let offset = Number.parseInt(url.searchParams.get('offset') || '0', 10);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  const res = await env.DB.prepare(
+    'SELECT * FROM attendance_audit ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?',
+  ).bind(limit, offset).all();
+  const total = await env.DB.prepare(
+    'SELECT COUNT(*) AS n FROM attendance_audit',
+  ).first();
+  return json({
+    entries: (res.results || []).map((r) => ({
+      id: r.id, record_id: r.record_id, emp_no: r.emp_no, action: r.action,
+      actor_name: r.actor_name,
+      before: r.before_json ? JSON.parse(r.before_json) : null,
+      after: r.after_json ? JSON.parse(r.after_json) : null,
+      diff_reason: r.diff_reason || '', created_at: r.created_at,
+    })),
+    total: total ? total.n : 0,
+  }, 200, req);
+}
+// GET /api/attendance/export?month=YYYY-MM — management only. Per
+// employee: late count/minutes, leave days, absent days, early
+// count/minutes (clerk-confirmed finals). The hub renders the XLSX.
+async function handleAttExport(req, env, user) {
+  requireAttManage(user);
+  const url = new URL(req.url);
+  const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '')
+    ? url.searchParams.get('month') : attToday().slice(0, 7);
+  const from = month + '-01';
+  const to = month + '-31';
+  const config = await readAttConfig(env.DB);
+  const employees = await attEmployees(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT * FROM attendance_records WHERE status = 'active'
+       AND start_date <= ? AND end_date >= ? ORDER BY emp_no ASC, date ASC`,
+  ).bind(to, from).all();
+  const byEmp = new Map(employees.map((e) => [e.emp_no, {
+    emp_no: e.emp_no, name: e.name, team: e.team || '',
+    late_count: 0, late_minutes: 0, leave_days: 0, leave_detail: [],
+    absent_days: 0, early_count: 0, early_minutes: 0,
+  }]));
+  for (const r of res.results || []) {
+    const row = byEmp.get(r.emp_no);
+    if (!row) continue;
+    if (r.type === 'late' && r.date >= from && r.date <= to) {
+      row.late_count++;
+      row.late_minutes += Number(r.minutes) || 0;
+    } else if (r.type === 'early' && r.date >= from && r.date <= to) {
+      row.early_count++;
+      row.early_minutes += Number(r.minutes) || 0;
+    } else if (r.type === 'absent' && r.date >= from && r.date <= to) {
+      row.absent_days++;
+    } else if (r.type === 'leave') {
+      const days = attLeaveDays(config, r, from, to);
+      if (days > 0) {
+        row.leave_days += days;
+        row.leave_detail.push(
+          `${r.leave_type} ${r.start_date}~${r.end_date}${r.half_day ? ' ' + r.half_day : ''} ${days}d`);
+      }
+    }
+  }
+  const rows = [...byEmp.values()].map((r) => ({
+    ...r, leave_detail: r.leave_detail.join('; '),
+  }));
+  await attAudit(env.DB, {
+    action: 'month_export', actor: user, after: { month, rows: rows.length },
+  });
+  return json({ month, rows }, 200, req);
+}
+// GET /api/attendance/today-summary?date=YYYY-MM-DD
+// {present, late, leave, absent, date, updated_at} from the
+// clerk-confirmed finals (for the factory overview TV).
+async function handleAttTodaySummary(req, env, user) {
+  requireAtt(user, 'view');
+  const url = new URL(req.url);
+  const date = attValidDate(url.searchParams.get('date') || '')
+    ? url.searchParams.get('date') : attToday();
+  if (date < attToday() && !attCanHistory(user)) {
+    throw new HttpError(403, 'history_forbidden',
+      'past attendance viewing is off for this account 查看往日权限未开通');
+  }
+  return json(await attTodaySummary(env.DB, date), 200, req);
+}
+// TV / bare-GET variant: the factory-overview TV has no user account,
+// so GET without Authorization returns TODAY's four counts only
+// ({present, late, leave, absent, date, updated_at} — never names or
+// employee detail, and ?date= is ignored so past days cannot be
+// probed). A TV that sends its device headers must present a valid
+// device token; a bare GET is also accepted. Authenticated requests
+// keep the permission/history checks above. The TV polls on its
+// 30-second heartbeat, so management edits show within ~30 seconds.
+async function handleAttTodaySummaryPublic(req, env) {
+  await ensureAuxTables(env.DB);
+  if (req.headers.get('X-TV-Device') || req.headers.get('X-TV-Token')) {
+    await tvDeviceAuth(req, env);
+  }
+  const s = await attTodaySummary(env.DB, attToday());
+  const res = json({
+    present: s.present, late: s.late, leave: s.leave, absent: s.absent,
+    date: s.date, updated_at: s.updated_at,
+  }, 200, req);
+  res.headers.set('Cache-Control', 'no-store');
+  return res;
+}
+
 // ---------- AI assistant (v20) ----------
 // Floating chat on the six work sites. Two jobs only: (1) explain how
 // to use the sites, (2) answer read-only data questions from facts
@@ -9481,7 +10868,7 @@ Rules:
 - Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then seven site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data refreshes every 30 minutes and still shows sample data until the real factory data is connected.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV attendance (Present/Late/Leave/Absent, four numbers only) is live and refreshes about every 30 seconds; other TV modules still show sample data until their feeds are connected, and the other data refreshes every 30 minutes.
 PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
 HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
@@ -9490,6 +10877,7 @@ SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 s
 WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.13): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; fabric specs include composition, GSM, width, weave/fabric type, yarn count, density, warp/weft, shrinkage, lot requirement, supplier and remark, accessory specs include size/spec, material, unit, packaging, supplier and remark; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once for one batch/task and keep scanning items without rescanning; leaving the function page, switching function, or finishing one batch and returning home clears the person and following clerk, so scan the card again next time. A new function first shows only Scan Personal Card, never the previous person permission error. Stock In / Issue / Return build one batch list: scan/fill each item and tap Add to Batch; the bottom fixed bar always shows Continue Scanning plus Confirm Stock In / Confirm Issue / Confirm Return. Tap the total confirm for the whole-batch summary (back to add more, remove an item), then Confirm Complete writes stock/pending upload. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), add to batch; after total Confirm Complete, labels print one by one, stick each and tap Done — reprinting never stocks twice. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type), add each roll/accessory to the batch, then bottom Confirm Issue and Confirm Complete; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, add to batch, then bottom Confirm Return and Confirm Complete; no remnant is also a batch item. Return-too-much messages show issued / returned / maximum returnable / entered numbers; no-order return does not use the order limit. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in Warehouse Settings > Personal Cards; each person has a Permissions button there (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants), only card managers can change them, saving applies immediately after the PDA refreshes with no new card; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
+ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock; the system calculates late/early/absent from attendance settings; tick full-day for early/absent; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, late/early grace minutes, rest days, holidays, half-day on/off, leave types, reserved clock API key, and the attendance audit trail). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
@@ -9611,6 +10999,8 @@ async function aiDataContext(db, user, question) {
   const wantFsaTrend = has('扣分趋势', '哪类问题', '哪个组', 'deduction trend', 'fsa trend');
   const wantFsa = wantFsaTrend ||
     has('扣分排名', '扣分最多', '排名', 'ranking', 'deduction', 'lowest score', 'highest score');
+  const wantAttendance = has('考勤', '在岗', '迟到', '请假', '旷工', '早退',
+    'attendance', 'present today', 'who is late', 'on leave', 'absent today');
   const wantHardware = has('五金', 'hardware');
   const wantFurniture = has('家具', 'furniture');
   const wantFollowupRisk = has('待回访逾期', '回访逾期', '还没回访', '没打回访', '低分未处理', '低分还没', '低分待处理', 'overdue follow', 'follow-up overdue', 'followup overdue', 'open low score', 'unhandled low');
@@ -9626,11 +11016,11 @@ async function aiDataContext(db, user, question) {
   const wantFactoryData = (wantHardware || wantFurniture) && !wantFactoryRisk &&
     has('订单', '未交货', '欠款', '到期', '逾期', '多少', '几个', '列表', 'order', 'undelivered', 'overdue', 'due', 'how many', 'list');
   const anyIntent = wantArrears || wantDue || wantOrders || wantQuote ||
-    wantAnomaly || wantStock || wantFsa || wantFactoryData || wantCustomers || wantNpsData || wantAnalysis;
+    wantAnomaly || wantStock || wantFsa || wantAttendance || wantFactoryData || wantCustomers || wantNpsData || wantAnalysis;
   if (!anyIntent) return '';
   if (isHowTo && !wantRisk && !wantQuote && !wantAnomaly && !wantStale &&
       !wantReplenish && !wantFsaTrend && !wantArrears && !wantDue && !wantAnalysis &&
-      !wantOrders && !wantStock && !wantFsa && !wantCustomers && !wantNpsData &&
+      !wantOrders && !wantStock && !wantFsa && !wantAttendance && !wantCustomers && !wantNpsData &&
       !(wantFactoryData && has('多少', '几个', '列表', 'how many', 'list', 'undelivered', '未交货'))) return '';
   const parts = [];
   const today = new Date().toISOString().slice(0, 10);
@@ -9798,6 +11188,21 @@ async function aiDataContext(db, user, question) {
       parts.push(await aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish));
     } catch {
       parts.push('Warehouse stock could not be loaded; suggest checking the Warehouse page directly. Do not invent figures.');
+    }
+  }
+
+  if (wantAttendance) {
+    if (!hasPerm(user.permissions, 'attendance', 'view') && user.role !== 'admin') {
+      parts.push('The user has NO permission to view attendance. Do not give any attendance figures or names.');
+    } else {
+      try {
+        const sum = await attTodaySummary(db, attToday());
+        parts.push(`Attendance today (${sum.date}, clerk-confirmed): present ${sum.present}, ` +
+          `late ${sum.late}, on leave ${sum.leave}, absent ${sum.absent}. ` +
+          'Exception-only system: normal attendance is not confirmed person by person.');
+      } catch {
+        parts.push('Attendance figures could not be loaded; suggest checking the Attendance page directly. Do not invent figures.');
+      }
     }
   }
 
@@ -14142,8 +15547,8 @@ const TV_REGISTER_MAX_PER_WINDOW = 10; // creations per IP / 15 min
 const TV_REGISTER_FAIL_MAX = 10; // bad device tokens per IP / 15 min
 const TV_PAIR_FAIL_MAX = 10; // bad pairing codes per account+IP / 15 min
 const TV_LATEST_APP = {
-  version_code: 2,
-  version_name: '1.1',
+  version_code: 5,
+  version_name: '1.4',
   apk_url: '/api/tv/ZPTB-Factory-Overview-TV.apk',
 };
 const TV_MODULE_KEYS = ['orders', 'quality', 'team', 'attendance', 'okr', 'trend', 'fsa', 'nps', 'stock', 'due_pay'];
@@ -14681,6 +16086,19 @@ export default {
       if (path === '/api/tv/device/ack' && method === 'POST') {
         return await handleTvAck(request, env);
       }
+      // Attendance today-summary for the TV: bare GET or TV device
+      // token, today\'s four counts only. Requests carrying a user
+      // Authorization header fall through to the authenticated route
+      // (permission + history checks). See handleAttTodaySummaryPublic.
+      if (path === '/api/attendance/today-summary' && method === 'GET' &&
+          !request.headers.get('Authorization')) {
+        return await handleAttTodaySummaryPublic(request, env);
+      }
+      // Attendance clock push (reserved): key-authenticated, no user
+      // account. See handleAttPunchPush.
+      if (path === '/api/attendance/punches/push' && method === 'POST') {
+        return await handleAttPunchPush(request, env);
+      }
       if (path === '/api/auth/login' && method === 'POST') {
         return await handleLogin(request, env);
       }
@@ -15111,6 +16529,49 @@ export default {
       }
       if (path === '/api/fsa/ranking' && method === 'GET') {
         return await handleFsaRanking(request, env, user);
+      }
+
+      // v44 attendance （考勤）: exception-only, in the hub.
+      if (path === '/api/attendance/bootstrap' && method === 'GET') {
+        return await handleAttBootstrap(request, env, user);
+      }
+      if (path === '/api/attendance/employees' && method === 'GET') {
+        return await handleAttEmployees(request, env, user);
+      }
+      if (path === '/api/attendance/records' && method === 'GET') {
+        return await handleAttListRecords(request, env, user);
+      }
+      if (path === '/api/attendance/records' && method === 'POST') {
+        return await handleAttCreateRecord(request, env, user);
+      }
+      const attCancelMatch = /^\/api\/attendance\/records\/([^/]+)\/cancel$/.exec(path);
+      if (attCancelMatch && method === 'POST') {
+        return await handleAttCancelRecord(request, env, user, decodeURIComponent(attCancelMatch[1]));
+      }
+      const attRecordMatch = /^\/api\/attendance\/records\/([^/]+)$/.exec(path);
+      if (attRecordMatch && method === 'POST') {
+        return await handleAttUpdateRecord(request, env, user, decodeURIComponent(attRecordMatch[1]));
+      }
+      if (path === '/api/attendance/import' && method === 'POST') {
+        return await handleAttImport(request, env, user);
+      }
+      if (path === '/api/attendance/settings' && method === 'GET') {
+        return await handleAttGetSettings(request, env, user);
+      }
+      if (path === '/api/attendance/settings' && method === 'POST') {
+        return await handleAttPostSettings(request, env, user);
+      }
+      if (path === '/api/attendance/settings/api-key' && method === 'POST') {
+        return await handleAttApiKey(request, env, user);
+      }
+      if (path === '/api/attendance/audit' && method === 'GET') {
+        return await handleAttAudit(request, env, user);
+      }
+      if (path === '/api/attendance/export' && method === 'GET') {
+        return await handleAttExport(request, env, user);
+      }
+      if (path === '/api/attendance/today-summary' && method === 'GET') {
+        return await handleAttTodaySummary(request, env, user);
       }
 
       if (path === '/api/ai/chat' && method === 'POST') {
