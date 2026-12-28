@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.16';
+const ZPTB_VERSION = '2026.12.28.17';
 
 // ---------- small helpers ----------
 
@@ -1698,10 +1698,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.16',
+    version: 'hub-2026.12.28.17',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Factory overview TV now connects directly to ZPTB (2026.12.28.17): attendance, quality, orders, warehouse and FSA figures on the TV come from this ZPTB system only, not the old factory server. Quality shows Completion (registered bundles / total imported bundles; a 500-bundle sample is counted as 500 and marked as sample, with the not-registered count shown), the factory pass rate and each group pass rate. Where there is no data yet the TV shows -- instead of a made-up figure. Please refresh once and check the version is 2026.12.28.17.',
+        zh: '工厂总览电视直连 ZPTB（2026.12.28.17）：电视上的考勤、质检、订单、仓储和 FSA 数字只来自本 ZPTB 系统，不再用旧工厂服务器。质检显示 Completion 完成率（已登记扎数 / 导入总扎数；500 扎样本就按 500 算并标明样本，同时显示未登记扎数）、全厂合格率和各组合格率。还没有数据的地方电视显示 --，不显示编造数字。请刷新一次，确认版本是 2026.12.28.17。',
+      },
       {
         en: 'QC group pass rates simplified (2026.12.28.16): on the QC home, Group 1-8 now show as simple two-column tiles with just the big percentage (e.g. Group 1 98%). Tap Today / This Month to switch. The factory pass rate stays at the top. Please refresh once and check the version is 2026.12.28.16.',
         zh: '质检各组合格率简化（2026.12.28.16）：质检首页一组到八组改成两列小格，只显示大百分比（例如 Group 1 98%）。点「今日 / 本月」切换。全厂合格率保留在顶部。请刷新一次，确认版本是 2026.12.28.16。',
@@ -10507,6 +10511,8 @@ async function attTodaySummary(db, date) {
     present: Math.max(0, employees.length - away.size),
     late: lateEmps.size, leave: leaveEmps.size, absent: absentEmps.size,
     incomplete: incompleteEmps.size, break_late: breakLateEmps.size,
+    total_employees: employees.length,
+    has_data: employees.length > 0,
     date, updated_at: updatedAt,
   };
 }
@@ -11537,12 +11543,59 @@ async function qcSummary(db, date) {
   }
   const idByName = {};
   for (const g of settings.groups) idByName[g.name] = g.id;
+  const totalBundles = Number(totals.imported) || 0;
+  const registeredEver = Math.min(totalBundles,
+    Number(totals.registered_ever) || 0);
+  // Completion 完成率 = registered bundles / total imported
+  // bundles. The denominator is exactly what was imported (a
+  // 500-bundle sample counts as 500, never scaled up); null when
+  // nothing is imported yet so the TV shows --, not a fake 0%.
+  const completionRate = totalBundles > 0
+    ? Math.round((registeredEver / totalBundles) * 10000) / 10000 : null;
+  const completion = {
+    label_en: 'Completion', label_zh: '完成率',
+    rate: completionRate,
+    display: completionRate === null ? '--'
+      : `${Math.round(completionRate * 1000) / 10}%`,
+    registered_bundles: registeredEver,
+    total_bundles: totalBundles,
+    unregistered_bundles: unregistered,
+    sample: totalBundles === 500,
+    sample_bundles: totalBundles,
+    basis: 'imported_bundles',
+    note_en: totalBundles === 0
+      ? 'No bundles imported yet'
+      : `Sample basis: ${totalBundles} imported bundles; ` +
+        `${unregistered} not registered yet`,
+    note_zh: totalBundles === 0
+      ? '还没有导入扎数'
+      : `样本口径：已导入 ${totalBundles} 扎；未登记 ${unregistered} 扎`,
+  };
+  const factoryTodayStat = {
+    ...qcStat(factoryToday, unregistered),
+    total_bundles: totalBundles,
+    registered_ever_bundles: registeredEver,
+    completion_rate: completionRate,
+    completion,
+  };
+  const factoryMonthStat = {
+    ...qcStat(factoryMonth, unregistered),
+    total_bundles: totalBundles,
+    registered_ever_bundles: registeredEver,
+    completion_rate: completionRate,
+    completion,
+  };
   return {
     date,
     month,
+    total_bundles: totalBundles,
+    registered_ever_bundles: registeredEver,
+    unregistered_bundles: unregistered,
+    completion_rate: completionRate,
+    completion,
     factory: {
-      today: qcStat(factoryToday, unregistered),
-      month: qcStat(factoryMonth, unregistered),
+      today: factoryTodayStat,
+      month: factoryMonthStat,
     },
     groups: names.map((name) => ({
       group_no: idByName[name] || name,
@@ -11551,7 +11604,7 @@ async function qcSummary(db, date) {
       today: qcStat(todayByGroup[name], null),
       month: qcStat(monthByGroup[name], null),
     })),
-    imported_bundles: Number(totals.imported) || 0,
+    imported_bundles: totalBundles,
   };
 }
 // Factory-overview TV shape: today's real pass rates, null when no
@@ -11562,19 +11615,67 @@ async function qcTvSummary(db, date = attToday()) {
   const maxUpdated = await db.prepare(
     'SELECT MAX(updated_at) AS m FROM qc_records',
   ).first().catch(() => null);
+  const completion = summary.completion;
   return {
     date,
+    has_data: summary.total_bundles > 0,
+    // Completion 完成率 (label is just "Completion"): registered
+    // bundles / total imported bundles, sample marked as sample.
+    completion_label_en: 'Completion',
+    completion_label_zh: '完成率',
+    completion_rate: summary.completion_rate,
+    completion_display: completion.display,
+    completion,
+    total_bundles: summary.total_bundles,
+    imported_bundles: summary.imported_bundles,
+    sample: completion.sample,
+    sample_bundles: completion.sample_bundles,
+    sample_note_en: completion.note_en,
+    sample_note_zh: completion.note_zh,
+    unregistered_note_en: summary.total_bundles === 0
+      ? 'No bundles imported yet'
+      : `${summary.unregistered_bundles} bundles not registered yet`,
+    unregistered_note_zh: summary.total_bundles === 0
+      ? '还没有导入扎数'
+      : `未登记 ${summary.unregistered_bundles} 扎`,
     factory_pass_rate: today.pass_rate,
+    factory_pass_rate_display: today.pass_rate === null ? '--'
+      : `${Math.round(today.pass_rate * 1000) / 10}%`,
+    factory_pass_rate_month: summary.factory.month.pass_rate,
     checked_qty: today.checked_qty,
     defect_qty: today.defect_qty,
     qualified_qty: today.qualified_qty,
-    registered_bundles: today.registered_bundles,
-    unregistered_bundles: today.unregistered_bundles,
+    // registered_bundles = ever registered (the Completion
+    // numerator, matching unregistered = total - registered);
+    // today's first registrations are separate.
+    registered_bundles: summary.registered_ever_bundles,
+    registered_ever_bundles: summary.registered_ever_bundles,
+    registered_today_bundles: today.registered_bundles,
+    // Today completed = bundles/pieces actually registered today
+    // (first checks). This is QC registration, NOT factory output:
+    // the 500-bundle sample total must never pose as today's
+    // production; process-table output waits for the full import.
+    today_completed_bundles: today.registered_bundles,
+    today_completed_qty: today.checked_qty,
+    today_completed_pieces: today.checked_qty,
+    today_defect_qty: today.defect_qty,
+    today_qualified_qty: today.qualified_qty,
+    production_output: {
+      status: 'waiting_full_import',
+      today_bundles: null, today_pieces: null, display: '--',
+      note_en: 'Waiting for the full process-table import; ' +
+        'the imported sample is not today\'s output',
+      note_zh: '等工序表全量导入；导入样本不是今日产量',
+    },
+    unregistered_bundles: summary.unregistered_bundles,
     groups: summary.groups.map((g) => ({
       group_no: g.group_no,
       group_id: g.group_id,
       group_name: g.group_name,
       pass_rate: g.today.pass_rate,
+      pass_rate_display: g.today.pass_rate === null ? '--'
+        : `${Math.round(g.today.pass_rate * 1000) / 10}%`,
+      pass_rate_month: g.month.pass_rate,
       registered: g.today.registered_bundles,
       // Bundles carry no group before registration.
       unregistered: null,
@@ -12139,7 +12240,7 @@ Rules:
 - Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV attendance (Present/Late/Leave/Absent, four numbers only) is live and refreshes about every 30 seconds; other TV modules still show sample data until their feeds are connected, and the other data refreshes every 30 minutes.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data connects directly to ZPTB only (not the old factory server): attendance Present/Late/Leave/Absent, quality Completion 完成率 (registered bundles / total imported bundles; a 500-bundle sample counts as 500 and is marked sample with the not-registered count), factory and per-group pass rates, today completed bundles/pieces and defect pieces from QC registration, overdue / due-within-3-days orders, warehouse low stock, FSA and NPS; no data shows --. Production output from the process table waits for the full import — the QC sample is never today's output.
 PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
 HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
@@ -16997,6 +17098,299 @@ function tvDataUpdatedAt(body) {
   return null;
 }
 
+// ---------- TV factory overview data (2026.12.28.17) ----------
+// One aggregate feed for the factory-overview TV, from ZPTB data
+// ONLY (attendance / QC / orders / warehouse / FSA / NPS in this
+// system; the old factory server is not used). Aggregates only:
+// no names, customers, phone numbers or money. Anything with no
+// data yet is null with a '--' display, never a sample figure.
+// Production output from the process table waits for the full
+// import (production_output.status = 'waiting_full_import'); the
+// imported QC sample (e.g. 500 bundles) is only the Completion
+// denominator, never today's output.
+function tvRateDisplay(rate) {
+  return rate === null || rate === undefined ? '--'
+    : `${Math.round(rate * 1000) / 10}%`;
+}
+function tvOrderBucket(rows, today) {
+  const due3 = attAddDays(today, 3);
+  const due7 = attAddDays(today, 7);
+  const out = {
+    has_data: rows.length > 0, total_orders: rows.length,
+    open_orders: 0, overdue_orders: 0, due_today_orders: 0,
+    due_3_days_orders: 0, due_7_days_orders: 0,
+    delivered_orders: 0, cancelled_orders: 0, no_due_date_orders: 0,
+  };
+  for (const o of rows) {
+    const status = String(o.status || 'pending').trim().toLowerCase();
+    if (status === 'delivered' || status === '已交货' || status === '已交付') {
+      out.delivered_orders++; continue;
+    }
+    if (status === 'cancelled' || status === 'canceled' || status === '已取消') {
+      out.cancelled_orders++; continue;
+    }
+    out.open_orders++;
+    const dueRaw = o.delivery_date || o.deliveryDate || o.due_date || o.dueDate || '';
+    const due = typeof dueRaw === 'string' ? dueRaw.slice(0, 10) : '';
+    if (!attValidDate(due)) { out.no_due_date_orders++; continue; }
+    if (due < today) out.overdue_orders++;
+    else {
+      if (due === today) out.due_today_orders++;
+      if (due <= due3) out.due_3_days_orders++;
+      if (due <= due7) out.due_7_days_orders++;
+    }
+  }
+  if (!out.has_data) {
+    for (const k of Object.keys(out)) {
+      if (k !== 'has_data' && k !== 'total_orders') out[k] = null;
+    }
+    out.display = '--';
+  }
+  return out;
+}
+async function tvLoadOrderRows(db, table, where = '', params = []) {
+  try {
+    const res = await db.prepare(
+      `SELECT data FROM ${table} WHERE deleted = 0 ${where}`,
+    ).bind(...params).all();
+    return (res.results || []).map((r) => parseDataObject(r.data)).filter(Boolean);
+  } catch { return []; }
+}
+async function tvOverviewData(db) {
+  const date = attToday();
+  const month = date.slice(0, 7);
+  const [attRaw, qc] = await Promise.all([
+    attTodaySummary(db, date).catch(() => null),
+    qcTvSummary(db, date).catch(() => null),
+  ]);
+  const attendance = attRaw && attRaw.has_data ? {
+    has_data: true, date,
+    present: attRaw.present, late: attRaw.late,
+    leave: attRaw.leave, absent: attRaw.absent,
+    total_employees: attRaw.total_employees,
+    updated_at: attRaw.updated_at,
+  } : {
+    has_data: false, date, present: null, late: null, leave: null,
+    absent: null, total_employees: 0, display: '--', updated_at: null,
+  };
+  const [garmentRows, suitRows, hardwareRows, furnitureRows] = await Promise.all([
+    tvLoadOrderRows(db, 'bulk_orders'),
+    tvLoadOrderRows(db, 'suit_orders'),
+    tvLoadOrderRows(db, 'factory_orders', "AND factory = ?", ['hardware']),
+    tvLoadOrderRows(db, 'factory_orders', "AND factory = ?", ['furniture']),
+  ]);
+  const orderParts = {
+    garment: tvOrderBucket(garmentRows, date),
+    hardware: tvOrderBucket(hardwareRows, date),
+    furniture: tvOrderBucket(furnitureRows, date),
+    suit: tvOrderBucket(suitRows, date),
+  };
+  const orderTotals = { has_data: false, total_orders: 0 };
+  for (const k of ['open_orders', 'overdue_orders', 'due_today_orders',
+    'due_3_days_orders', 'due_7_days_orders', 'delivered_orders']) {
+    orderTotals[k] = null;
+  }
+  for (const part of Object.values(orderParts)) {
+    orderTotals.total_orders += part.total_orders;
+    if (!part.has_data) continue;
+    orderTotals.has_data = true;
+    for (const k of ['open_orders', 'overdue_orders', 'due_today_orders',
+      'due_3_days_orders', 'due_7_days_orders', 'delivered_orders']) {
+      orderTotals[k] = (orderTotals[k] || 0) + (part[k] || 0);
+    }
+  }
+  if (!orderTotals.has_data) orderTotals.display = '--';
+  const orders = { ...orderParts, totals: orderTotals };
+
+  let warehouse = {
+    has_data: false, display: '--', item_count: 0,
+    low_stock_items: null, fabric_rolls_in_stock: null,
+    fabric_metres_in_stock: null, finished_bags_in_stock: null,
+    updated_at: null,
+  };
+  try {
+    const [state, lowSettings] = await Promise.all([
+      loadWh2State(db), getLowStockSettings(db),
+    ]);
+    const summary = wh2CatalogSummary(state)
+      .filter((i) => i.active !== false && !i.mergedInto);
+    if (summary.length) {
+      let low = 0, rolls = 0, metres = 0;
+      for (const item of summary) {
+        const threshold = Number.isFinite(Number(item.lowThreshold)) &&
+            item.lowThreshold !== null
+          ? Number(item.lowThreshold) : lowSettings.threshold;
+        const qty = item.kind === 'fabric' &&
+            wh2UnitKind(item.lowUnit) === 'roll' ? item.rolls : item.stockQty;
+        if (qty <= threshold) low++;
+        rolls += item.rolls || 0;
+        metres += item.metres || 0;
+      }
+      let bags = 0;
+      for (const bag of state.bags.values()) {
+        if (bag.status === 'in_stock' || bag.status === 'reserved') bags++;
+      }
+      let updatedAt = null;
+      for (const v of state.versions.values()) {
+        if (typeof v === 'number' && (!updatedAt || v > updatedAt)) updatedAt = v;
+      }
+      warehouse = {
+        has_data: true, item_count: summary.length,
+        low_stock_items: low,
+        fabric_rolls_in_stock: rolls,
+        fabric_metres_in_stock: wh2Round(metres),
+        finished_bags_in_stock: bags,
+        updated_at: updatedAt,
+      };
+    }
+  } catch { /* warehouse module stays null/-- */ }
+
+  let fsa = {
+    has_data: false, display: '--', month, employees: 0,
+    deductions_today: null, points_today: null,
+    deductions_month: null, points_month: null,
+    average_score: null, average_score_display: '--',
+    full_bonus_count: null, half_bonus_count: null,
+    no_bonus_count: null, stop_training_count: null,
+  };
+  try {
+    const [config, empsRes, sumsRes, todayRes] = await Promise.all([
+      readFsaConfig(db),
+      db.prepare('SELECT emp_no FROM fsa_employees WHERE active = 1').all(),
+      db.prepare(
+        `SELECT emp_no, COALESCE(SUM(points),0) AS deducted, COUNT(*) AS n
+         FROM fsa_deductions
+         WHERE substr(date,1,7) = ? AND status = 'active' GROUP BY emp_no`,
+      ).bind(month).all(),
+      db.prepare(
+        `SELECT COALESCE(SUM(points),0) AS points, COUNT(*) AS n
+         FROM fsa_deductions WHERE date = ? AND status = 'active'`,
+      ).bind(date).first(),
+    ]);
+    const emps = empsRes.results || [];
+    if (emps.length) {
+      const byNo = {};
+      let pointsMonth = 0, deductionsMonth = 0;
+      for (const r of sumsRes.results || []) {
+        byNo[r.emp_no] = Number(r.deducted) || 0;
+        pointsMonth += Number(r.deducted) || 0;
+        deductionsMonth += Number(r.n) || 0;
+      }
+      let full = 0, half = 0, none = 0, stop = 0, scoreSum = 0;
+      for (const e of emps) {
+        const score = FSA_FULL_SCORE - (byNo[e.emp_no] || 0);
+        scoreSum += score;
+        if (score >= config.bonus.full) full++;
+        else if (score >= config.bonus.half) half++;
+        else none++;
+        if (score < config.bonus.stop) stop++;
+      }
+      const average = Math.round((scoreSum / emps.length) * 10) / 10;
+      fsa = {
+        has_data: true, month, employees: emps.length,
+        deductions_today: Number(todayRes && todayRes.n) || 0,
+        points_today: Number(todayRes && todayRes.points) || 0,
+        deductions_month: deductionsMonth, points_month: pointsMonth,
+        average_score: average,
+        average_score_display: String(average),
+        full_bonus_count: full, half_bonus_count: half,
+        no_bonus_count: none, stop_training_count: stop,
+      };
+    }
+  } catch { /* FSA module stays null/-- */ }
+
+  let nps = {
+    has_data: false, display: '--', nps: null, count: 0,
+    average: null, promoters: null, passives: null,
+    detractors: null, low_open: null, by_factory: {},
+  };
+  try {
+    const res = await db.prepare(
+      'SELECT factory, data FROM crm_surveys WHERE deleted = 0',
+    ).all();
+    const surveys = (res.results || []).map((r) => {
+      const d = parseDataObject(r.data) || {};
+      return { ...d, factory: d.factory || r.factory || '' };
+    });
+    const scored = surveys.filter((sv) =>
+      sv.contact_result === 'contacted' &&
+      typeof sv.nps === 'number' && Number.isFinite(sv.nps));
+    const byFactory = {};
+    for (const f of ['garment', 'hardware', 'furniture']) {
+      const part = computeNps(surveys.filter((sv) => sv.factory === f));
+      byFactory[f] = {
+        ...part, display: part.nps === null ? '--' : String(part.nps),
+      };
+    }
+    if (scored.length) {
+      const all = computeNps(surveys);
+      nps = {
+        has_data: true, display: String(all.nps), nps: all.nps,
+        count: all.count, average: all.average,
+        promoters: scored.filter((sv) => sv.nps >= 9).length,
+        passives: scored.filter((sv) => sv.nps >= 7 && sv.nps <= 8).length,
+        detractors: scored.filter((sv) => sv.nps <= 6).length,
+        low_open: scored.filter((sv) =>
+          sv.nps <= 6 && sv.low_status === 'open').length,
+        by_factory: byFactory,
+      };
+    } else {
+      nps.by_factory = byFactory;
+    }
+  } catch { /* NPS module stays null/-- */ }
+
+  const updatedCandidates = [
+    attendance.updated_at, qc && qc.updated_at, warehouse.updated_at,
+  ].filter((v) => typeof v === 'number');
+  return {
+    ok: true, version: ZPTB_VERSION, date,
+    generated_at: Date.now(),
+    source: 'zptb', old_server_used: false,
+    attendance,
+    qc,
+    quality: qc,
+    orders,
+    warehouse,
+    stock: warehouse,
+    fsa,
+    nps,
+    production_output: qc ? qc.production_output : {
+      status: 'waiting_full_import', today_bundles: null,
+      today_pieces: null, display: '--',
+    },
+    // Which TV figures are real ZPTB data now vs still waiting.
+    data_status: {
+      attendance: attendance.has_data ? 'real' : 'no_data',
+      qc_completion: qc && qc.has_data ? 'real_sample_basis' : 'no_data',
+      qc_pass_rate: qc && qc.factory_pass_rate !== null ? 'real' : 'no_data',
+      orders: orders.totals.has_data ? 'real' : 'no_data',
+      warehouse_low_stock: warehouse.has_data ? 'real' : 'no_data',
+      fsa: fsa.has_data ? 'real' : 'no_data',
+      nps: nps.has_data ? 'real' : 'no_data',
+      production_output: 'waiting_full_import',
+    },
+    updated_at: updatedCandidates.length
+      ? Math.max(...updatedCandidates) : null,
+  };
+}
+// GET /api/tv/overview — bare GET / TV device token (today only,
+// aggregates only), same pattern as the attendance/QC TV feeds.
+async function handleTvOverviewPublic(req, env) {
+  await ensureAuxTables(env.DB);
+  if (req.headers.get('X-TV-Device') || req.headers.get('X-TV-Token')) {
+    await tvDeviceAuth(req, env);
+  }
+  const res = json(await tvOverviewData(env.DB), 200, req);
+  res.headers.set('Cache-Control', 'no-store');
+  return res;
+}
+async function handleTvOverview(req, env, user) {
+  requireTvControl(user);
+  const res = json(await tvOverviewData(env.DB), 200, req);
+  res.headers.set('Cache-Control', 'no-store');
+  return res;
+}
+
 async function handleTvRegister(req, env) {
   await ensureAuxTables(env.DB);
   const body = await readJson(req).catch(() => ({}));
@@ -17096,6 +17490,9 @@ async function handleTvHeartbeat(req, env) {
     // registration today; group_name is the group chosen at
     // registration. Null qc only when the lookup itself fails.
     qc: await qcTvSummary(env.DB).catch(() => null),
+    // 2026.12.28.17: full ZPTB-only overview (attendance / QC
+    // Completion + pass rates / orders / warehouse / FSA / NPS).
+    overview: await tvOverviewData(env.DB).catch(() => null),
   }, 200, req);
 }
 
@@ -17397,6 +17794,11 @@ export default {
           !request.headers.get('Authorization')) {
         return await handleQcTvSummaryPublic(request, env);
       }
+      // Factory-overview TV feed: ZPTB data only, aggregates only.
+      if (path === '/api/tv/overview' && method === 'GET' &&
+          !request.headers.get('Authorization')) {
+        return await handleTvOverviewPublic(request, env);
+      }
       // Attendance clock push (reserved): key-authenticated, no user
       // account. See handleAttPunchPush.
       if (path === '/api/attendance/punches/push' && method === 'POST') {
@@ -17578,6 +17980,9 @@ export default {
       }
       // TV big-screen control （老板 / 文员A / admin only, enforced in
       // each handler via requireTvControl).
+      if (path === '/api/tv/overview' && method === 'GET') {
+        return await handleTvOverview(request, env, user);
+      }
       if (path === '/api/tv/devices' && method === 'GET') {
         return await handleTvListDevices(request, env, user);
       }
