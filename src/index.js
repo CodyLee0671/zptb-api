@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.11';
+const ZPTB_VERSION = '2026.12.28.12';
 
 // ---------- small helpers ----------
 
@@ -1550,10 +1550,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.11',
+    version: 'hub-2026.12.28.12',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'PDA batch total confirm + person rescan + card permissions (2026.12.28.12): Stock In, Issue and Return now build one batch list first. After each item, Continue Scanning and the big Confirm Stock In / Confirm Issue / Confirm Return buttons stay fixed at the bottom — no scrolling to find the finish. Tap the total confirm to review the whole batch (you can go back and add more, or remove an item); only Confirm Complete writes stock / pending upload. Leaving a function page, switching function, or finishing one batch and returning home clears the scanned person and following clerk — scan the personal card again next time; the same batch does not need rescanning. A new function first shows only Scan Personal Card, never the previous person\'s permission error. Warehouse Settings > Personal Cards now has a Permissions button per person (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants); only card managers can change them, saving applies immediately after the PDA refreshes, no new card needed. Return-too-much messages now show issued / returned / maximum returnable / entered numbers. Accessory goods can choose a unit (pcs, kg, g, m, box, pack, roll or custom) in Goods Catalog; PDA stock-in/issue/return, lookup, labels and book codes show that unit, existing accessories stay pcs, and changing unit never converts existing stock. Pickup signature photo now opens the camera directly, preview/retake, and uploads with the pickup queue. Domestic check is now one step: scan the clerk card once, choose the PO, fill received/shortage/damaged per line (fabric per roll metres + lot), tap Confirm Check & Stock In — no going to Stock In and no rescanning; labels print there. PO lines must select warehouse goods; new goods can be added in Procurement or on the PDA. Confirming stock-in first shows the print page: how many labels, what each is, copies, tap Print Label, stick on, then Done. Please refresh once and check the version is 2026.12.28.12. Do not clear browser data or upload an old queue before refreshing.',
+        zh: '巴枪本单总确认 + 人员重扫 + 个人卡权限（2026.12.28.12）：入库、领料、退料先加入本单清单。每加一项，底部固定显示「继续扫下一项」和大按钮「确认入库 / 确认领料 / 确认退料」，不用滚动找完成。点总确认看整单汇总（可返回继续添加、可删一项），点「确认完成」才写库存/进待上传。退出功能页、切换功能、完成一单回主页后，人员和跟随文员清掉，下次重新扫个人卡；同一单连续扫不用重复扫。新功能第一步只显示扫个人卡，不显示上一个人的权限错误。仓储设置→个人码打印里，每个人旁有「权限」按钮，可调整入库、领料、退余布、退辅料、提货、盘点、国内查货、仓库查询、标签补打、审批、临时授权；只有有个人卡管理权限的人能改，保存立即生效，巴枪刷新拉取后扫卡按新权限，不用换卡。退料超限提示写清已领、已退、最多还能退、这次填了多少。辅料货品资料可选择单位（个/件 pcs、公斤 kg、克 g、米 m、盒 box、包 pack、卷 roll 或自定义），巴枪入库/领料/退料、查询、标签和册子码都显示该单位；已有辅料默认 pcs，改单位不自动换算已有库存。提货客户签字拍照点一下直接打开相机，拍完预览可重拍，确认提货随单进本机队列一键上传。国内查货改一步完成：扫一次文员卡→选采购单→逐行填实收/短缺/损坏（布料逐卷米数缸号）→点确认查货并入库，不用再去入库、不用重扫卡，标签当场打印。采购单每行必须选仓库货品，没有可当场新增货品。点确认入库先出打印页：显示打印几张、每张是什么、可选张数，点打印标签才打印，贴好完成入库。请刷新一次，确认版本是 2026.12.28.12。不要清浏览器数据，刷新前不要先上传旧队列。',
+      },
       {
         en: 'Final confirm buttons (2026.12.28.11): Stock In, Issue and Return now end with one clear summary page and a big Confirm Stock In / Confirm Issue / Confirm Return button. Nothing is saved to stock before you tap confirm. After confirming, the record is saved on this device and shows how many items are waiting to upload. Label printing happens after Confirm Stock In; reprinting never stocks in twice. Warehouse exception titles are now plain Chinese + English, with remaining quantity, this quantity and the scanned code shown for checking. Please refresh once and check the version is 2026.12.28.11.',
         zh: '最后确认按钮（2026.12.28.11）：入库、领料、退料最后都有汇总页和大按钮「确认入库 / 确认领料 / 确认退料」。没点确认前不写库存、不生成正式记录；点了确认才存到本机，并显示待上传几条。确认入库后才打印标签，重打不会重复入库。仓储异常标题改成人话中英文，并写清还剩多少、这次多少、扫的卷码/货号，方便核对。请刷新一次，确认版本是 2026.12.28.11。',
@@ -9483,7 +9487,7 @@ HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客�
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.11): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once and keep working; switch person from home or restart/back inside the task. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then tap Confirm Stock In, print and stick the label, then finish — nothing is stocked before Confirm Stock In, reprinting never stocks twice; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and tap Confirm Issue on the summary page; accessories by quantity also end with Confirm Issue; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, then tap Confirm Return on the summary page; no remnant also ends with Confirm Return. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.12): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once for one batch/task and keep scanning items without rescanning; leaving the function page, switching function, or finishing one batch and returning home clears the person and following clerk, so scan the card again next time. A new function first shows only Scan Personal Card, never the previous person permission error. Stock In / Issue / Return build one batch list: scan/fill each item and tap Add to Batch; the bottom fixed bar always shows Continue Scanning plus Confirm Stock In / Confirm Issue / Confirm Return. Tap the total confirm for the whole-batch summary (back to add more, remove an item), then Confirm Complete writes stock/pending upload. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), add to batch; after total Confirm Complete, labels print one by one, stick each and tap Done — reprinting never stocks twice. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type), add each roll/accessory to the batch, then bottom Confirm Issue and Confirm Complete; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, add to batch, then bottom Confirm Return and Confirm Complete; no remnant is also a batch item. Return-too-much messages show issued / returned / maximum returnable / entered numbers; no-order return does not use the order limit. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in Warehouse Settings > Personal Cards; each person has a Permissions button there (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants), only card managers can change them, saving applies immediately after the PDA refreshes with no new card; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -10522,7 +10526,10 @@ function goodsDictTranslate(text, from) {
 }
 const TRANSLATE_DAILY_LIMIT = 300;
 async function handleTranslateGoodsName(req, env, user) {
-  if (user.role !== 'admin' && !wh2Perm(user, 'catalogEdit') && !wh2Perm(user, 'catalogManage')) {
+  if (user.role !== 'admin' && !wh2Perm(user, 'catalogEdit') && !wh2Perm(user, 'catalogManage') &&
+      !hasPerm(user.permissions, 'procurement', 'create') &&
+      !hasPerm(user.permissions, 'procurement', 'edit') &&
+      !wh2Perm(user, 'pdaDevice')) {
     throw new HttpError(403, 'forbidden',
       'missing permission warehouse2.catalogEdit （货品资料）');
   }
@@ -10605,7 +10612,8 @@ const WH2_COLLECTIONS = {
   exceptions: 'wh2_exceptions',
 };
 const WH2_CARD_ROLES = ['inbound', 'issue', 'returnFabric', 'returnAccessory',
-  'pickup', 'count', 'domesticCheck'];
+  'pickup', 'count', 'domesticCheck', 'query', 'labelReprint', 'approve',
+  'tempGrant'];
 const WH2_OP_TYPES = new Set([
   'item_upsert', 'item_disable', 'item_merge',
   'roll_inbound_prepare', 'roll_inbound_confirm', 'roll_inbound_cancel',
@@ -10747,8 +10755,13 @@ function wh2DefaultCardPerms(userRow) {
   if (userRow.role === 'admin' || duty === '文员A') {
     perms.inbound = true; perms.pickup = true;
     perms.count = true; perms.domesticCheck = true;
+    perms.query = true; perms.labelReprint = true;
+    perms.approve = true; perms.tempGrant = true;
   } else if (duty === '文员B' || duty === '文员') {
     perms.pickup = true; perms.count = true; perms.domesticCheck = true;
+    perms.query = true;
+  } else if (duty === '老板') {
+    perms.query = true; perms.approve = true; perms.tempGrant = true;
   }
   // 老板 / 程序员 / 采购 / unknown: no card quantity role is inferred.
   // Issue/return is never inferred for any account; the cutting /
@@ -11144,6 +11157,21 @@ function wh2NetIssued(state, orderNo, itemId) {
     else if (m.type === 'return_roll' || m.type === 'accessory_return') net -= qty;
   }
   return wh2Round(net);
+}
+function wh2IssuedReturnStats(state, orderNo, itemId) {
+  let issued = 0;
+  let returned = 0;
+  const target = wh2ResolveItemId(state, itemId);
+  for (const m of state.movements.values()) {
+    if (!m.orderNo || String(m.orderNo).toLowerCase() !== String(orderNo).toLowerCase()) continue;
+    if (wh2ResolveItemId(state, m.itemId) !== target) continue;
+    const qty = Number(m.qty) || 0;
+    if (m.type === 'issue_roll' || m.type === 'accessory_issue') issued += qty;
+    else if (m.type === 'return_roll' || m.type === 'accessory_return') returned += qty;
+  }
+  issued = wh2Round(issued);
+  returned = wh2Round(returned);
+  return { issued, returned, remaining: wh2Round(Math.max(0, issued - returned)) };
 }
 function wh2PlannedForOrder(state, order, item) {
   let planned = 0;
@@ -11677,7 +11705,11 @@ function wh2ItemPhoto(input, existing) {
 }
 // ----- catalog operations -----
 async function wh2OpItemUpsert(ctx) {
-  if (!wh2Perm(ctx.user, 'catalogEdit') && !wh2Perm(ctx.user, 'catalogManage')) {
+  const canCatalog = wh2Perm(ctx.user, 'catalogEdit') || wh2Perm(ctx.user, 'catalogManage');
+  const canProcureCreate = !wh2Perm(ctx.user, 'pdaDevice') &&
+    (hasPerm(ctx.user.permissions, 'procurement', 'create') ||
+    hasPerm(ctx.user.permissions, 'procurement', 'edit'));
+  if (!canCatalog && !canProcureCreate && !wh2Perm(ctx.user, 'pdaDevice')) {
     throw wh2Forbidden('missing permission warehouse2.catalogEdit （货品资料）');
   }
   const p = ctx.payload;
@@ -11701,6 +11733,12 @@ async function wh2OpItemUpsert(ctx) {
     }
   }
   const existing = ctx.state.items.get(id);
+  if (!canCatalog && existing) {
+    throw wh2Forbidden('只能新增货品，不能改已有货品。Create-only: cannot edit existing goods.');
+  }
+  if (!canCatalog && !canProcureCreate) {
+    await wh2CardGate(ctx, null, ['domesticCheck', 'inbound']);
+  }
   if (existing && existing.kind !== kind) {
     const hasStock = [...ctx.state.rolls.values()].some((r) => r.itemId === id) ||
       [...ctx.state.movements.values()].some((m) => m.itemId === id);
@@ -11801,7 +11839,7 @@ async function wh2OpItemMerge(ctx) {
 // ----- fabric roll inbound (prepare -> label -> confirm) -----
 async function wh2OpRollInboundPrepare(ctx) {
   const item = wh2PayloadItem(ctx, 'fabric');
-  await wh2CardGate(ctx, 'inbound', 'inbound');
+  await wh2CardGate(ctx, 'inbound', (ctx.payload.poId || ctx.payload.po_id) ? ['inbound', 'domesticCheck'] : 'inbound');
   wh2AssertNotLocked(ctx.state, item.id);
   const p = ctx.payload;
   const metres = wh2Num(p.metres ?? p.qty ?? p.quantity);
@@ -11861,7 +11899,7 @@ async function wh2OpRollInboundPrepare(ctx) {
 async function wh2OpRollInboundConfirm(ctx) {
   const roll = wh2FindRoll(ctx);
   const item = ctx.state.items.get(wh2ResolveItemId(ctx.state, roll.itemId));
-  await wh2CardGate(ctx, 'inbound', 'inbound');
+  await wh2CardGate(ctx, 'inbound', (ctx.payload.poId || ctx.payload.po_id) ? ['inbound', 'domesticCheck'] : 'inbound');
   wh2AssertNotLocked(ctx.state, roll.itemId);
   if (roll.status !== 'pending_label') {
     throw wh2Conflict('roll_not_pending',
@@ -11889,7 +11927,7 @@ async function wh2OpRollInboundConfirm(ctx) {
 }
 async function wh2OpRollInboundCancel(ctx) {
   const roll = wh2FindRoll(ctx);
-  await wh2CardGate(ctx, 'inbound', 'inbound');
+  await wh2CardGate(ctx, 'inbound', (ctx.payload.poId || ctx.payload.po_id) ? ['inbound', 'domesticCheck'] : 'inbound');
   if (roll.status !== 'pending_label') {
     throw wh2Conflict('roll_not_pending',
       '只有待贴标的卷可以取消入库。Only a pending-label roll can cancel inbound.');
@@ -11908,7 +11946,7 @@ async function wh2OpRollInboundCancel(ctx) {
 // ----- accessories -----
 async function wh2OpAccessoryInbound(ctx) {
   const item = wh2PayloadItem(ctx, 'accessory');
-  await wh2CardGate(ctx, 'inbound', 'inbound');
+  await wh2CardGate(ctx, 'inbound', (ctx.payload.poId || ctx.payload.po_id) ? ['inbound', 'domesticCheck'] : 'inbound');
   wh2AssertNotLocked(ctx.state, item.id);
   const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
   if (!Number.isFinite(qty) || qty <= 0) {
@@ -11923,7 +11961,7 @@ async function wh2OpAccessoryInbound(ctx) {
   if (ref) wh2DomesticApplyStocked(ctx, ref, item, domesticQty);
   wh2Movement(ctx, {
     type: 'accessory_inbound', itemId: item.id,
-    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    qty, unit: item.unit || 'pcs',
     meta: { code: item.code, bagCode: `ZPTB-ACCBAG:${item.code}`,
       poId: ref ? ref.po.id : null, lineKey: ref ? ref.row.lineKey : null },
   });
@@ -11949,7 +11987,7 @@ async function wh2OpAccessoryIssue(ctx) {
   }
   wh2Movement(ctx, {
     type: 'accessory_issue', itemId: item.id, orderNo: order.orderNo,
-    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    qty, unit: item.unit || 'pcs',
     reason: wh2Str(ctx.payload.reason, 500) || null,
     meta: { code: item.code, ...flags,
       tempGrantId: ctx.tempGrant ? ctx.tempGrant.id : null },
@@ -11971,15 +12009,24 @@ async function wh2OpAccessoryReturn(ctx) {
     const order = wh2FindOrder(ctx.state, orderRef);
     if (!order) throw wh2Conflict('order_not_found', '找不到这个订单号。Order number not found.');
     orderNo = order.orderNo;
-    const net = wh2NetIssued(ctx.state, orderNo, item.id);
-    if (qty > net + 0.0005) {
-      throw wh2Conflict('return_exceeds_issued',
-        `退回数量超过这个订单已领未退的数量（${net}）。Return exceeds net issued for this order (${net}).`);
+    const stats = wh2IssuedReturnStats(ctx.state, orderNo, item.id);
+    if (qty > stats.remaining + 0.0005) {
+      const unit = item.unit || 'pcs';
+      const err = wh2Conflict('return_exceeds_issued',
+        `这个订单的${item.code}已领 ${stats.issued} ${unit}，已退 ${stats.returned} ${unit}，` +
+        `最多还能退 ${stats.remaining} ${unit}，你这次填了 ${qty} ${unit}，所以超过了。` +
+        `先领料并上传，或改小退回数量；没有订单就选无订单退料。` +
+        `This order issued ${stats.issued} ${unit}, returned ${stats.returned} ${unit}, ` +
+        `so at most ${stats.remaining} ${unit} can still be returned. You entered ${qty} ${unit}.`);
+      err.context = { orderNo, itemId: item.id, itemCode: item.code, unit,
+        issued: stats.issued, returned: stats.returned,
+        remaining: stats.remaining, entered: qty };
+      throw err;
     }
   }
   wh2Movement(ctx, {
     type: 'accessory_return', itemId: item.id, orderNo,
-    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    qty, unit: item.unit || 'pcs',
     reason: wh2Str(ctx.payload.reason, 500) || null,
     meta: { code: item.code },
   });
@@ -12052,9 +12099,14 @@ async function wh2OpReturnRoll(ctx) {
   }
   const issuedMetres = Number(roll.issuedMetres ?? roll.metres) || 0;
   if (metres > issuedMetres + 0.0005) {
-    throw wh2Conflict('return_exceeds_issued',
-      `退回米数超过领出米数（领出 ${issuedMetres} 米）。` +
-      `Returned metres exceed issued metres (${issuedMetres}).`);
+    const err = wh2Conflict('return_exceeds_issued',
+      `这一卷整卷领走了 ${issuedMetres} m，最多还能退 ${issuedMetres} m，` +
+      `你这次填了 ${metres} m，所以超过了。` +
+      `This roll was issued ${issuedMetres} m, so at most ${issuedMetres} m ` +
+      `can be returned. You entered ${metres} m.`);
+    err.context = { orderNo: roll.orderNo, rollCode: roll.code, unit: 'm',
+      issued: issuedMetres, returned: 0, remaining: issuedMetres, entered: metres };
+    throw err;
   }
   const orderNo = roll.orderNo;
   if (metres === 0) {
@@ -13108,7 +13160,9 @@ function wh2ApplyApproval(ctx, approval) {
   return approval;
 }
 async function wh2OpApprovalDecide(ctx) {
-  if (!wh2Perm(ctx.user, 'approve')) {
+  if (wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'approve')) {
+    await wh2CardGate(ctx, null, 'approve');
+  } else if (!wh2Perm(ctx.user, 'approve')) {
     throw wh2Forbidden('missing permission warehouse2.approve （仓储审批）');
   }
   const id = wh2Str(ctx.payload.approvalId || ctx.payload.id, 128);
@@ -13175,7 +13229,9 @@ async function wh2OpApprovalDecide(ctx) {
   return approval;
 }
 async function wh2OpTempGrantCreate(ctx) {
-  if (!wh2Perm(ctx.user, 'tempGrant')) {
+  if (wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'tempGrant')) {
+    await wh2CardGate(ctx, null, 'tempGrant');
+  } else if (!wh2Perm(ctx.user, 'tempGrant')) {
     throw wh2Forbidden('missing permission warehouse2.tempGrant （临时授权）');
   }
   const p = ctx.payload;
@@ -13213,7 +13269,9 @@ async function wh2OpTempGrantCreate(ctx) {
   return grant;
 }
 async function wh2OpTempGrantRevoke(ctx) {
-  if (!wh2Perm(ctx.user, 'tempGrant')) {
+  if (wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'tempGrant')) {
+    await wh2CardGate(ctx, null, 'tempGrant');
+  } else if (!wh2Perm(ctx.user, 'tempGrant')) {
     throw wh2Forbidden('missing permission warehouse2.tempGrant （临时授权）');
   }
   const id = wh2Str(ctx.payload.grantId || ctx.payload.id, 128);
@@ -13231,8 +13289,10 @@ async function wh2OpTempGrantRevoke(ctx) {
   return grant;
 }
 async function wh2OpLabelReprint(ctx) {
-  if (!wh2Perm(ctx.user, 'query') && !wh2Perm(ctx.user, 'records') &&
-      !wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'catalogEdit')) {
+  if (wh2Perm(ctx.user, 'pdaDevice')) {
+    await wh2CardGate(ctx, null, 'labelReprint');
+  } else if (!wh2Perm(ctx.user, 'query') && !wh2Perm(ctx.user, 'records') &&
+      !wh2Perm(ctx.user, 'catalogEdit')) {
     throw wh2Forbidden('missing permission warehouse2.query （仓储查询）');
   }
   const p = ctx.payload;
@@ -13272,7 +13332,9 @@ async function wh2OpLabelReprint(ctx) {
   return { ...wh2Clone(entity), labelCode: code, copies };
 }
 async function wh2OpExceptionResolve(ctx) {
-  if (!wh2Perm(ctx.user, 'approve')) {
+  if (wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'approve')) {
+    await wh2CardGate(ctx, null, 'approve');
+  } else if (!wh2Perm(ctx.user, 'approve')) {
     throw wh2Forbidden('missing permission warehouse2.approve （仓储审批）');
   }
   const id = wh2Str(ctx.payload.exceptionId || ctx.payload.id, 160);
@@ -13478,6 +13540,12 @@ async function handleWarehouseV2Sync(req, env, user) {
     const qty = p.qty != null ? p.qty : (p.metres != null ? p.metres :
       (p.returnedMetres != null ? p.returnedMetres : p.domesticQty));
     if (qty != null && Number.isFinite(Number(qty))) context.qty = Number(qty);
+    if (err.context && typeof err.context === 'object') {
+      for (const [k, v] of Object.entries(err.context)) {
+        if (typeof v === 'number' && Number.isFinite(v)) context[k] = v;
+        else put(k, v);
+      }
+    }
     const exception = {
       id: `exc-${op.client_id}`.slice(0, 160),
       client_id: op.client_id,
