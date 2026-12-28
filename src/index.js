@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.1';
+const ZPTB_VERSION = '2026.12.28.2';
 
 // ---------- small helpers ----------
 
@@ -1523,10 +1523,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.1',
+    version: 'hub-2026.12.28.2',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Warehouse PDA upload fix (2026.12.28.2): personal-card scans now upload correctly, the following clerk is required for issue/return, retryable upload failures stay on the PDA for another try, and count / substitution / non-order accessory flows were aligned with the server. Please refresh Warehouse once and check the version is 2026.12.28.2.',
+        zh: '仓储巴枪上传修复（2026.12.28.2）：个人卡扫码现在能正确上传，领料/退料必须填跟随文员，可重试的上传失败会保留在巴枪上再传，盘点、换布、非订单领辅料也已和服务器对齐。请在仓储里刷新一次，确认版本是 2026.12.28.2。',
+      },
       {
         en: 'Warehouse has been rebuilt (2026.12.28.1). Fabric is now tracked roll by roll: every roll gets its own label with its metres and lot number, and is issued whole to an order; leftover fabric comes back by scanning the same roll label and entering the remaining metres. Accessories are counted by quantity with one shared bag label per item. Finished goods go into the warehouse bag by bag (sizes inside each bag), and the customer pickup sheet has a pickup code: scan each bag, then the customer signs. Issuing and returning fabric needs the cutting / factory head personal card plus the clerk following to check; clerks cannot issue fabric with their account alone. Domestic goods are checked line by line against the purchase order and can arrive and be stocked in batches. Please tap Refresh / Pull in Warehouse once, and do not use the old warehouse pages to change quantities any more.',
         zh: '仓储系统已重做（2026.12.28.1）。布料按每一卷管理：每卷有自己的标签，写明米数和缸号，整卷领给订单；裁完剩下的布扫原卷标签、填剩余米数退回。辅料按数量管理，同一种辅料共用一个袋子标签。成品按每一袋入库（写清每袋各码多少件），客户提货单上有提货码：逐袋扫码后客户签字。领布、退布必须扫裁床/工厂负责人的个人卡，文员跟着核对；文员账号自己不能领布。国内货对着采购单逐行查货，可以分批到、分批入库。请在仓储里点一次「刷新拉取」，不要再用旧仓储页面改数量。',
@@ -1542,10 +1546,14 @@ const ANNOUNCEMENTS = {
     ],
   },
   learn: {
-    version: 'learn-2026-12-28-warehouse',
+    version: 'learn-2026.12.28.2',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Warehouse PDA upload fix (2026.12.28.2): scan the personal card, fill in the following clerk for issue/return, then tap Upload. If an upload can be retried it stays on the PDA. The Warehouse course and certificates are unchanged.',
+        zh: '仓储巴枪上传修复（2026.12.28.2）：先扫个人卡，领料/退料填跟随文员，再点一键上传；可重试的失败会保留在巴枪上。仓储课程和证书不变。',
+      },
       {
         en: 'The Warehouse course has been remade for the new warehouse system (2026.12.28.1): fabric roll by roll with its own label, one PDA with personal cards, label first then confirm, issuing whole rolls to an order, returning leftover fabric, pickup with signature, domestic check and counting, and offline upload. The quiz questions are updated too. If you already finished the Warehouse course, your certificate stays valid — you do not need to take it again unless your admin assigns it.',
         zh: '仓储课程已按新版仓储系统（2026.12.28.1）重做：布卷逐卷贴自己的标签、一台巴枪扫个人卡、先贴标再确认、整卷领给订单、退余布、提货签字、国内查货与盘点、离线上传。考试题也已更新。已经学完仓储课的，证书继续有效，不用重学，除非管理员重新派课。',
@@ -9424,7 +9432,7 @@ HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客�
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1): normal home has four entries — 仓库货物查询 Stock Query (one summary row per fabric/accessory, tap to see every roll with its unique code/metres/lot; issued rolls are not shown), 货品资料 Catalog (clerks create/edit fabric/accessory items with photo and low-stock threshold), 国内查货 Domestic Check (check China goods line by line against the purchase order, received/shortage/damaged; goods can arrive and be stocked in batches, stocked never exceeds received), 记录/审批 Records & Approvals (movements, count differences, bag voids, exceptions; approvers cannot approve their own requests). PDA 巴枪 home: 入库 Inbound / 领料 Issue / 退料 Return / 盘点查货 Count & Check as four big entries, 仓库货物查询 Stock Query and 今日记录 Today side by side below, 打印机设置 Printer Settings as a flat bar at the bottom. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (no inbound/issue/return/pickup) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, PDA upload fix 2026.12.28.2): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings (booklet codes, personal cards, temporary issue grants, low stock, label reprint, exceptions/approvals, domestic check/count and other operations for permitted accounts). PDA 巴枪 home has six cards — Stock In 入库 / Issue 领料 (return fabric/accessory are tabs inside Issue) / Pickup 提货 / Count / Check 盘点查货 (domestic check and stock count tabs) / Goods Lookup 仓库货物查询 / Today's Records 今日记录 — then Printer Settings as a flat bar and the version strip. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -11050,6 +11058,16 @@ function wh2AssertNotLocked(state, itemId) {
       'This item is being counted; inbound/issue/return/pickup is locked until the count finishes.');
   }
 }
+function wh2AssertFinishedNotLocked(state) {
+  for (const count of state.counts.values()) {
+    if (!['open', 'review', 'pending_approval'].includes(count.status)) continue;
+    if (count.finishedScope === true) {
+      throw wh2Conflict('count_locked',
+        '成品袋正在盘点，盘点完成前不能入库/提货。' +
+        'Finished bags are being counted; inbound/pickup is locked until the count finishes.');
+    }
+  }
+}
 
 // ----- dirty tracking / persistence with version guards -----
 function wh2MarkDirty(state, collection, entity) {
@@ -11271,7 +11289,8 @@ function wh2CheckIssueMatch(ctx, order, item, qty) {
   const info = wh2PlannedForOrder(ctx.state, order, item);
   const flags = {};
   const substitutionReason = wh2Str(
-    ctx.payload.substitutionReason || ctx.payload.substituteReason, 500);
+    ctx.payload.substitutionReason || ctx.payload.substituteReason ||
+    (ctx.payload.substitution === true ? ctx.payload.reason : ''), 500);
   const approval = wh2ApprovedApproval(
     ctx, ['substitution', 'over_issue', 'issue_exception'], order.orderNo, item.id);
   if (info.customerSupplied && !info.planned) {
@@ -11561,8 +11580,8 @@ async function wh2OpItemMerge(ctx) {
     code: p.sourceCode || p.fromCode,
   });
   const target = wh2FindItem(ctx.state, {
-    itemId: p.targetItemId || p.intoItemId || p.mergedInto,
-    code: p.targetCode || p.intoCode,
+    itemId: p.targetItemId || p.toItemId || p.intoItemId || p.mergedInto,
+    code: p.targetCode || p.toCode || p.intoCode,
   });
   if (!source || !target || source.id === target.id) {
     throw wh2Conflict('merge_invalid',
@@ -11987,13 +12006,24 @@ async function wh2OpBagInboundPrepare(ctx) {
   }
   const itemId = wh2Str(p.itemId, 128) || null;
   if (itemId) wh2AssertNotLocked(ctx.state, itemId);
+  wh2AssertFinishedNotLocked(ctx.state);
+  const bagNo = wh2Str(p.bagNo || p.bag_no, 64) || code;
+  for (const other of ctx.state.bags.values()) {
+    if (other.status !== 'void' &&
+        String(other.orderNo).toLowerCase() === String(order.orderNo).toLowerCase() &&
+        String(other.bagNo).toLowerCase() === String(bagNo).toLowerCase()) {
+      throw wh2Conflict('duplicate_bag_no',
+        `订单 ${order.orderNo} 已有袋号 ${bagNo}，请换一个袋号。` +
+        `Order ${order.orderNo} already has bag no. ${bagNo}; use another bag number.`);
+    }
+  }
   const bag = {
     id,
     code,
     orderNo: order.orderNo,
     customer: wh2Str(p.customer, 200) || order.customer,
     styleNo: wh2Str(p.styleNo || p.style_no, 64) || null,
-    bagNo: wh2Str(p.bagNo || p.bag_no, 64) || code,
+    bagNo,
     sizes,
     total,
     itemId,
@@ -12013,6 +12043,7 @@ async function wh2OpBagInboundConfirm(ctx) {
   const bag = wh2FindBag(ctx);
   await wh2CardGate(ctx, 'pickup', ['inbound', 'pickup']);
   if (bag.itemId) wh2AssertNotLocked(ctx.state, bag.itemId);
+  wh2AssertFinishedNotLocked(ctx.state);
   if (bag.status !== 'pending_label') {
     throw wh2Conflict('bag_not_pending',
       `这一袋状态是 ${bag.status}，不能确认入库。Bag is ${bag.status}; cannot confirm inbound.`);
@@ -12081,6 +12112,7 @@ function wh2ReserveBagForPickup(ctx, pickup, bag) {
       `This bag belongs to order ${bag.orderNo}, not ${pickup.orderNo}.`);
   }
   if (bag.itemId) wh2AssertNotLocked(ctx.state, bag.itemId);
+  wh2AssertFinishedNotLocked(ctx.state);
   if (bag.status === 'picked' || bag.status === 'void' ||
       bag.status === 'pending_label') {
     throw wh2Conflict('bag_not_pickable',
@@ -12164,8 +12196,17 @@ async function wh2OpPickupScan(ctx) {
     throw wh2Conflict('bag_already_scanned',
       '这一袋已经扫过了，不要重复扫。This bag was already scanned.');
   }
+  if (!pickup.bagIds.includes(bag.id)) {
+    if (String(bag.orderNo).toLowerCase() !== String(pickup.orderNo).toLowerCase()) {
+      throw wh2Conflict('bag_wrong_order',
+        `这一袋是订单 ${bag.orderNo} 的，不是 ${pickup.orderNo} 的。` +
+        `This bag belongs to order ${bag.orderNo}, not ${pickup.orderNo}.`);
+    }
+    throw wh2Conflict('bag_not_on_pickup',
+      `这一袋不在这张提货单上（订单 ${bag.orderNo} 袋号 ${bag.bagNo}），不要扫。` +
+      `This bag is not on this pickup sheet (order ${bag.orderNo}, bag ${bag.bagNo}).`);
+  }
   wh2ReserveBagForPickup(ctx, pickup, bag);
-  if (!pickup.bagIds.includes(bag.id)) pickup.bagIds.push(bag.id);
   pickup.scannedBagIds = [...(pickup.scannedBagIds || []), bag.id];
   pickup.status = 'scanned';
   bag.status = 'reserved';
@@ -12305,6 +12346,96 @@ function wh2FindCount(ctx) {
   if (!count) throw wh2Conflict('count_not_found', '找不到这张盘点单。Count sheet not found.');
   return count;
 }
+function wh2CountUpsertLine(count, line) {
+  count.lines = (count.lines || []).filter((l) => {
+    if (line.rollId) return l.rollId !== line.rollId;
+    if (line.bagId) return l.bagId !== line.bagId;
+    return !(l.itemId === line.itemId && !l.rollId && !l.bagId);
+  });
+  count.lines.push(line);
+}
+function wh2CountRollLine(ctx, count, roll, countedQty) {
+  const itemId = wh2ResolveItemId(ctx.state, roll.itemId);
+  if (!count.itemIds.includes(itemId)) {
+    throw wh2Conflict('count_item_out_of_scope',
+      '这一卷不在本次盘点范围内。This roll is outside the count scope.');
+  }
+  const counted = Number.isFinite(wh2Num(countedQty))
+    ? wh2Num(countedQty) : Number(roll.metres) || 0;
+  const line = {
+    itemId, rollId: roll.id, rollCode: roll.code,
+    found: true, countedQty: wh2Round(counted), unit: 'metre', at: ctx.at,
+  };
+  wh2CountUpsertLine(count, line);
+  return line;
+}
+function wh2CountBagLine(ctx, count, bag) {
+  count.finishedScope = true;
+  const line = {
+    itemId: bag.itemId || null, bagId: bag.id, bagCode: bag.code,
+    orderNo: bag.orderNo, bagNo: bag.bagNo,
+    found: true, countedQty: 1, unit: 'bag', at: ctx.at,
+  };
+  wh2CountUpsertLine(count, line);
+  return line;
+}
+function wh2CountAccessoryLine(ctx, count, item, countedQty) {
+  if (!count.itemIds.includes(item.id)) {
+    throw wh2Conflict('count_item_out_of_scope',
+      '这个货品不在本次盘点范围内。This item is outside the count scope.');
+  }
+  const counted = wh2Num(countedQty);
+  if (!Number.isFinite(counted) || counted < 0) {
+    throw new Wh2OpError('invalid_request',
+      '盘点数量要填0或大于0的数。Counted quantity must be 0 or more.');
+  }
+  const line = {
+    itemId: item.id, rollId: null, bagId: null,
+    found: true, countedQty: wh2Round(counted),
+    unit: item.unit, at: ctx.at,
+  };
+  wh2CountUpsertLine(count, line);
+  return line;
+}
+// The PDA sends grouped frontend lines (scannedRollCodes /
+// countedQty / scannedBagCodes) as a snapshot on scan/review/submit.
+// Ingest that snapshot into server lines so accessory counted
+// quantities and finished-bag scans are not lost on upload.
+function wh2IngestCountLines(ctx, count) {
+  const lines = ctx.payload.lines;
+  if (!Array.isArray(lines)) return;
+  count.frontendLines = wh2Clone(lines);
+  for (const ln of lines) {
+    if (!ln || typeof ln !== 'object') continue;
+    if (Array.isArray(ln.scannedRollCodes)) {
+      for (const code of ln.scannedRollCodes) {
+        const roll = [...ctx.state.rolls.values()].find((r) =>
+          String(r.code).toLowerCase() === String(code).toLowerCase());
+        if (roll) wh2CountRollLine(ctx, count, roll);
+      }
+    }
+    if (Array.isArray(ln.scannedBagCodes)) {
+      count.finishedScope = true;
+      for (const code of ln.scannedBagCodes) {
+        const bag = [...ctx.state.bags.values()].find((b) =>
+          String(b.code).toLowerCase() === String(code).toLowerCase());
+        if (bag) wh2CountBagLine(ctx, count, bag);
+      }
+    }
+    if (ln.kind === 'accessory' && ln.itemId &&
+        ln.countedQty !== '' && ln.countedQty !== null &&
+        ln.countedQty !== undefined) {
+      const item = ctx.state.items.get(wh2ResolveItemId(ctx.state, ln.itemId));
+      if (item) wh2CountAccessoryLine(ctx, count, item, ln.countedQty);
+    }
+    if (ln.rollId && ctx.state.rolls.has(ln.rollId) && ln.found !== false) {
+      wh2CountRollLine(ctx, count, ctx.state.rolls.get(ln.rollId), ln.countedQty);
+    }
+    if (ln.bagId && ctx.state.bags.has(ln.bagId) && ln.found !== false) {
+      wh2CountBagLine(ctx, count, ctx.state.bags.get(ln.bagId));
+    }
+  }
+}
 async function wh2OpCountStart(ctx) {
   await wh2ClerkGate(ctx, 'count', 'count');
   const p = ctx.payload;
@@ -12312,6 +12443,9 @@ async function wh2OpCountStart(ctx) {
   const scope = p.scope && typeof p.scope === 'object' ? p.scope : {};
   if (!itemIds.length && Array.isArray(scope.itemIds)) {
     itemIds = scope.itemIds.map((x) => wh2Str(x, 128)).filter(Boolean);
+  }
+  if (!itemIds.length && Array.isArray(p.lines)) {
+    itemIds = p.lines.map((l) => l && wh2Str(l.itemId, 128)).filter(Boolean);
   }
   const kind = p.kind || scope.kind;
   if (!itemIds.length && (kind === 'fabric' || kind === 'accessory')) {
@@ -12342,6 +12476,8 @@ async function wh2OpCountStart(ctx) {
     scope: { itemIds: resolved, kind: kind || null },
     itemIds: resolved,
     lines: [],
+    frontendLines: Array.isArray(p.lines) ? wh2Clone(p.lines) : [],
+    finishedScope: false,
     createdBy: ctx.user.id,
     createdByName: ctx.user.username,
     createdByPersonId: ctx.actorPerson ? ctx.actorPerson.id : null,
@@ -12349,6 +12485,7 @@ async function wh2OpCountStart(ctx) {
     status: 'open',
     createdAt: Date.now(),
   };
+  wh2IngestCountLines(ctx, count);
   wh2MarkDirty(ctx.state, 'counts', count);
   wh2Movement(ctx, {
     type: 'count_start', meta: { countId: id, itemIds: resolved },
@@ -12362,50 +12499,41 @@ async function wh2OpCountScan(ctx) {
     throw wh2Conflict('count_not_open',
       `盘点单状态是 ${count.status}，不能再扫。Count is ${count.status}; no more scanning.`);
   }
+  wh2IngestCountLines(ctx, count);
   const p = ctx.payload;
   let line = null;
-  if (p.rollId || p.rollCode) {
-    const roll = wh2FindRoll(ctx);
-    if (!count.itemIds.includes(wh2ResolveItemId(ctx.state, roll.itemId))) {
-      throw wh2Conflict('count_item_out_of_scope',
-        '这一卷不在本次盘点范围内。This roll is outside the count scope.');
-    }
-    const counted = Number.isFinite(wh2Num(p.metres ?? p.qty))
-      ? wh2Num(p.metres ?? p.qty) : Number(roll.metres) || 0;
-    line = {
-      itemId: wh2ResolveItemId(ctx.state, roll.itemId),
-      rollId: roll.id, rollCode: roll.code,
-      found: p.found !== false,
-      countedQty: wh2Round(counted),
-      unit: 'metre',
-      at: ctx.at,
-    };
-  } else {
+  const bareCode = wh2Str(p.code, 128);
+  const rollByCode = bareCode ? [...ctx.state.rolls.values()].find((r) =>
+    String(r.code).toLowerCase() ===
+      wh2BareCode(bareCode, 'ZPTB-ROLL').toLowerCase()) : null;
+  const bagByCode = bareCode ? [...ctx.state.bags.values()].find((b) =>
+    String(b.code).toLowerCase() ===
+      wh2BareCode(bareCode, 'ZPTB-FBAG').toLowerCase()) : null;
+  if (p.rollId || p.rollCode || rollByCode) {
+    const roll = rollByCode && !p.rollId && !p.rollCode ? rollByCode : wh2FindRoll(ctx);
+    line = wh2CountRollLine(ctx, count, roll, p.metres ?? p.qty);
+    if (p.found === false) line.found = false;
+  } else if (p.bagId || p.bagCode || bagByCode) {
+    const bag = bagByCode && !p.bagId && !p.bagCode ? bagByCode : wh2FindBag(ctx);
+    line = wh2CountBagLine(ctx, count, bag);
+  } else if (p.itemId || p.itemCode || p.countedQty !== undefined) {
     const item = wh2PayloadItem(ctx, null);
-    if (!count.itemIds.includes(item.id)) {
-      throw wh2Conflict('count_item_out_of_scope',
-        '这个货品不在本次盘点范围内。This item is outside the count scope.');
-    }
-    const counted = wh2Num(p.countedQty ?? p.qty ?? p.quantity);
-    if (!Number.isFinite(counted) || counted < 0) {
-      throw new Wh2OpError('invalid_request',
-        '盘点数量要填0或大于0的数。Counted quantity must be 0 or more.');
-    }
-    line = {
-      itemId: item.id, rollId: null,
-      found: true, countedQty: wh2Round(counted),
-      unit: wh2Str(p.unit, 20) || item.unit, at: ctx.at,
-    };
+    line = wh2CountAccessoryLine(ctx, count, item,
+      p.countedQty ?? p.qty ?? p.quantity);
+  } else if (Array.isArray(p.lines)) {
+    // Snapshot-only save (accessory counted qty typed on the PDA).
+    line = (count.lines || [])[(count.lines || []).length - 1] || null;
+  } else {
+    throw new Wh2OpError('invalid_request',
+      '盘点扫码要带布卷/成品袋/货品。Count scan needs a roll, bag or item.');
   }
-  count.lines = (count.lines || []).filter((l) =>
-    line.rollId ? l.rollId !== line.rollId
-      : !(l.itemId === line.itemId && !l.rollId));
-  count.lines.push(line);
   wh2MarkDirty(ctx.state, 'counts', count);
   wh2Movement(ctx, {
-    type: 'count_scan', itemId: line.itemId, rollId: line.rollId,
-    qty: line.countedQty, unit: line.unit,
-    meta: { countId: count.id, found: line.found },
+    type: 'count_scan', itemId: line ? line.itemId : null,
+    rollId: line ? line.rollId || null : null,
+    bagId: line ? line.bagId || null : null,
+    qty: line ? line.countedQty : null, unit: line ? line.unit : null,
+    meta: { countId: count.id, found: line ? line.found : null },
   });
   return count;
 }
@@ -12413,6 +12541,7 @@ function wh2CountReviewLines(ctx, count) {
   const accStock = wh2AccessoryStock(ctx.state);
   const lines = [];
   const scannedRollIds = new Set();
+  const scannedBagIds = new Set();
   for (const line of count.lines || []) {
     if (line.rollId) {
       scannedRollIds.add(line.rollId);
@@ -12424,6 +12553,15 @@ function wh2CountReviewLines(ctx, count) {
         ...line, systemQty: wh2Round(systemQty),
         countedQty: wh2Round(countedQty),
         diff: wh2Round(countedQty - systemQty),
+      });
+    } else if (line.bagId) {
+      scannedBagIds.add(line.bagId);
+      const bag = ctx.state.bags.get(line.bagId);
+      const systemQty = bag && ['in_stock', 'reserved'].includes(bag.status) ? 1 : 0;
+      const countedQty = line.found === false ? 0 : 1;
+      lines.push({
+        ...line, systemQty, countedQty,
+        diff: countedQty - systemQty, unit: 'bag',
       });
     } else {
       const item = ctx.state.items.get(line.itemId);
@@ -12445,17 +12583,32 @@ function wh2CountReviewLines(ctx, count) {
     const itemId = wh2ResolveItemId(ctx.state, roll.itemId);
     if (!count.itemIds.includes(itemId)) continue;
     if (scannedRollIds.has(roll.id)) continue;
-    // Only auto-flag missing rolls when the count scanned rolls at
-    // all for that item; a pure quantity count stays quantity-based.
     const scannedForItem = (count.lines || []).some((l) =>
       l.rollId && l.itemId === itemId);
-    if (!scannedForItem) continue;
+    const frontendLine = (count.frontendLines || []).find((l) =>
+      l && l.kind === 'fabric' &&
+      wh2ResolveItemId(ctx.state, l.itemId) === itemId);
+    if (!scannedForItem && !frontendLine) continue;
     lines.push({
       itemId, rollId: roll.id, rollCode: roll.code, found: false,
       countedQty: 0, systemQty: wh2Round(Number(roll.metres) || 0),
       diff: wh2Round(-(Number(roll.metres) || 0)), unit: 'metre',
       missing: true,
     });
+  }
+  // Finished bags: once a finished-bag count starts, in-stock bags
+  // nobody scanned are missing.
+  if (count.finishedScope === true) {
+    for (const bag of ctx.state.bags.values()) {
+      if (bag.status !== 'in_stock') continue;
+      if (scannedBagIds.has(bag.id)) continue;
+      lines.push({
+        itemId: bag.itemId || null, bagId: bag.id, bagCode: bag.code,
+        orderNo: bag.orderNo, bagNo: bag.bagNo, found: false,
+        countedQty: 0, systemQty: 1, diff: -1, unit: 'bag',
+        missing: true,
+      });
+    }
   }
   return lines;
 }
@@ -12466,6 +12619,7 @@ async function wh2OpCountReview(ctx) {
     if (!['open', 'review'].includes(count.status)) {
       throw wh2Conflict('count_not_open', '这张盘点单不能取消。This count cannot be cancelled.');
     }
+    wh2IngestCountLines(ctx, count);
     count.status = 'cancelled';
     wh2MarkDirty(ctx.state, 'counts', count);
     wh2Movement(ctx, { type: 'count_cancel', meta: { countId: count.id } });
@@ -12475,14 +12629,16 @@ async function wh2OpCountReview(ctx) {
     throw wh2Conflict('count_not_open',
       `盘点单状态是 ${count.status}，不能复核。Count is ${count.status}; it cannot be reviewed.`);
   }
-  count.lines = wh2CountReviewLines(ctx, count);
+  wh2IngestCountLines(ctx, count);
+  count.reviewLines = wh2CountReviewLines(ctx, count);
+  count.lines = count.reviewLines;
   count.reviewer = ctx.user.username;
   count.status = 'review';
   wh2MarkDirty(ctx.state, 'counts', count);
   wh2Movement(ctx, {
     type: 'count_review',
     meta: { countId: count.id,
-      differences: count.lines.filter((l) => l.diff !== 0).length },
+      differences: count.reviewLines.filter((l) => l.diff !== 0).length },
   });
   return count;
 }
@@ -12502,8 +12658,10 @@ async function wh2OpCountSubmit(ctx) {
     throw wh2Conflict('count_not_open',
       `盘点单状态是 ${count.status}，不能提交。Count is ${count.status}; it cannot be submitted.`);
   }
-  count.lines = wh2CountReviewLines(ctx, count);
-  const differences = count.lines.filter((l) => l.diff !== 0);
+  wh2IngestCountLines(ctx, count);
+  count.reviewLines = wh2CountReviewLines(ctx, count);
+  count.lines = count.reviewLines;
+  const differences = count.reviewLines.filter((l) => l.diff !== 0);
   if (!differences.length) {
     count.status = 'done';
     count.finishedAt = Date.now();
@@ -12572,10 +12730,16 @@ async function wh2OpDomesticCheck(ctx) {
   }
   check.orderedQty = ref.row.orderedQty;
   check.unit = ref.row.unit || check.unit;
-  check.status = wh2Str(p.status, 32) ||
-    (check.stockedQty > 0 && check.stockedQty >= check.receivedQty - 0.0005 &&
-     check.receivedQty > 0 ? 'complete'
-      : check.receivedQty > 0 ? 'checked' : 'pending');
+  const rawStatus = wh2Str(p.status, 32);
+  check.status = (check.stockedQty > 0 &&
+      check.stockedQty >= check.receivedQty - 0.0005 && check.receivedQty > 0)
+    ? 'complete'
+    : check.receivedQty > 0
+      ? (check.stockedQty > 0 ? 'partial' : 'checked')
+      : (rawStatus === 'pending' ? 'pending' : 'pending');
+  if (Number.isFinite(wh2Num(p.shortage))) {
+    check.shortage = Math.max(0, wh2Round(check.shortage || 0));
+  }
   check.checkedBy = ctx.actorPerson ? ctx.actorPerson.name : ctx.user.username;
   check.checkedAt = ctx.at;
   wh2MarkDirty(ctx.state, 'purchaseChecks', check);
@@ -12601,6 +12765,14 @@ async function wh2OpApprovalRequest(ctx) {
   }
   const kind = wh2Str(ctx.payload.kind, 64);
   if (!kind) throw new Wh2OpError('invalid_request', '审批类型不能为空。Approval kind is required.');
+  if (kind === 'count_diff') {
+    const countId = wh2Str(ctx.payload.countId ||
+      (ctx.payload.payload && ctx.payload.payload.countId), 128);
+    const existing = [...ctx.state.approvals.values()].find((a) =>
+      a.status === 'pending' && a.kind === 'count_adjust' &&
+      a.payload && a.payload.countId === countId);
+    if (existing) return existing;
+  }
   const approval = wh2CreateApproval(ctx, kind,
     ctx.payload.payload && typeof ctx.payload.payload === 'object'
       ? ctx.payload.payload : ctx.payload,
@@ -12640,10 +12812,10 @@ function wh2ApplyApproval(ctx, approval) {
     ctx.stockChanged = true;
     return bag;
   }
-  if (approval.kind === 'count_adjust') {
+  if (approval.kind === 'count_adjust' || approval.kind === 'count_diff') {
     const count = ctx.state.counts.get(ap.countId);
     if (!count) throw wh2Conflict('count_not_found', '找不到这张盘点单。Count sheet not found.');
-    for (const line of count.lines || []) {
+    for (const line of count.reviewLines || count.lines || []) {
       if (!line.diff) continue;
       if (line.rollId) {
         const roll = ctx.state.rolls.get(line.rollId);
@@ -12665,6 +12837,26 @@ function wh2ApplyApproval(ctx, approval) {
           meta: { kind: 'fabric', countId: count.id, approvalId: approval.id,
             systemQty: line.systemQty, countedQty: line.countedQty },
         });
+      } else if (line.bagId) {
+        const bag = ctx.state.bags.get(line.bagId);
+        if (bag) {
+          if (line.found === false || line.countedQty === 0) {
+            if (bag.status === 'in_stock') {
+              bag.status = 'void';
+              bag.voidReason = 'count missing';
+            }
+          } else if (['void', 'picked'].includes(bag.status)) {
+            bag.status = 'in_stock';
+            bag.pickupId = null;
+          }
+          wh2MarkDirty(ctx.state, 'bags', bag);
+          wh2Movement(ctx, {
+            type: 'count_adjust', itemId: line.itemId, bagId: bag.id,
+            orderNo: bag.orderNo, qty: line.diff, unit: 'bag',
+            meta: { kind: 'finished', countId: count.id, approvalId: approval.id,
+              systemQty: line.systemQty, countedQty: line.countedQty },
+          });
+        }
       } else {
         const item = ctx.state.items.get(line.itemId);
         wh2Movement(ctx, {
@@ -12695,7 +12887,7 @@ function wh2ApplyApproval(ctx, approval) {
     if (roll.status !== 'closed') {
       throw wh2Conflict('roll_not_closed', '这一卷已不是关闭状态。Roll is no longer closed.');
     }
-    const metres = wh2Round(Number(ap.metres) || 0);
+    const metres = wh2Round(Number(ap.metres ?? ap.returnedMetres) || 0);
     roll.status = metres > 0 ? 'in_stock' : 'closed';
     roll.metres = metres;
     roll.returnedMetres = metres;
@@ -12762,7 +12954,7 @@ async function wh2OpApprovalDecide(ctx) {
   }
   let entity = approval;
   if (approve) entity = wh2ApplyApproval(ctx, approval);
-  else if (approval.kind === 'count_adjust') {
+  else if (approval.kind === 'count_adjust' || approval.kind === 'count_diff') {
     const count = ctx.state.counts.get((approval.payload || {}).countId);
     if (count && count.status === 'pending_approval') {
       count.status = 'cancelled';
