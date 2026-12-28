@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.17';
+const ZPTB_VERSION = '2026.12.28.18';
 
 // ---------- small helpers ----------
 
@@ -242,6 +242,9 @@ function defaultPermissions(role) {
       attendance: { view: true, edit: true, history: true, import: true, manage: true },
       // v45 QC 质检登记: view/register/records/import/manage.
       qc: { view: true, register: true, records: true, import: true, manage: true },
+      // v48 data import (Settings -> Data Import): whole-table Excel
+      // imports by IT. Admins hold it by default.
+      data_import: { import: true },
       ai: { chat: true },
       // v22 approval permissions: five approval types, per person.
       // v33 adds factory_edit / factory_delete /
@@ -289,6 +292,11 @@ function defaultPermissions(role) {
     // v45 QC: opt-in; duty derivation in parsePermissions covers
     // accounts stored before the qc key existed.
     qc: { view: false, register: false, records: false, import: false, manage: false },
+    // v48 data import: opt-in; duty/username derivation in
+    // parsePermissions covers accounts stored before this key
+    // existed (programmer IT / Zhoucaisen / boss / Clerk A on,
+    // clerks off).
+    data_import: { import: false },
     // v20 AI assistant: opt-in; duty derivation in parsePermissions
     // (老板/文员A) covers accounts stored before the ai key existed.
     ai: { chat: false },
@@ -356,6 +364,17 @@ const QC_DUTY_PRESETS = {
   '老板': { view: true, register: true, records: true, import: true, manage: true },
 };
 
+// v48 data-import default, applied ONLY when stored permissions
+// have no data_import key at all: the programmer (IT) imports the
+// whole production/attendance tables directly, so 程序员 and the
+// Zhoucaisen account default on; boss / Clerk A keep the import
+// right they already had via qc/attendance; clerks （文员/文员B)
+// and everyone else default off. An explicitly stored boolean
+// always wins, so an admin can turn it off per person in the hub.
+function dataImportDefault(duty, username) {
+  return duty === '程序员' || duty === '老板' || duty === '文员A' ||
+    String(username || '').trim().toLowerCase() === 'zhoucaisen';
+}
 function normalizePermissions(role, input, base = defaultPermissions(role)) {
   const out = JSON.parse(JSON.stringify(base));
   if (input && typeof input === 'object' && !Array.isArray(input)) {
@@ -386,6 +405,18 @@ function completePermissions(role, input) {
 }
 function hasPerm(perms, section, key) {
   return !!(perms && perms[section] && perms[section][key] === true);
+}
+// v48 data import right (per-person switch; see dataImportDefault).
+function hasDataImport(user) {
+  return hasPerm(user && user.permissions, 'data_import', 'import');
+}
+function requireDataImport(user) {
+  if (!hasDataImport(user)) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission data_import.import (Settings -> ' +
+      'Account Management -> Data Import) 没有数据导入权限' +
+      '（设置→账号管理→数据导入开关）');
+  }
 }
 // Permission-save payloads: when a learn section is supplied, its
 // known switches must be booleans. normalizePermissions would
@@ -556,6 +587,7 @@ function parsePermissions(raw, role, duty = '', username = '') {
     if (attPreset) blank.attendance = { ...attPreset };
     const qcPreset = QC_DUTY_PRESETS[duty];
     if (qcPreset) blank.qc = { ...qcPreset };
+    blank.data_import = { import: dataImportDefault(duty, username) };
     return blank;
   }
   // Stored staff permissions are authoritative: missing keys are
@@ -609,6 +641,9 @@ function parsePermissions(raw, role, duty = '', username = '') {
   if (!('qc' in parsed)) {
     const preset = QC_DUTY_PRESETS[duty];
     if (preset) out.qc = { ...preset };
+  }
+  if (!('data_import' in parsed)) {
+    out.data_import = { import: dataImportDefault(duty, username) };
   }
   // v20 AI assistant: accounts stored before the ai key existed get
   // chat access only for 老板/文员A (admins handled above); everyone
@@ -1059,6 +1094,51 @@ async function ensureAuxTables(db) {
       imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
       PRIMARY KEY (source, source_id))`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_proc_bundle ON production_processes(goods_id, bundling)'),
+    // v48 data import (2026.12.28.18): the rest of the IT whole-table
+    // exports land here — goods （款式）, goods_size （尺码数量） and
+    // goods_check_log （查货） — plus one log row per import batch for
+    // the result history and the noon/evening reminder. Only useful
+    // fields are kept: customer names, unit prices, hwinfo and
+    // worker cards/names are dropped at import and never stored.
+    // goods_cutparts -> qc_bundles, goods_processes/cooperate ->
+    // production_processes, Deli matrix -> attendance tables.
+    db.prepare(`CREATE TABLE IF NOT EXISTS production_goods (
+      goods_id INTEGER PRIMARY KEY,
+      goods_no TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
+      date TEXT NOT NULL DEFAULT '', delivery_time TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '', size TEXT NOT NULL DEFAULT '',
+      processes_count INTEGER, normal_processes INTEGER, parts INTEGER,
+      bundlings INTEGER, quantity INTEGER,
+      instock TEXT NOT NULL DEFAULT '',
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_goods_no ON production_goods(goods_no)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS production_goods_sizes (
+      size_id INTEGER PRIMARY KEY, goods_id INTEGER,
+      date TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT '',
+      bed_no TEXT NOT NULL DEFAULT '', sizes TEXT NOT NULL DEFAULT '{}',
+      total INTEGER, sort_id INTEGER,
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_sizes_goods ON production_goods_sizes(goods_id)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS production_check_log (
+      check_id INTEGER PRIMARY KEY, goods_id INTEGER,
+      goods_no TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+      status_id INTEGER, cutpart_id INTEGER,
+      feipiao TEXT NOT NULL DEFAULT '', bundling INTEGER,
+      quantity INTEGER, check_quantity INTEGER, check_qualified INTEGER,
+      check_code TEXT NOT NULL DEFAULT '', check_time TEXT,
+      qualified TEXT NOT NULL DEFAULT '',
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_check_goods ON production_check_log(goods_id, bundling)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_check_cutpart ON production_check_log(cutpart_id)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS data_imports (
+      id TEXT PRIMARY KEY, table_type TEXT NOT NULL,
+      filename TEXT NOT NULL DEFAULT '',
+      rows INTEGER NOT NULL DEFAULT 0, inserted INTEGER NOT NULL DEFAULT 0,
+      updated INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_data_imports_created ON data_imports(created_at DESC)'),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -1714,10 +1794,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.17',
+    version: 'hub-2026.12.28.18',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Data Import is live (2026.12.28.18): Workbench Settings now has Data Import for IT. Export the whole table from the old system and import the Excel file as-is — the system recognises goods, goods_cutparts, goods_processes, goods_cooperate, goods_size, goods_check_log and the Deli attendance matrix by itself, keeps only the useful fields (customer names, unit prices, hwinfo and worker cards are ignored and never stored), and merges incrementally without duplicates. The result shows the table type, rows, new, updated and skipped counts. Please import twice a day, before lunch and before finishing work; a reminder shows once before each. Importing needs the per-person Data Import switch (Settings -> Account Management): clerks default off, the programmer (IT) defaults on. Please refresh once and check the version is 2026.12.28.18.',
+        zh: '数据导入上线（2026.12.28.18）：工作台「设置」里新增 Data Import 数据导入，给 IT 用。从旧系统把整张表导出 Excel 直接导入即可——系统会自动识别 goods、goods_cutparts、goods_processes、goods_cooperate、goods_size、goods_check_log 和得力考勤矩阵，只取有用字段（客户名、单价、hwinfo、工人卡自动忽略、不会存进系统），增量合并、不重复。导入结果会显示表类型、行数、新增、更新、跳过。请每天中午下班前和晚上下班前各导入一次，每次之前会有一次提示。导入需要逐人开关「数据导入」（设置→账号管理）：文员默认关，程序员（IT）默认开。请刷新一次，确认版本是 2026.12.28.18。',
+      },
       {
         en: 'Factory overview TV now connects directly to ZPTB (2026.12.28.17): attendance, quality, orders, warehouse and FSA figures on the TV come from this ZPTB system only, not the old factory server. Quality shows Completion on the TV only (bundles where every process has an end time OR a QC defect registration exists (either one counts), divided by the total distinct bundles in the cutpart table; sample imports are marked as sample), the factory pass rate and each group pass rate. Where there is no data yet the TV shows -- instead of a made-up figure. Please refresh once and check the version is 2026.12.28.17.',
         zh: '工厂总览电视直连 ZPTB（2026.12.28.17）：电视上的考勤、质检、订单、仓储和 FSA 数字只来自本 ZPTB 系统，不再用旧工厂服务器。电视质检显示 Completion 完成率（只在电视显示：所有工序都有结束时间、或已有质检登记不合格数（任一即算完成）的扎数 / 裁片表 distinct 总扎数；样本导入会标明样本口径）、全厂合格率和各组合格率。还没有数据的地方电视显示 --，不显示编造数字。请刷新一次，确认版本是 2026.12.28.17。',
@@ -2318,6 +2402,11 @@ const BACKUP_TABLES = [
   // v47 production processes (TV Completion; import basis flag
   // rides in settings).
   ['production_processes', 'SELECT * FROM production_processes', false],
+  // v48 data import tables + import batch log.
+  ['production_goods', 'SELECT * FROM production_goods', false],
+  ['production_goods_sizes', 'SELECT * FROM production_goods_sizes', false],
+  ['production_check_log', 'SELECT * FROM production_check_log', false],
+  ['data_imports', 'SELECT * FROM data_imports', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -10927,10 +11016,18 @@ function attEmpNoList(value) {
 async function handleAttImport(req, env, user) {
   // Importing clock punches is management work: clerks register and
   // view only. Duty-gated like settings/export, so a ticked import
-  // switch on a clerk account still gets 403.
-  requireAttManage(user);
-  requireAtt(user, 'import');
+  // switch on a clerk account still gets 403. The v48 Data Import
+  // switch is the one exception: IT imports the Deli matrix
+  // directly without being attendance management.
+  if (!hasDataImport(user)) {
+    requireAttManage(user);
+    requireAtt(user, 'import');
+  }
   const body = await readJson(req);
+  const out = await attImportCore(env, user, body);
+  return json(out.data, out.status, req);
+}
+async function attImportCore(env, user, body) {
   const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(clientId)) {
     throw new HttpError(400, 'invalid_request', 'client_id is required (8-80 chars)');
@@ -10941,7 +11038,7 @@ async function handleAttImport(req, env, user) {
   const rosterEmpNos = attEmpNoList(body.roster_emp_nos);
   const zeroPunchEmpNos = attEmpNoList(body.zero_punch_emp_nos) || [];
   if (prev) {
-    return json({
+    return { status: 200, data: {
       duplicate: true, inserted: prev.inserted, duplicates: prev.duplicates,
       unmatched: JSON.parse(prev.unmatched || '[]'),
       dates: JSON.parse(prev.dates || '[]'),
@@ -10949,7 +11046,7 @@ async function handleAttImport(req, env, user) {
         rosterEmpNos && rosterEmpNos.length ? rosterEmpNos
           : attEmpNoList(JSON.parse(prev.roster || '[]')),
         zeroPunchEmpNos),
-    }, 200, req);
+    } };
   }
   const rows = Array.isArray(body.rows) ? body.rows : null;
   if (!rows || !rows.length || rows.length > 60000) {
@@ -10995,13 +11092,13 @@ async function handleAttImport(req, env, user) {
     tableName: 'attendance_imports', rowId: clientId,
     detail: `${filename} rows=${rows.length} inserted=${result.inserted} duplicates=${result.duplicates} unmatched=${result.unmatched.length}`,
   });
-  return json({
+  return { status: 201, data: {
     inserted: result.inserted, duplicates: result.duplicates,
     unmatched: result.unmatched.slice(0, 200),
     unmatched_count: result.unmatched.length,
     dates: result.dates, roster_check: rosterCheck,
     summary: await attTodaySummary(env.DB, attToday()),
-  }, 201, req);
+  } };
 }
 // GET /api/attendance/settings — config for viewers; API-key state
 // only for management.
@@ -12203,7 +12300,8 @@ async function handleQcDeleteRecord(req, env, user, id) {
 // least one array required; re-importing a process row with its
 // end time filled updates it in place.
 async function handleQcImport(req, env, user) {
-  if (!qcPerm(user, 'import') && !qcPerm(user, 'manage')) {
+  if (!qcPerm(user, 'import') && !qcPerm(user, 'manage') &&
+      !hasDataImport(user)) {
     throw new HttpError(403, 'forbidden',
       'missing permission qc.import');
   }
@@ -12602,6 +12700,502 @@ async function handleQcTvSummary(req, env, user) {
   return json({ qc: await qcTvSummary(env.DB) }, 200, req);
 }
 
+// ---------- data import 数据导入 (v48, 2026.12.28.18) ----------
+// Settings -> Data Import: IT exports a WHOLE table from the old
+// production system (or the Deli clock) and imports the Excel file
+// as-is. The hub reads the sheet and sends raw rows; the server
+// recognises the table type from the header names, keeps only the
+// useful fields (whitelist below — customer names, unit prices,
+// hwinfo and worker cards/names are ignored and never stored, not
+// rejected: IT must not have to trim columns first), and merges
+// incrementally by primary key: a row that is already there
+// unchanged counts as skipped, a changed row updates in place, a
+// new row inserts. Re-importing the same file therefore changes
+// nothing. Result: table type + rows / inserted / updated /
+// skipped. One data_imports log row per batch feeds the recent
+// list and the noon / evening reminder (import before lunch and
+// before finishing; the hub prompts once before each).
+//
+//   goods            -> production_goods
+//   goods_cutparts   -> qc_bundles (same store as QC import)
+//   goods_processes  -> production_processes source='processes'
+//   goods_cooperate  -> production_processes source='cooperate'
+//   goods_size       -> production_goods_sizes
+//   goods_check_log  -> production_check_log
+//   Deli matrix      -> attendance punches (attImportCore; the hub
+//                       parses the matrix into punch rows first)
+//
+// Rights: the per-person data_import.import switch only
+// (requireDataImport, server-enforced). Clerks default off, the
+// programmer (IT) / Zhoucaisen default on — see dataImportDefault.
+
+const DATA_IMPORT_TYPES = {
+  goods: { label_en: 'Goods (goods)', label_zh: '款式表 goods' },
+  goods_cutparts: {
+    label_en: 'Cutparts (goods_cutparts)',
+    label_zh: '裁片表 goods_cutparts',
+  },
+  goods_processes: {
+    label_en: 'Processes (goods_processes)',
+    label_zh: '领取工序表 goods_processes',
+  },
+  goods_cooperate: {
+    label_en: 'Cooperate (goods_cooperate)',
+    label_zh: '工序合作表 goods_cooperate',
+  },
+  goods_size: {
+    label_en: 'Sizes (goods_size)', label_zh: '尺码数量表 goods_size',
+  },
+  goods_check_log: {
+    label_en: 'Check Log (goods_check_log)',
+    label_zh: '查货表 goods_check_log',
+  },
+  attendance_matrix: {
+    label_en: 'Attendance Matrix (Deli clock)',
+    label_zh: '得力考勤矩阵',
+  },
+};
+// Recognise the table from its header names (lowercased). Order
+// matters: the more specific signatures first. Returns null when
+// nothing matches — the caller then asks IT to check the file
+// instead of guessing.
+function dataImportDetect(headers) {
+  const h = new Set((headers || []).map((x) =>
+    String(x || '').trim().toLowerCase()));
+  const has = (...keys) => keys.every((k) => h.has(k));
+  const any = (...keys) => keys.some((k) => h.has(k));
+  if (has('check_quantity') || has('check_qualified') ||
+      has('feipiao') || has('check_code')) return 'goods_check_log';
+  if (has('processes_id') && has('processes_code')) {
+    return 'goods_cooperate';
+  }
+  if (has('processes_code') && has('processes_sort')) {
+    return 'goods_processes';
+  }
+  if (any('bh0', 'bh1') || (has('xxs') && any('xl2', 'xl3')) ||
+      (has('sortid') && has('total') && has('bed_no'))) {
+    return 'goods_size';
+  }
+  if (has('part_code') && has('bundling') &&
+      any('part_sort', 'size_display', 'scheduled', 'part')) {
+    return 'goods_cutparts';
+  }
+  if (has('no') && has('name') &&
+      any('bundlings', 'normalprocesses', 'instock', 'customer')) {
+    return 'goods';
+  }
+  if (any('emp_no', 'employee_no') && has('date') &&
+      any('time', 'in_time', 'out_time')) return 'attendance_matrix';
+  return null;
+}
+function diInt(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') {
+    return Number.isInteger(v) ? v : Math.round(v);
+  }
+  const t = String(v).trim();
+  if (/^-?\d+$/.test(t)) return Number(t);
+  if (/^-?\d+\.0+$/.test(t)) return Math.round(Number(t));
+  return null;
+}
+function diStr(v, max = 200) {
+  if (v === null || v === undefined) return '';
+  return String(v).trim().slice(0, max);
+}
+function diTime(v) {
+  const t = diStr(v, 40);
+  if (!t || t === '0' || /^0000-00-00/.test(t)) return null;
+  return t;
+}
+// Whitelist mappers: raw row -> {key, fields} or null (skipped).
+// Anything not listed here (customer, price, hwinfo, worker_card,
+// worker_name, creator, remark, ...) is dropped on the floor.
+const DI_SIZE_KEYS = ['XXS', 'XS', 'S', 'M', 'L', 'XL', 'XL2', 'XL3',
+  'XL4', 'XL5', 'XL6', 'XL7', 'XL8'];
+const DATA_IMPORT_MAPPERS = {
+  goods: {
+    table: 'production_goods', pk: ['goods_id'],
+    map(r) {
+      const id = diInt(r.id ?? r.goods_id);
+      if (!id || id <= 0) return null;
+      return { key: String(id), fields: {
+        goods_id: id,
+        goods_no: diStr(r.no ?? r.goods_no, 60),
+        name: diStr(r.name, 200),
+        date: diStr(r.date, 40),
+        delivery_time: diStr(r.delivery_time, 40),
+        status: diStr(r.status, 60),
+        category: diStr(r.category, 100),
+        color: diStr(r.color, 200),
+        size: diStr(r.size, 200),
+        processes_count: diInt(r.processes),
+        normal_processes: diInt(r.normalProcesses ?? r.normal_processes),
+        parts: diInt(r.parts),
+        bundlings: diInt(r.bundlings),
+        quantity: diInt(r.quantity),
+        instock: diStr(r.instock, 40),
+      } };
+    },
+  },
+  goods_cutparts: {
+    table: 'qc_bundles', pk: ['cutpart_id'],
+    map(r) {
+      const id = diInt(r.id ?? r.cutpart_id);
+      const quantity = diInt(r.quantity);
+      if (!id || id <= 0 || !quantity || quantity <= 0) return null;
+      return { key: String(id), fields: {
+        cutpart_id: id,
+        goods_id: diInt(r.goods_id),
+        goods_no: diStr(r.goods_no, 60),
+        bundling: diInt(r.bundling),
+        part_code: diStr(r.part_code, 20),
+        part_name: diStr(r.part ?? r.part_name, 200),
+        color: diStr(r.color, 60),
+        size: diStr(r.size_display ?? r.size, 40),
+        quantity,
+        sort_id: diInt(r.sort_id),
+        bed_no: diStr(r.bed_no, 40),
+      } };
+    },
+  },
+  goods_processes: {
+    table: 'production_processes', pk: ['source', 'source_id'],
+    map(r) { return diProcessRow(r, 'processes'); },
+  },
+  goods_cooperate: {
+    table: 'production_processes', pk: ['source', 'source_id'],
+    map(r) { return diProcessRow(r, 'cooperate'); },
+  },
+  goods_size: {
+    table: 'production_goods_sizes', pk: ['size_id'],
+    map(r) {
+      const id = diInt(r.id ?? r.size_id);
+      if (!id || id <= 0) return null;
+      const sizes = {};
+      for (const k of DI_SIZE_KEYS) {
+        const v = diInt(r[k] ?? r[k.toLowerCase()]);
+        if (v !== null) sizes[k] = v;
+      }
+      return { key: String(id), fields: {
+        size_id: id,
+        goods_id: diInt(r.goods_id),
+        date: diStr(r.date, 40),
+        color: diStr(r.color, 60),
+        bed_no: diStr(r.bed_no, 40),
+        sizes: JSON.stringify(sizes),
+        total: diInt(r.total),
+        sort_id: diInt(r.sortid ?? r.sort_id),
+      } };
+    },
+  },
+  goods_check_log: {
+    table: 'production_check_log', pk: ['check_id'],
+    map(r) {
+      const id = diInt(r.id ?? r.check_id);
+      if (!id || id <= 0) return null;
+      return { key: String(id), fields: {
+        check_id: id,
+        goods_id: diInt(r.goods_id),
+        goods_no: diStr(r.goods_no, 60),
+        status: diStr(r.status, 60),
+        status_id: diInt(r.status_id),
+        cutpart_id: diInt(r.cutpart_id),
+        feipiao: diStr(r.feipiao, 60),
+        bundling: diInt(r.bundling),
+        quantity: diInt(r.quantity),
+        check_quantity: diInt(r.check_quantity),
+        check_qualified: diInt(r.check_qualified),
+        check_code: diStr(r.check_code, 20),
+        check_time: diTime(r.check_time),
+        qualified: diStr(r.qualified, 20),
+      } };
+    },
+  },
+};
+function diProcessRow(r, source) {
+  const id = diInt(r.id ?? r.source_id);
+  const goodsId = diInt(r.goods_id);
+  const bundling = diInt(r.bundling);
+  if (!id || id <= 0 || goodsId === null || bundling === null) {
+    return null;
+  }
+  return { key: `${source}:${id}`, fields: {
+    source,
+    source_id: id,
+    goods_id: goodsId,
+    goods_no: diStr(r.goods_no, 60),
+    bundling,
+    process_code: diStr(r.processes_code ?? r.process_code, 20),
+    process_name: diStr(r.processes ?? r.process_name, 200),
+    process_sort: diInt(r.processes_sort ?? r.process_sort),
+    processes_id: diInt(r.processes_id),
+    quantity: diInt(r.quantity),
+    start_time: diTime(r.starttime ?? r.start_time),
+    end_time: diTime(r.endtime ?? r.end_time),
+  } };
+}
+function diSameValue(a, b) {
+  const norm = (v) => (v === undefined || v === '' ? null : v);
+  const x = norm(a);
+  const y = norm(b);
+  if (x === null || y === null) return x === y;
+  return String(x) === String(y);
+}
+// Incremental merge for one mapped table type. Returns counts.
+async function dataImportMerge(db, type, rawRows) {
+  const cfg = DATA_IMPORT_MAPPERS[type];
+  const byKey = new Map();
+  let skipped = 0;
+  for (const r of rawRows) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      skipped++;
+      continue;
+    }
+    // Header names arrive as sent; normalise case for the mappers
+    // (Excel exports are lowercase already, CSV may vary).
+    const lower = {};
+    for (const k of Object.keys(r)) lower[k.trim().toLowerCase()] = r[k];
+    // goods_size size columns keep their case in DI_SIZE_KEYS.
+    for (const k of DI_SIZE_KEYS) {
+      if (lower[k.toLowerCase()] !== undefined) lower[k] = lower[k.toLowerCase()];
+    }
+    if (lower.normalprocesses !== undefined &&
+        lower.normalProcesses === undefined) {
+      lower.normalProcesses = lower.normalprocesses;
+    }
+    const mapped = cfg.map(lower);
+    if (!mapped) { skipped++; continue; }
+    if (byKey.has(mapped.key)) skipped++; // duplicate inside file
+    byKey.set(mapped.key, mapped.fields);
+  }
+  const rows = [...byKey.values()];
+  const cols = rows.length ? Object.keys(rows[0]) : [];
+  const existing = new Map();
+  for (let i = 0; i < rows.length; i += 200) {
+    const chunk = rows.slice(i, i + 200);
+    let res;
+    if (cfg.pk.length === 1) {
+      res = await db.prepare(
+        `SELECT ${cols.join(', ')} FROM ${cfg.table}
+          WHERE ${cfg.pk[0]} IN (${chunk.map(() => '?').join(',')})`,
+      ).bind(...chunk.map((f) => f[cfg.pk[0]])).all();
+    } else {
+      res = await db.prepare(
+        `SELECT ${cols.join(', ')} FROM ${cfg.table}
+          WHERE source = ? AND source_id IN (${
+            chunk.map(() => '?').join(',')})`,
+      ).bind(chunk[0].source,
+        ...chunk.map((f) => f.source_id)).all();
+    }
+    for (const r of res.results || []) {
+      existing.set(cfg.pk.map((k) => r[k]).join(':'), r);
+    }
+  }
+  const now = Date.now();
+  const stmts = [];
+  let inserted = 0;
+  let updated = 0;
+  for (const f of rows) {
+    const key = cfg.pk.map((k) => f[k]).join(':');
+    const prev = existing.get(key);
+    if (prev && cols.every((c) => diSameValue(prev[c], f[c]))) {
+      skipped++; // already there, unchanged — incremental dedupe
+      continue;
+    }
+    if (prev) updated++; else inserted++;
+    const allCols = [...cols, 'imported_at', 'updated_at'];
+    const updates = cols.filter((c) => !cfg.pk.includes(c))
+      .map((c) => `${c} = excluded.${c}`).join(', ');
+    stmts.push(db.prepare(
+      `INSERT INTO ${cfg.table} (${allCols.join(', ')})
+       VALUES (${allCols.map(() => '?').join(', ')})
+       ON CONFLICT(${cfg.pk.join(', ')}) DO UPDATE SET ${updates},
+         updated_at = excluded.updated_at`,
+    ).bind(...cols.map((c) => f[c]), now, now));
+  }
+  if (stmts.length) await runBatches(db, stmts);
+  return { inserted, updated, skipped };
+}
+async function dataImportLog(db, user, type, filename, counts) {
+  await db.prepare(
+    `INSERT INTO data_imports (id, table_type, filename, rows,
+       inserted, updated, skipped, created_by, created_by_name,
+       created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), type, filename, counts.rows,
+    counts.inserted, counts.updated, counts.skipped,
+    user.id, user.username, Date.now()).run();
+  await logAudit(db, {
+    userId: user.id, username: user.username, action: 'data_import',
+    tableName: 'data_imports', rowId: null,
+    detail: `${type} ${filename} rows=${counts.rows} ` +
+      `inserted=${counts.inserted} updated=${counts.updated} ` +
+      `skipped=${counts.skipped}`,
+  });
+}
+// POST /api/data-import {filename?, table_type?, headers?, rows,
+//   sample?} for the six production tables, or {filename?,
+//   table_type:'attendance_matrix', attendance:{client_id,
+//   finalize, rows, roster_emp_nos, zero_punch_emp_nos,
+//   covered_dates}} for the Deli matrix (hub-parsed punch rows).
+// table_type may be omitted: headers (or the first row's keys)
+// decide. Batches of up to 10000 rows; the hub chunks big files
+// and adds the per-batch results up.
+async function handleDataImport(req, env, user) {
+  requireDataImport(user);
+  const body = await readJson(req);
+  await ensureAuxTables(env.DB);
+  const filename = diStr(body.filename, 200);
+  let type = diStr(body.table_type, 40);
+  if (type && !DATA_IMPORT_TYPES[type]) {
+    throw new HttpError(400, 'unknown_table_type',
+      `unknown table_type "${type}" 表类型不对`);
+  }
+  if (!type) {
+    const headers = Array.isArray(body.headers) && body.headers.length
+      ? body.headers
+      : (Array.isArray(body.rows) && body.rows[0] &&
+          typeof body.rows[0] === 'object'
+        ? Object.keys(body.rows[0]) : []);
+    type = dataImportDetect(headers);
+    if (!type) {
+      throw new HttpError(400, 'unknown_table',
+        'Could not recognise this table. Import the whole Excel ' +
+        'export of goods / goods_cutparts / goods_processes / ' +
+        'goods_cooperate / goods_size / goods_check_log, or the ' +
+        'Deli attendance matrix. 认不出这张表，请导入整表导出的 ' +
+        'Excel（goods、goods_cutparts、goods_processes、' +
+        'goods_cooperate、goods_size、goods_check_log）' +
+        '或得力考勤矩阵表。');
+    }
+  }
+  let counts;
+  let extra = {};
+  if (type === 'attendance_matrix') {
+    const att = body.attendance && typeof body.attendance === 'object'
+      ? body.attendance : body;
+    const out = await attImportCore(env, user, {
+      client_id: att.client_id,
+      filename: filename || att.filename || '',
+      finalize: att.finalize === true,
+      rows: att.rows,
+      roster_emp_nos: att.roster_emp_nos,
+      zero_punch_emp_nos: att.zero_punch_emp_nos,
+      covered_dates: att.covered_dates,
+    });
+    const d = out.data;
+    counts = {
+      rows: Array.isArray(att.rows) ? att.rows.length : 0,
+      inserted: Number(d.inserted) || 0,
+      updated: 0,
+      skipped: (Number(d.duplicates) || 0) +
+        (Number(d.unmatched_count) || 0),
+    };
+    extra = {
+      duplicate: d.duplicate === true,
+      duplicates: Number(d.duplicates) || 0,
+      unmatched_count: Number(d.unmatched_count) || 0,
+      dates: d.dates || [],
+      roster_check: d.roster_check || null,
+    };
+  } else {
+    const rows = Array.isArray(body.rows) ? body.rows : null;
+    if (!rows || !rows.length || rows.length > 10000) {
+      throw new HttpError(400, 'invalid_request',
+        'rows must be 1-10000 per batch 每批 1-10000 行');
+    }
+    const merged = await dataImportMerge(env.DB, type, rows);
+    counts = { rows: rows.length, ...merged };
+    // Sample-basis marking for the TV Completion note, same as the
+    // QC import: only when the caller states it.
+    if (typeof body.sample === 'boolean') {
+      const basisKey = {
+        goods_cutparts: 'cutparts_sample',
+        goods_processes: 'processes_sample',
+        goods_cooperate: 'cooperate_sample',
+      }[type];
+      if (basisKey) {
+        const basis = { ...await readQcImportBasis(env.DB),
+          [basisKey]: body.sample, updated_at: Date.now() };
+        await env.DB.prepare(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+             updated_at = excluded.updated_at`,
+        ).bind(QC_IMPORT_BASIS_KEY, JSON.stringify(basis),
+          Date.now()).run();
+      }
+    }
+  }
+  await dataImportLog(env.DB, user, type, filename, counts);
+  return json({
+    ok: true,
+    table_type: type,
+    label_en: DATA_IMPORT_TYPES[type].label_en,
+    label_zh: DATA_IMPORT_TYPES[type].label_zh,
+    filename,
+    ...counts,
+    ...extra,
+  }, 200, req);
+}
+// GET /api/data-import/status — recent batches + whether today's
+// noon / evening import already happened (Africa/Lusaka), so the
+// hub reminder prompts once before lunch and once before finishing
+// and stays quiet once IT has imported.
+async function handleDataImportStatus(req, env, user) {
+  requireDataImport(user);
+  await ensureAuxTables(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT table_type, filename, rows, inserted, updated, skipped,
+       created_by_name, created_at FROM data_imports
+      ORDER BY created_at DESC LIMIT 20`,
+  ).all();
+  const recent = (res.results || []).map((r) => ({
+    table_type: r.table_type,
+    label_en: (DATA_IMPORT_TYPES[r.table_type] || {}).label_en ||
+      r.table_type,
+    label_zh: (DATA_IMPORT_TYPES[r.table_type] || {}).label_zh ||
+      r.table_type,
+    filename: r.filename || '',
+    rows: r.rows, inserted: r.inserted, updated: r.updated,
+    skipped: r.skipped, created_by_name: r.created_by_name || '',
+    created_at: r.created_at,
+  }));
+  const lusaka = (ts) => new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lusaka', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(ts)).reduce((o, part) => {
+    o[part.type] = part.value;
+    return o;
+  }, {});
+  const nowParts = lusaka(Date.now());
+  const today = `${nowParts.year}-${nowParts.month}-${nowParts.day}`;
+  let noonImported = false;
+  let eveningImported = false;
+  let lastImportAt = null;
+  for (const r of recent) {
+    if (!lastImportAt) lastImportAt = r.created_at;
+    const parts = lusaka(r.created_at);
+    const day = `${parts.year}-${parts.month}-${parts.day}`;
+    if (day !== today) continue;
+    const minutes = Number(parts.hour) * 60 + Number(parts.minute);
+    if (minutes >= 11 * 60) noonImported = true;
+    if (minutes >= 16 * 60) eveningImported = true;
+  }
+  return json({
+    can_import: true,
+    timezone: 'Africa/Lusaka',
+    today,
+    now: `${nowParts.hour}:${nowParts.minute}`,
+    reminder: { noon: '11:30', evening: '16:30' },
+    noon_imported: noonImported,
+    evening_imported: eveningImported,
+    last_import_at: lastImportAt,
+    recent,
+    version: ZPTB_VERSION,
+  }, 200, req);
+}
+
 // ---------- AI assistant (v20) ----------
 // Floating chat on the six work sites. Two jobs only: (1) explain how
 // to use the sites, (2) answer read-only data questions from facts
@@ -12639,7 +13233,7 @@ Rules:
 - Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data connects directly to ZPTB only (not the old factory server): attendance Present/Late/Leave/Absent, quality Completion 完成率 on the TV only (bundles where every process has an end time OR a QC defect registration exists, either one counts, divided by distinct total bundles goods_id+bundling in the cutpart table; sample imports are marked sample; the workbench QC pages do not show Completion), factory and per-group pass rates, today completed bundles/pieces and defect pieces from QC registration, overdue / due-within-3-days orders, warehouse low stock, FSA and NPS; no data shows --. Production output from the process table waits for the full import — the QC sample is never today's output.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data (Data Import 数据导入 for IT — whole-table Excel imports of goods/goods_cutparts/goods_processes/goods_cooperate/goods_size/goods_check_log and the Deli attendance matrix, auto-recognised, useful fields only, customer/price/hwinfo/worker card ignored, incremental with new/updated/skipped result, twice a day before lunch and before finishing with a reminder before each; per-person Data Import switch, clerks default off, programmer IT defaults on, 操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data connects directly to ZPTB only (not the old factory server): attendance Present/Late/Leave/Absent, quality Completion 完成率 on the TV only (bundles where every process has an end time OR a QC defect registration exists, either one counts, divided by distinct total bundles goods_id+bundling in the cutpart table; sample imports are marked sample; the workbench QC pages do not show Completion), factory and per-group pass rates, today completed bundles/pieces and defect pieces from QC registration, overdue / due-within-3-days orders, warehouse low stock, FSA and NPS; no data shows --. Production output from the process table waits for the full import — the QC sample is never today's output.
 PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
 HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
@@ -18735,6 +19329,14 @@ export default {
       }
       if (path === '/api/qc/tv-summary' && method === 'GET') {
         return await handleQcTvSummary(request, env, user);
+      }
+
+      // v48 data import (Settings -> Data Import, IT whole-table).
+      if (path === '/api/data-import' && method === 'POST') {
+        return await handleDataImport(request, env, user);
+      }
+      if (path === '/api/data-import/status' && method === 'GET') {
+        return await handleDataImportStatus(request, env, user);
       }
 
       if (path === '/api/ai/chat' && method === 'POST') {
