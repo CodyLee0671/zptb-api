@@ -1043,6 +1043,22 @@ async function ensureAuxTables(db) {
       updated_by TEXT, updated_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_records_cutpart ON qc_records(cutpart_id, check_type)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_qc_records_date_group ON qc_records(record_date, group_name, check_type)'),
+    // v47 production processes (goods_processes + goods_cooperate
+    // imports) for the TV Completion rate only. A bundle is
+    // goods_id + bundling; only the fields the completion check
+    // needs are kept (no price / worker card / hwinfo / customer).
+    db.prepare(`CREATE TABLE IF NOT EXISTS production_processes (
+      source TEXT NOT NULL, source_id INTEGER NOT NULL,
+      goods_id INTEGER NOT NULL, goods_no TEXT NOT NULL DEFAULT '',
+      bundling INTEGER NOT NULL,
+      process_code TEXT NOT NULL DEFAULT '',
+      process_name TEXT NOT NULL DEFAULT '',
+      process_sort INTEGER, processes_id INTEGER,
+      quantity INTEGER,
+      start_time TEXT, end_time TEXT,
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (source, source_id))`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_prod_proc_bundle ON production_processes(goods_id, bundling)'),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -1703,8 +1719,8 @@ const ANNOUNCEMENTS = {
     title_zh: '新功能更新',
     items: [
       {
-        en: 'Factory overview TV now connects directly to ZPTB (2026.12.28.17): attendance, quality, orders, warehouse and FSA figures on the TV come from this ZPTB system only, not the old factory server. Quality shows Completion (registered bundles / total imported bundles; a 500-bundle sample is counted as 500 and marked as sample, with the not-registered count shown), the factory pass rate and each group pass rate. Where there is no data yet the TV shows -- instead of a made-up figure. Please refresh once and check the version is 2026.12.28.17.',
-        zh: '工厂总览电视直连 ZPTB（2026.12.28.17）：电视上的考勤、质检、订单、仓储和 FSA 数字只来自本 ZPTB 系统，不再用旧工厂服务器。质检显示 Completion 完成率（已登记扎数 / 导入总扎数；500 扎样本就按 500 算并标明样本，同时显示未登记扎数）、全厂合格率和各组合格率。还没有数据的地方电视显示 --，不显示编造数字。请刷新一次，确认版本是 2026.12.28.17。',
+        en: 'Factory overview TV now connects directly to ZPTB (2026.12.28.17): attendance, quality, orders, warehouse and FSA figures on the TV come from this ZPTB system only, not the old factory server. Quality shows Completion on the TV only (bundles where every process has an end time OR a QC defect registration exists (either one counts), divided by the total distinct bundles in the cutpart table; sample imports are marked as sample), the factory pass rate and each group pass rate. Where there is no data yet the TV shows -- instead of a made-up figure. Please refresh once and check the version is 2026.12.28.17.',
+        zh: '工厂总览电视直连 ZPTB（2026.12.28.17）：电视上的考勤、质检、订单、仓储和 FSA 数字只来自本 ZPTB 系统，不再用旧工厂服务器。电视质检显示 Completion 完成率（只在电视显示：所有工序都有结束时间、或已有质检登记不合格数（任一即算完成）的扎数 / 裁片表 distinct 总扎数；样本导入会标明样本口径）、全厂合格率和各组合格率。还没有数据的地方电视显示 --，不显示编造数字。请刷新一次，确认版本是 2026.12.28.17。',
       },
       {
         en: 'QC group pass rates simplified (2026.12.28.16): on the QC home, Group 1-8 now show as simple two-column tiles with just the big percentage (e.g. Group 1 98%). Tap Today / This Month to switch. The factory pass rate stays at the top. Please refresh once and check the version is 2026.12.28.16.',
@@ -2299,6 +2315,9 @@ const BACKUP_TABLES = [
   // v45 QC bundles/records (group settings ride in settings).
   ['qc_bundles', 'SELECT * FROM qc_bundles', false],
   ['qc_records', 'SELECT * FROM qc_records', false],
+  // v47 production processes (TV Completion; import basis flag
+  // rides in settings).
+  ['production_processes', 'SELECT * FROM production_processes', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -11544,13 +11563,20 @@ async function qcSummary(db, date) {
   const totals = await db.prepare(
     `SELECT (SELECT COUNT(*) FROM qc_bundles) AS imported,
        (SELECT COUNT(DISTINCT cutpart_id) FROM qc_records
-         WHERE check_type = 'first') AS registered_ever`,
+         WHERE check_type = 'first') AS registered_ever,
+       (SELECT COUNT(*) FROM (SELECT 1 FROM qc_bundles
+          WHERE goods_id IS NOT NULL AND bundling IS NOT NULL
+          GROUP BY goods_id, bundling)) AS total_bundles`,
   ).first();
-  // Unregistered = all imported bundles - bundles ever registered
+  // Unregistered = all imported cutpart rows - rows ever registered
   // (first). Same figure for today and month; bundles have no
-  // group, so per-group unregistered stays null.
+  // group, so per-group unregistered stays null. This is the QC
+  // registration count only -- it is NOT the TV Completion rate
+  // (see qcCompletion; Completion is TV-only and never appears in
+  // this workbench summary).
+  const importedRows = Number(totals.imported) || 0;
   const unregistered = Math.max(0,
-    (Number(totals.imported) || 0) - (Number(totals.registered_ever) || 0));
+    importedRows - (Number(totals.registered_ever) || 0));
   const factoryToday = await db.prepare(
     `SELECT ${QC_FIRST_AGG} FROM qc_records
       WHERE check_type = 'first' AND record_date = ?`,
@@ -11582,56 +11608,32 @@ async function qcSummary(db, date) {
   }
   const idByName = {};
   for (const g of settings.groups) idByName[g.name] = g.id;
-  const totalBundles = Number(totals.imported) || 0;
-  const registeredEver = Math.min(totalBundles,
+  // total_bundles is the DISTINCT bundle count (goods_id +
+  // bundling) in the cutpart table, never the cutpart row count
+  // (one bundle has several part rows). imported_bundles keeps
+  // the row count for the registration / unregistered figures.
+  const totalBundles = Number(totals.total_bundles) || 0;
+  const registeredEver = Math.min(importedRows,
     Number(totals.registered_ever) || 0);
-  // Completion 完成率 = registered bundles / total imported
-  // bundles. The denominator is exactly what was imported (a
-  // 500-bundle sample counts as 500, never scaled up); null when
-  // nothing is imported yet so the TV shows --, not a fake 0%.
-  const completionRate = totalBundles > 0
-    ? Math.round((registeredEver / totalBundles) * 10000) / 10000 : null;
-  const completion = {
-    label_en: 'Completion', label_zh: '完成率',
-    rate: completionRate,
-    display: completionRate === null ? '--'
-      : `${Math.round(completionRate * 1000) / 10}%`,
-    registered_bundles: registeredEver,
-    total_bundles: totalBundles,
-    unregistered_bundles: unregistered,
-    sample: totalBundles === 500,
-    sample_bundles: totalBundles,
-    basis: 'imported_bundles',
-    note_en: totalBundles === 0
-      ? 'No bundles imported yet'
-      : `Sample basis: ${totalBundles} imported bundles; ` +
-        `${unregistered} not registered yet`,
-    note_zh: totalBundles === 0
-      ? '还没有导入扎数'
-      : `样本口径：已导入 ${totalBundles} 扎；未登记 ${unregistered} 扎`,
-  };
   const factoryTodayStat = {
     ...qcStat(factoryToday, unregistered),
     total_bundles: totalBundles,
+    imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
-    completion_rate: completionRate,
-    completion,
   };
   const factoryMonthStat = {
     ...qcStat(factoryMonth, unregistered),
     total_bundles: totalBundles,
+    imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
-    completion_rate: completionRate,
-    completion,
   };
   return {
     date,
     month,
     total_bundles: totalBundles,
+    imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
     unregistered_bundles: unregistered,
-    completion_rate: completionRate,
-    completion,
     factory: {
       today: factoryTodayStat,
       month: factoryMonthStat,
@@ -11643,40 +11645,207 @@ async function qcSummary(db, date) {
       today: qcStat(todayByGroup[name], null),
       month: qcStat(monthByGroup[name], null),
     })),
-    imported_bundles: totalBundles,
+  };
+}
+// TV Completion 完成率 (owner-confirmed 2026-12-29, TV ONLY -- the
+// workbench QC pages never show it, so qcSummary above carries no
+// completion fields). A bundle （扎） is goods_id + bundling.
+//   total_bundles     = distinct bundles in the cutpart table
+//                       (qc_bundles), NOT cutpart rows.
+//   process_completed = bundles with at least one imported process
+//                       record (goods_processes + goods_cooperate)
+//                       and EVERY such record has a non-empty
+//                       end_time. No process record = not done
+//                       (never vacuously complete).
+//   qc_registered     = distinct bundles with a QC registration
+//                       (qc_records defect-qty entry, matched by
+//                       goods_id + bundling).
+//   completed_bundles = EITHER of the above (owner correction
+//                       2026-12-29: all processes ended OR a QC
+//                       registration exists; a bundle matching
+//                       both is counted once, never twice).
+//   completion_rate   = completed / total; null (TV shows --)
+//                       only when there are no bundles at all.
+//                       With no process rows imported yet the
+//                       QC-registration side still counts (OR
+//                       rule) and the note says processes are
+//                       not imported yet.
+// Sample imports (e.g. 500 rows per source file) are marked
+// sample: the import call may pass sample:true/false explicitly
+// (stored in settings qc_import_basis); without a flag, a source
+// with exactly 500 rows is treated as the known sample. The rate
+// is computed on exactly what was imported, never scaled up, and
+// a truncated process sample can misjudge bundles whose other
+// process rows are outside the sample -- the notes say so.
+const QC_IMPORT_BASIS_KEY = 'qc_import_basis';
+async function readQcImportBasis(db) {
+  try {
+    const row = await db.prepare('SELECT value FROM settings WHERE key = ?')
+      .bind(QC_IMPORT_BASIS_KEY).first();
+    if (row) {
+      const parsed = JSON.parse(row.value);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch { /* no basis flag yet */ }
+  return {};
+}
+async function qcCompletion(db) {
+  const bundleKeys =
+    `SELECT goods_id, bundling FROM qc_bundles
+      WHERE goods_id IS NOT NULL AND bundling IS NOT NULL
+      GROUP BY goods_id, bundling`;
+  const row = await db.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM qc_bundles) AS cutpart_rows,
+       (SELECT COUNT(*) FROM (${bundleKeys})) AS total_bundles,
+       (SELECT COUNT(*) FROM production_processes
+         WHERE source = 'processes') AS process_rows,
+       (SELECT COUNT(*) FROM production_processes
+         WHERE source = 'cooperate') AS cooperate_rows,
+       (SELECT COUNT(*) FROM (${bundleKeys}) b
+         WHERE EXISTS (SELECT 1 FROM production_processes p
+           WHERE p.goods_id = b.goods_id AND p.bundling = b.bundling))
+         AS bundles_with_processes,
+       (SELECT COUNT(*) FROM (${bundleKeys}) b
+         WHERE EXISTS (SELECT 1 FROM production_processes p
+             WHERE p.goods_id = b.goods_id AND p.bundling = b.bundling)
+           AND NOT EXISTS (SELECT 1 FROM production_processes p
+             WHERE p.goods_id = b.goods_id AND p.bundling = b.bundling
+               AND (p.end_time IS NULL OR trim(p.end_time) = '')))
+         AS process_completed_bundles,
+       (SELECT COUNT(*) FROM (${bundleKeys}) b
+         WHERE EXISTS (SELECT 1 FROM qc_records r
+           WHERE r.goods_id = b.goods_id AND r.bundling = b.bundling))
+         AS qc_registered_bundles,
+       (SELECT COUNT(*) FROM (${bundleKeys}) b
+         WHERE (EXISTS (SELECT 1 FROM production_processes p
+               WHERE p.goods_id = b.goods_id AND p.bundling = b.bundling)
+             AND NOT EXISTS (SELECT 1 FROM production_processes p
+               WHERE p.goods_id = b.goods_id AND p.bundling = b.bundling
+                 AND (p.end_time IS NULL OR trim(p.end_time) = '')))
+           OR EXISTS (SELECT 1 FROM qc_records r
+             WHERE r.goods_id = b.goods_id AND r.bundling = b.bundling))
+         AS completed_bundles,
+       (SELECT MAX(updated_at) FROM production_processes)
+         AS processes_updated_at`,
+  ).first();
+  const totalBundles = Number(row.total_bundles) || 0;
+  const cutpartRows = Number(row.cutpart_rows) || 0;
+  const processRows = Number(row.process_rows) || 0;
+  const cooperateRows = Number(row.cooperate_rows) || 0;
+  const completed = Number(row.completed_bundles) || 0;
+  const remaining = Math.max(0, totalBundles - completed);
+  const hasProcessData = processRows + cooperateRows > 0;
+  const rate = totalBundles > 0
+    ? Math.round((completed / totalBundles) * 10000) / 10000 : null;
+  const basis = await readQcImportBasis(db);
+  const sampleOf = (flag, rows) =>
+    (typeof flag === 'boolean' ? flag : rows === 500);
+  const sample = sampleOf(basis.cutparts_sample, cutpartRows) ||
+    sampleOf(basis.processes_sample, processRows) ||
+    sampleOf(basis.cooperate_sample, cooperateRows);
+  const noteEn = totalBundles === 0
+    ? 'No bundles imported yet'
+    : (!hasProcessData
+      ? `${sample ? 'Sample basis' : 'Imported basis'}: ` +
+        `${completed} of ${totalBundles} bundles QC-registered; ` +
+        `${remaining} remaining (process table not imported yet, ` +
+        'only QC registrations counted)'
+      : `${sample ? 'Sample basis' : 'Imported basis'}: ` +
+        `${completed} of ${totalBundles} bundles finished all ` +
+        `processes or QC-registered; ${remaining} remaining` +
+        (sample
+          ? ` (cutpart rows ${cutpartRows}, process rows ` +
+            `${processRows}, cooperate rows ${cooperateRows}; ` +
+            'sample rows are not the full factory data)'
+          : ''));
+  const noteZh = totalBundles === 0
+    ? '还没有导入扎数'
+    : (!hasProcessData
+      ? `${sample ? '样本口径' : '导入口径'}：${totalBundles} 扎中 ` +
+        `${completed} 扎已质检登记，未完成 ${remaining} 扎` +
+        '（工序表还没导入，只算质检登记）'
+      : `${sample ? '样本口径' : '导入口径'}：${totalBundles} 扎中 ` +
+        `${completed} 扎工序全部结束或已质检登记，未完成 ` +
+        `${remaining} 扎` +
+        (sample
+          ? `（裁片 ${cutpartRows} 行、工序 ${processRows} 行、` +
+            `协作 ${cooperateRows} 行；样本不是全厂全量数据）`
+          : ''));
+  return {
+    label_en: 'Completion', label_zh: '完成率',
+    rate,
+    display: rate === null ? '--'
+      : `${Math.round(rate * 1000) / 10}%`,
+    completed_bundles: completed,
+    process_completed_bundles:
+      Number(row.process_completed_bundles) || 0,
+    qc_registered_bundles: Number(row.qc_registered_bundles) || 0,
+    total_bundles: totalBundles,
+    remaining_bundles: remaining,
+    incomplete_bundles: remaining,
+    bundles_with_processes: Number(row.bundles_with_processes) || 0,
+    cutpart_rows: cutpartRows,
+    process_rows: processRows,
+    cooperate_rows: cooperateRows,
+    has_process_data: hasProcessData,
+    sample,
+    sample_bundles: totalBundles,
+    basis: sample ? 'sample' : 'imported',
+    definition_en: 'Bundles where every process has an end time ' +
+      'or a QC defect registration exists (either one counts, ' +
+      'counted once), divided by total distinct bundles ' +
+      '(goods_id + bundling) in the cutpart table',
+    definition_zh: '所有工序都有结束时间、或已有质检登记不合格数' +
+      '（任一即算完成、只算一次）的扎数 / 裁片表 distinct ' +
+      '总扎数（goods_id + bundling）',
+    note_en: noteEn,
+    note_zh: noteZh,
+    processes_updated_at: row.processes_updated_at || null,
   };
 }
 // Factory-overview TV shape: today's real pass rates, null when no
-// first registration today (never sample figures).
+// first registration today (never sample figures), plus the
+// TV-only Completion block above.
 async function qcTvSummary(db, date = attToday()) {
   const summary = await qcSummary(db, date);
   const today = summary.factory.today;
   const maxUpdated = await db.prepare(
     'SELECT MAX(updated_at) AS m FROM qc_records',
   ).first().catch(() => null);
-  const completion = summary.completion;
+  const completion = await qcCompletion(db);
+  const updatedCandidates = [
+    (maxUpdated && maxUpdated.m) || null,
+    completion.processes_updated_at,
+  ].filter((v) => typeof v === 'number');
   return {
     date,
     has_data: summary.total_bundles > 0,
-    // Completion 完成率 (label is just "Completion"): registered
-    // bundles / total imported bundles, sample marked as sample.
+    // Completion 完成率 (TV only; label is just "Completion"):
+    // completed bundles (processes all ended OR QC-registered,
+    // deduped by bundle) / distinct total bundles.
     completion_label_en: 'Completion',
     completion_label_zh: '完成率',
-    completion_rate: summary.completion_rate,
+    completion_rate: completion.rate,
     completion_display: completion.display,
     completion,
-    total_bundles: summary.total_bundles,
+    completed_bundles: completion.completed_bundles,
+    process_completed_bundles: completion.process_completed_bundles,
+    qc_registered_bundles: completion.qc_registered_bundles,
+    remaining_bundles: completion.remaining_bundles,
+    total_bundles: completion.total_bundles,
     imported_bundles: summary.imported_bundles,
     sample: completion.sample,
     sample_bundles: completion.sample_bundles,
     sample_note_en: completion.note_en,
     sample_note_zh: completion.note_zh,
-    unregistered_note_en: summary.total_bundles === 0
+    unregistered_note_en: summary.imported_bundles === 0
       ? 'No bundles imported yet'
-      : `${summary.unregistered_bundles} bundles not registered yet`,
-    unregistered_note_zh: summary.total_bundles === 0
+      : `${summary.unregistered_bundles} cutpart rows not ` +
+        'QC-registered yet',
+    unregistered_note_zh: summary.imported_bundles === 0
       ? '还没有导入扎数'
-      : `未登记 ${summary.unregistered_bundles} 扎`,
+      : `未登记 ${summary.unregistered_bundles} 行裁片`,
     factory_pass_rate: today.pass_rate,
     factory_pass_rate_display: today.pass_rate === null ? '--'
       : `${Math.round(today.pass_rate * 1000) / 10}%`,
@@ -11684,16 +11853,17 @@ async function qcTvSummary(db, date = attToday()) {
     checked_qty: today.checked_qty,
     defect_qty: today.defect_qty,
     qualified_qty: today.qualified_qty,
-    // registered_bundles = ever registered (the Completion
-    // numerator, matching unregistered = total - registered);
-    // today's first registrations are separate.
+    // registered_bundles = cutpart rows ever QC-registered (first
+    // check); qc_registered_bundles above is the distinct-bundle
+    // version used for Completion. Neither is the Completion
+    // numerator on its own. Today's first registrations separate.
     registered_bundles: summary.registered_ever_bundles,
     registered_ever_bundles: summary.registered_ever_bundles,
     registered_today_bundles: today.registered_bundles,
     // Today completed = bundles/pieces actually registered today
     // (first checks). This is QC registration, NOT factory output:
-    // the 500-bundle sample total must never pose as today's
-    // production; process-table output waits for the full import.
+    // the sample total must never pose as today's production;
+    // process-table output waits for the full import.
     today_completed_bundles: today.registered_bundles,
     today_completed_qty: today.checked_qty,
     today_completed_pieces: today.checked_qty,
@@ -11721,7 +11891,8 @@ async function qcTvSummary(db, date = attToday()) {
       checked_qty: g.today.checked_qty,
       defect_qty: g.today.defect_qty,
     })),
-    updated_at: (maxUpdated && maxUpdated.m) || null,
+    updated_at: updatedCandidates.length
+      ? Math.max(...updatedCandidates) : null,
   };
 }
 // GET /api/qc/bootstrap?date=YYYY-MM-DD
@@ -12008,20 +12179,51 @@ async function handleQcDeleteRecord(req, env, user, id) {
   });
   return json({ ok: true, deleted: id, promoted }, 200, req);
 }
-// POST /api/qc/import {bundles: [{cutpart_id, goods_id, goods_no,
-// bundling, part_code, part_name, color, size, quantity, sort_id,
-// bed_no}]} — import/manage, upsert by cutpart_id. Customer / price
-// / hwinfo fields anywhere in a row reject the whole import.
+// POST /api/qc/import — import/manage. Any combination of:
+//   {bundles: [{cutpart_id, goods_id, goods_no, bundling,
+//     part_code, part_name, color, size, quantity, sort_id,
+//     bed_no}]}            cutpart rows, upsert by cutpart_id
+//   {processes: [{id, goods_id, goods_no, bundling, processes,
+//     processes_code, processes_sort, quantity, starttime,
+//     endtime}]}           goods_processes rows
+//   {cooperate: [{id, goods_id, goods_no, bundling, processes_id,
+//     processes, processes_code, quantity, starttime, endtime}]}
+//                          goods_cooperate rows
+// Process rows upsert by (source, id) into production_processes
+// and feed only the TV Completion rate; start_time/end_time are
+// accepted as aliases of starttime/endtime, and an empty /
+// 0000-00-00 end time is stored as null (not finished). Only the
+// fields above are stored: worker card/name are ignored, and
+// customer / price / hwinfo fields anywhere in a row reject the
+// whole import (strip them before sending). Optional
+// sample:true/false (or per-source cutparts_sample /
+// processes_sample / cooperate_sample) records whether this
+// source is a sample import, for the TV sample marking; a full
+// import should send sample:false. Each array 1-10000 rows, at
+// least one array required; re-importing a process row with its
+// end time filled updates it in place.
 async function handleQcImport(req, env, user) {
   if (!qcPerm(user, 'import') && !qcPerm(user, 'manage')) {
     throw new HttpError(403, 'forbidden',
       'missing permission qc.import');
   }
   const body = await readJson(req);
-  const rows = Array.isArray(body.bundles) ? body.bundles : null;
-  if (!rows || !rows.length || rows.length > 10000) {
+  const bundleRows = Array.isArray(body.bundles) ? body.bundles : null;
+  const processRows = Array.isArray(body.processes)
+    ? body.processes : null;
+  const cooperateRows = Array.isArray(body.cooperate)
+    ? body.cooperate : null;
+  for (const [name, rows] of [['bundles', bundleRows],
+    ['processes', processRows], ['cooperate', cooperateRows]]) {
+    if (rows && (!rows.length || rows.length > 10000)) {
+      throw new HttpError(400, 'invalid_request',
+        `${name} must be 1-10000 rows`);
+    }
+  }
+  if (!bundleRows && !processRows && !cooperateRows) {
     throw new HttpError(400, 'invalid_request',
-      'bundles must be 1-10000 rows');
+      'send bundles and/or processes and/or cooperate rows ' +
+      '请发送 bundles / processes / cooperate 至少一种');
   }
   const cleanInt = (v) => {
     if (v === null || v === undefined || v === '') return null;
@@ -12032,22 +12234,27 @@ async function handleQcImport(req, env, user) {
   const cleanStr = (v, max = 100) => (typeof v === 'string'
     ? v.trim().slice(0, max)
     : (typeof v === 'number' ? String(v) : ''));
+  const rejectForbidden = (r, label) => {
+    for (const key of Object.keys(r)) {
+      if (QC_FORBIDDEN_IMPORT_KEY.test(key)) {
+        throw new HttpError(400, 'forbidden_field',
+          `${label}: field "${key}" must not be imported into QC ` +
+          '(customer / price / hwinfo are not stored; strip it ' +
+          'before sending) 客户、单价、hwinfo 不能导入质检系统，' +
+          '发送前请先去掉');
+      }
+    }
+  };
+  // --- cutpart bundles ---
   const byId = new Map();
   let duplicates = 0;
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
+  for (let i = 0; i < (bundleRows || []).length; i++) {
+    const r = bundleRows[i];
     if (!r || typeof r !== 'object' || Array.isArray(r)) {
       throw new HttpError(400, 'invalid_request',
         `bundles[${i}] must be an object`);
     }
-    for (const key of Object.keys(r)) {
-      if (QC_FORBIDDEN_IMPORT_KEY.test(key)) {
-        throw new HttpError(400, 'forbidden_field',
-          `field "${key}" must not be imported into QC ` +
-          '(customer / price / hwinfo are not stored) ' +
-          '客户、单价、hwinfo 不能导入质检系统');
-      }
-    }
+    rejectForbidden(r, `bundles[${i}]`);
     const cutpartId = qcCutpartIdInput(r.cutpart_id ?? r.id);
     const quantity = cleanInt(r.quantity);
     if (!cutpartId || !Number.isInteger(quantity) || quantity <= 0) {
@@ -12079,16 +12286,89 @@ async function handleQcImport(req, env, user) {
     });
   }
   const bundles = [...byId.values()];
-  const existing = new Set();
+  // --- production processes (goods_processes + goods_cooperate) ---
+  const cleanTime = (v) => {
+    if (v === null || v === undefined) return null;
+    const t = String(v).trim();
+    if (!t || t === '0' || /^0000-00-00/.test(t)) return null;
+    return t.slice(0, 40);
+  };
+  const parseProcesses = (rows, source) => {
+    const byKey = new Map();
+    let dup = 0;
+    for (let i = 0; i < (rows || []).length; i++) {
+      const r = rows[i];
+      const label = `${source}[${i}]`;
+      if (!r || typeof r !== 'object' || Array.isArray(r)) {
+        throw new HttpError(400, 'invalid_request',
+          `${label} must be an object`);
+      }
+      rejectForbidden(r, label);
+      const sourceId = cleanInt(r.id ?? r.source_id);
+      const goodsId = cleanInt(r.goods_id);
+      const bundling = cleanInt(r.bundling);
+      if (!Number.isInteger(sourceId) || sourceId <= 0 ||
+          !Number.isInteger(goodsId) ||
+          !Number.isInteger(bundling)) {
+        throw new HttpError(400, 'invalid_request',
+          `${label}: id, goods_id and bundling (integers) are ` +
+          'required 工序ID、goods_id、扎号必填');
+      }
+      const processSort = cleanInt(r.processes_sort ?? r.process_sort);
+      const processesId = cleanInt(r.processes_id);
+      const quantity = cleanInt(r.quantity);
+      if (processSort === undefined || processesId === undefined ||
+          quantity === undefined) {
+        throw new HttpError(400, 'invalid_request',
+          `${label}: processes_sort / processes_id / quantity ` +
+          'must be integers');
+      }
+      if (byKey.has(sourceId)) dup++;
+      byKey.set(sourceId, {
+        source,
+        source_id: sourceId,
+        goods_id: goodsId,
+        goods_no: cleanStr(r.goods_no, 60),
+        bundling,
+        process_code: cleanStr(r.processes_code ?? r.process_code, 20),
+        process_name: cleanStr(r.processes ?? r.process_name, 200),
+        process_sort: processSort,
+        processes_id: processesId,
+        quantity,
+        start_time: cleanTime(r.starttime ?? r.start_time),
+        end_time: cleanTime(r.endtime ?? r.end_time),
+      });
+    }
+    return { rows: [...byKey.values()], duplicates: dup };
+  };
+  const proc = parseProcesses(processRows, 'processes');
+  const coop = parseProcesses(cooperateRows, 'cooperate');
+  // --- write (all validation above, so a bad row imports nothing) ---
+  const now = Date.now();
+  const existingBundles = new Set();
   for (let i = 0; i < bundles.length; i += 200) {
     const chunk = bundles.slice(i, i + 200);
     const res = await env.DB.prepare(
       `SELECT cutpart_id FROM qc_bundles WHERE cutpart_id IN (${
         chunk.map(() => '?').join(',')})`,
     ).bind(...chunk.map((b) => b.cutpart_id)).all();
-    for (const r of res.results || []) existing.add(r.cutpart_id);
+    for (const r of res.results || []) existingBundles.add(r.cutpart_id);
   }
-  const now = Date.now();
+  const existingProcesses = new Set();
+  for (const part of [proc, coop]) {
+    for (let i = 0; i < part.rows.length; i += 200) {
+      const chunk = part.rows.slice(i, i + 200);
+      const res = await env.DB.prepare(
+        `SELECT source_id FROM production_processes
+          WHERE source = ? AND source_id IN (${
+            chunk.map(() => '?').join(',')})`,
+      ).bind(part.rows[0].source,
+        ...chunk.map((x) => x.source_id)).all();
+      for (const r of res.results || []) {
+        existingProcesses.add(`${part.rows[0].source}:${r.source_id}`);
+      }
+    }
+  }
   const stmts = bundles.map((b) => env.DB.prepare(
     `INSERT INTO qc_bundles (cutpart_id, goods_id, goods_no, bundling,
        part_code, part_name, color, size, quantity, sort_id, bed_no,
@@ -12104,18 +12384,98 @@ async function handleQcImport(req, env, user) {
   ).bind(b.cutpart_id, b.goods_id, b.goods_no, b.bundling,
     b.part_code, b.part_name, b.color, b.size, b.quantity,
     b.sort_id, b.bed_no, now, now));
-  await runBatches(env.DB, stmts);
-  const updated = bundles.filter((b) => existing.has(b.cutpart_id)).length;
-  const imported = bundles.length - updated;
+  for (const x of [...proc.rows, ...coop.rows]) {
+    stmts.push(env.DB.prepare(
+      `INSERT INTO production_processes (source, source_id,
+         goods_id, goods_no, bundling, process_code, process_name,
+         process_sort, processes_id, quantity, start_time, end_time,
+         imported_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source, source_id) DO UPDATE SET
+         goods_id = excluded.goods_id, goods_no = excluded.goods_no,
+         bundling = excluded.bundling,
+         process_code = excluded.process_code,
+         process_name = excluded.process_name,
+         process_sort = excluded.process_sort,
+         processes_id = excluded.processes_id,
+         quantity = excluded.quantity,
+         start_time = excluded.start_time,
+         end_time = excluded.end_time,
+         updated_at = excluded.updated_at`,
+    ).bind(x.source, x.source_id, x.goods_id, x.goods_no, x.bundling,
+      x.process_code, x.process_name, x.process_sort, x.processes_id,
+      x.quantity, x.start_time, x.end_time, now, now));
+  }
+  if (stmts.length) await runBatches(env.DB, stmts);
+  // Sample-basis flags (only sources actually sent, only when the
+  // caller states it; see qcCompletion for the 500-row fallback).
+  const basisUpdates = {};
+  const flagOf = (specific) => (typeof body[specific] === 'boolean'
+    ? body[specific]
+    : (typeof body.sample === 'boolean' ? body.sample : undefined));
+  if (bundleRows && flagOf('cutparts_sample') !== undefined) {
+    basisUpdates.cutparts_sample = flagOf('cutparts_sample');
+  }
+  if (processRows && flagOf('processes_sample') !== undefined) {
+    basisUpdates.processes_sample = flagOf('processes_sample');
+  }
+  if (cooperateRows && flagOf('cooperate_sample') !== undefined) {
+    basisUpdates.cooperate_sample = flagOf('cooperate_sample');
+  }
+  if (Object.keys(basisUpdates).length) {
+    const basis = { ...await readQcImportBasis(env.DB),
+      ...basisUpdates, updated_at: now };
+    await env.DB.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+         updated_at = excluded.updated_at`,
+    ).bind(QC_IMPORT_BASIS_KEY, JSON.stringify(basis), now).run();
+  }
+  const countPart = (part) => {
+    const updated = part.rows.filter((x) =>
+      existingProcesses.has(`${x.source}:${x.source_id}`)).length;
+    return {
+      imported: part.rows.length - updated,
+      updated,
+      duplicates: part.duplicates,
+      total: part.rows.length,
+    };
+  };
+  const bundleUpdated = bundles.filter((b) =>
+    existingBundles.has(b.cutpart_id)).length;
+  const result = {
+    ok: true,
+    // Top-level imported/updated/duplicates/total keep their old
+    // cutpart-bundle meaning for existing callers.
+    imported: bundles.length - bundleUpdated,
+    updated: bundleUpdated,
+    duplicates,
+    total: bundles.length,
+    bundles: {
+      imported: bundles.length - bundleUpdated,
+      updated: bundleUpdated,
+      duplicates,
+      total: bundles.length,
+    },
+    processes: countPart(proc),
+    cooperate: countPart(coop),
+    sample: typeof body.sample === 'boolean' ? body.sample : null,
+  };
   await logAudit(env.DB, {
     userId: user.id, username: user.username, action: 'qc_import',
     tableName: 'qc_bundles', rowId: null,
-    detail: `rows=${rows.length} imported=${imported} ` +
-      `updated=${updated} duplicates=${duplicates}`,
+    detail: `bundles=${bundles.length} ` +
+      `imported=${result.imported} updated=${result.updated} ` +
+      `duplicates=${duplicates} ` +
+      `processes=${proc.rows.length} ` +
+      `(imported=${result.processes.imported} ` +
+      `updated=${result.processes.updated}) ` +
+      `cooperate=${coop.rows.length} ` +
+      `(imported=${result.cooperate.imported} ` +
+      `updated=${result.cooperate.updated})` +
+      (result.sample === null ? '' : ` sample=${result.sample}`),
   });
-  return json({
-    ok: true, imported, updated, duplicates, total: bundles.length,
-  }, 200, req);
+  return json(result, 200, req);
 }
 // GET /api/qc/export?month=YYYY-MM — manage. JSON detail + per-group
 // summary for the front end to build Excel/CSV.
@@ -12279,7 +12639,7 @@ Rules:
 - Analysis questions (delivery risk 交货风险， quote reference 报价参考， abnormal orders 异常订单， slow-moving stock 呆滞库存， replenishment 补货建议， FSA deduction trend 扣分趋势， overdue follow-ups & open low scores 待回访逾期和低分未处理， hardware/furniture delivery & balance risks 五金家具交货和尾款风险， customers who have not ordered for a long time / which customers to contact first 客户多久没下单/哪些客户先联系 (important customers 重要客户， cross-sell 可介绍其他厂）, NPS trend NPS趋势， payment/collection risk 回款风险， sales trend 销量趋势） are answered from the same FACTS. Where staff see these without asking: Customer Management home has a one-line AI reminder bar （重要客户X · 好久没下单X · 可介绍其他厂X, plus overdue follow-ups / open low scores when present; tap it to see the list via AI); the choose-factory page stays clean with only the three factories and Pending Approvals; the customer list shows at most one small tag by the name （尾款逾期 in red first, otherwise 好久没下单）; each customer page has one small line at the bottom of the basic-details card (order count, last order date, categories bought, what can be cross-sold, overdue balance if any) with an AI详细分析 button — detailed analysis (cumulative amount, payment speed, owing, suggested deposit, next step) is given when asking AI 哪些客户先联系 / 回款风险; choosing an existing customer on an order form shows the same payment-risk line (without payment permission it only says to confirm payment status with the person in charge, no amounts); saving a garment/hardware/furniture order may pop up an anomaly reminder (unit price over 20% from the historical median for that customer/product, quantity over 3x history, delivery date passed or very rushed, missing phone/address/deposit) with 返回检查 Go back and check / 确认无误，继续保存 Looks right, save anyway — it NEVER blocks saving, and price/quantity are not judged when history is too little; the choose-factory page stays clean (three factories + Pending Approvals only, no extra cards); sales trend lives ONLY in the AI assistant — ask 销量趋势 / Sales trend for the last-6-months mini bar chart per factory with orders, amounts (payment permission), up/down and best sellers; there is no sales card on any page. For sales trend answers, copy the simple text bars from the facts. When the facts say data/sample is small, say plainly it is for reference only and do not invent forecasts or conclusions. Never suggest auto-contacting customers; staff decide who to visit or send promotions to. Suggested deposit percentages are suggestions only. Estimates and suggestions in the facts (restock quantities, quote ranges, fabric estimates) are only references: say they are estimates/suggestions and the human decides. Human-entered data always wins over any AI estimate; never suggest overwriting human data with an estimate.
 
 How the sites work:
-WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data connects directly to ZPTB only (not the old factory server): attendance Present/Late/Leave/Absent, quality Completion 完成率 (registered bundles / total imported bundles; a 500-bundle sample counts as 500 and is marked sample with the not-registered count), factory and per-group pass rates, today completed bundles/pieces and defect pieces from QC registration, overdue / due-within-3-days orders, warehouse low stock, FSA and NPS; no data shows --. Production output from the process table waits for the full import — the QC sample is never today's output.
+WORKBENCH 工作台 (hub): single login entry. Home shows 订单进度 Order Progress in FOUR separate boxes （制衣厂 Garment / 五金厂 Hardware / 家具厂 Furniture / 西装定制 Suit undelivered orders, never mixed; red = overdue or due within 3 days, yellow = due within 7 days; tap an order to open that factory's lookup; only factories the user may view are shown; only uploaded orders appear), 稽核分数排行榜 FSA leaderboard, then eight site cards: 订单下单 Place Order, 客户管理 Customers, 提货 Pickup (opens the pickup scanning screen directly), 仓储系统 Warehouse, 采购 Procurement, FSA稽核 FSA Audit, 考勤 Attendance, 设置 Settings. The office TV order big screen （订单全屏播放 Full Screen on the hub) rotates the same four categories separately — Garment, then Hardware, then Furniture, then Suit — each page titled by factory, 15 seconds a page, auto-refreshing; the FSA TV screen is separate. Tap your name at top right for 修改密码 Change Password / 退出登录 Log out. 设置 Settings groups: 账号与权限 (accounts, per-person permission switches incl. factory view/create/edit, CRM, 查看收款/收款， approvals and AI助手）, 审批 Approvals, 基础资料 Master Data (garment sizes/styles/colours; 下单选项 Order Options grouped Garment/Hardware/Furniture — admins add or remove dropdown options for hardware category/material/colour/surface treatment/unit and furniture category/board/colour/fabric/unit here; staff tap 刷新拉取 Refresh on the Orders page to get new options, then they work offline; 低库存设置 low-stock, FSA 稽核设置）, 学习 Learning (assign courses per person with deadlines), 通知 Notifications, 数据 Data （操作记录 audit log, 登录记录 login records, backup, 一键清空 Clear Data), 版本 Version last. Clear Data choices: all business data, or separately warehouse, procurement, suit, garment bulk orders, hardware orders, furniture orders, customers, surveys/NPS only, FSA deductions, approvals, notifications. Each asks twice and states what is kept: accounts and permissions, garment style library, hardware/furniture product libraries, FSA employee list, master-data options/settings and learning records/certificates are NEVER cleared. After a clear, phones drop the cleared on-device copies and old pending uploads on the next Refresh. Only uploaded data is visible to others. TV CONTROL 电视大屏控制 lives in Workbench 设置 Settings: only 老板 boss / 文员A Clerk A / 管理员 admin can use it （文员B and others cannot). Pair a factory-overview TV by entering the 6-digit pairing code shown on the TV (valid 10 minutes, one-time) and giving it a name; then send 刷新 refresh / 重启 restart / 清缓存 clear cache / 检查更新 check update / 隐藏画面 hide screen / 显示数据 show data commands (they queue while the TV is offline and run on reconnect), choose which modules show (orders, quality, team, attendance, OKR, trend, FSA, NPS, stock, due payments), set the announcement text, red thresholds and the on/off schedule, or unpair the TV. TV data connects directly to ZPTB only (not the old factory server): attendance Present/Late/Leave/Absent, quality Completion 完成率 on the TV only (bundles where every process has an end time OR a QC defect registration exists, either one counts, divided by distinct total bundles goods_id+bundling in the cutpart table; sample imports are marked sample; the workbench QC pages do not show Completion), factory and per-group pass rates, today completed bundles/pieces and defect pieces from QC registration, overdue / due-within-3-days orders, warehouse low stock, FSA and NPS; no data shows --. Production output from the process table waits for the full import — the QC sample is never today's output.
 PLACE ORDER 订单下单： tap 订单下单 then choose a factory — 制衣厂 Garment, 五金厂 Hardware or 家具厂 Furniture. 待审批 Pending Approvals sits on this choose-factory page (order edits/deletes, payment deletes and survey score changes waiting for approvers). Suit customisation lives INSIDE the Garment factory section, not on the hub. GARMENT BULK ORDERS 制衣大货下单： New order: choose new or returning customer （老客户 can be searched by name/phone to auto-fill), fill name/company/phone, delivery date, currency （克瓦查 Kwacha/USD/CNY/EUR), deposit. One order can have many style lines; each line: 款号 Style No. (hand-written, copy from old system), 类别 Category (e.g. 校服 School Uniform, 军队制服 Military Uniform), 款式 Style and 颜色 Colour from dropdowns or 自定义 Custom free text, fabric/accessories picked from warehouse stock (shows remaining/reserved/available) or customer-supplied, per-size quantities, process notes, attachments, unit price; totals and balance calculate automatically. 款式库 Style Library: search by style number/name/customer; typing a style number on the order auto-fills style/category/fabric/accessories/default price; 按此款下单 Order This Style starts an order pre-filled from the library. Only 文员A/admin can add or edit library styles. Save, then tap 一键上传服务器 One-Click Upload so others can see it (data is saved on the phone first; yellow upload button means pending). 查订单 Order Lookup: search, open order detail, upload 纸样 patterns, print/export 排产单 production sheet. Payments: open order detail, 收款记录 Payments card shows total/paid/owed; tap 付款 Payment, enter amount and currency (if different from order currency a live exchange rate shows beside the amount and can be edited), date, method, upload a receipt photo, save, then one-click upload. The deposit entered at order time already counts as the first payment — do not record it again. Deleting a payment needs 文员A/boss/admin approval. Editing or deleting an order, and changing order status （待生产 Pending/生产中 Producing/已交货 Delivered) as an ordinary clerk, also need approval from 文员A/boss/admin. Fabric usage is filled in later in Order Lookup; ordering does not deduct stock, outbound does.
 HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客户下单 New Customer Order, 老客户下单 Existing Customer Order, 产品库 Product Library, 查订单 Search Orders. New-customer orders save the customer into Customer Management automatically; existing-customer orders search and load the customer's details and history. Product Library: pick a product to auto-fill name/spec/price (still editable); staff with product permission can 新增产品 add products there, or type a line by hand on the order and tick 保存到产品库 Save to Product Library. Each line: hardware 类别 category / 材质 material / 颜色 colour / 表面处理 surface treatment / 单位 unit, furniture 类别 category / 板材木材 board/wood / 颜色 colour / 面料皮料 fabric/leather / 单位 unit — all dropdowns with a 自定义 Custom choice to type your own; furniture also 长宽高 dimensions and 定制要求 custom requirements, plus 是否送货安装 delivery/installation choice. 现货 in-stock and 定制 custom lines can mix on one order. Quantity x unit price, line amounts, total and balance calculate automatically. Delivery date/address/method, currency, 订金 deposit and later 付款 payments work like garment orders (deposit counts as first payment, do not record twice; deleting a payment or editing/deleting an order needs approval). Attachments: 添加附件图片/文件 Add Photos / Files button on the order and per item — drawings and sample photos by camera or album, several at once, max 10MB each, saved on device first. Partial delivery: record delivered and remaining quantities, status 部分交货 Partially Delivered; mark 已交货 Delivered only when everything is delivered, and photograph the customer's signed delivery note onto the order. 报价/订单确认单 quotation/order confirmation can be printed for the customer to confirm before production. Hardware and furniture do NOT show stock quantities — the Warehouse system is for the garment factory. Everything saves on the device first and is sent only on 一键上传服务器 Upload; 刷新拉取 Refresh pulls and merges the latest server data; it works offline, and staff must not clear browser data before uploading or un-uploaded entries are lost.
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
@@ -17152,8 +17512,10 @@ function tvDataUpdatedAt(body) {
 // data yet is null with a '--' display, never a sample figure.
 // Production output from the process table waits for the full
 // import (production_output.status = 'waiting_full_import'); the
-// imported QC sample (e.g. 500 bundles) is only the Completion
-// denominator, never today's output.
+// imported samples feed only the Completion rate (completed =
+// all processes ended OR QC-registered, deduped by bundle;
+// total = distinct goods_id+bundling in the cutpart table),
+// never today's output.
 function tvRateDisplay(rate) {
   return rate === null || rate === undefined ? '--'
     : `${Math.round(rate * 1000) / 10}%`;
@@ -17413,7 +17775,8 @@ async function tvOverviewData(db) {
     // Which TV figures are real ZPTB data now vs still waiting.
     data_status: {
       attendance: attendance.has_data ? 'real' : 'no_data',
-      qc_completion: qc && qc.has_data ? 'real_sample_basis' : 'no_data',
+      qc_completion: qc && qc.completion_rate !== null
+        ? (qc.sample ? 'real_sample_basis' : 'real') : 'no_data',
       qc_pass_rate: qc && qc.factory_pass_rate !== null ? 'real' : 'no_data',
       orders: orders.totals.has_data ? 'real' : 'no_data',
       warehouse_low_stock: warehouse.has_data ? 'real' : 'no_data',
