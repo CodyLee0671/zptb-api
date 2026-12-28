@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.10';
+const ZPTB_VERSION = '2026.12.28.11';
 
 // ---------- small helpers ----------
 
@@ -1550,13 +1550,13 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.10',
+    version: 'hub-2026.12.28.11',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
       {
-        en: 'PDA step-by-step pages (2026.12.28.10): the PDA home first row is now Stock In, Issue and Return side by side. Open one function and only that function shows — no other task buttons inside. Each step appears one at a time: scan the personal card first, then the order/book/bag code, and only then fill quantity and confirm. Forms no longer appear before scanning. Scan titles and Camera / Manual Entry buttons are centred and equal width. Please refresh the PDA once and check the version is 2026.12.28.10.',
-        zh: '巴枪一步一步操作（2026.12.28.10）：巴枪主页第一行改成入库、领料、退料三个并排，退料独立入口。点进哪个功能就只有哪个功能，里面不再出现其他功能。每一步一次只显示当前一步：先扫个人卡，再扫订单码/册子码/袋子码，扫对了才出现填数量和确认；还没扫码不会提前出现表单。扫码标题居中，摄像头扫码和手动输入按钮等宽占满。请在巴枪刷新一次，确认版本是 2026.12.28.10。',
+        en: 'Final confirm buttons (2026.12.28.11): Stock In, Issue and Return now end with one clear summary page and a big Confirm Stock In / Confirm Issue / Confirm Return button. Nothing is saved to stock before you tap confirm. After confirming, the record is saved on this device and shows how many items are waiting to upload. Label printing happens after Confirm Stock In; reprinting never stocks in twice. Warehouse exception titles are now plain Chinese + English, with remaining quantity, this quantity and the scanned code shown for checking. Please refresh once and check the version is 2026.12.28.11.',
+        zh: '最后确认按钮（2026.12.28.11）：入库、领料、退料最后都有汇总页和大按钮「确认入库 / 确认领料 / 确认退料」。没点确认前不写库存、不生成正式记录；点了确认才存到本机，并显示待上传几条。确认入库后才打印标签，重打不会重复入库。仓储异常标题改成人话中英文，并写清还剩多少、这次多少、扫的卷码/货号，方便核对。请刷新一次，确认版本是 2026.12.28.11。',
       },
       {
         en: 'Warehouse repeated-loading fix (2026.12.28.9): opening Warehouse on a computer no longer loops between sign-in redirects or stays on the loading screen when the network/API is slow. Sign-in exchange and API calls now time out instead of hanging, the warehouse home opens with local data while account refresh finishes in the background, and repeated redirect failures stop with a clear retry message. Do not clear browser data — pending uploads stay on the device. Please refresh once and check the version is 2026.12.28.9.',
@@ -9483,7 +9483,7 @@ HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客�
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.10): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once and keep working; switch person from home or restart/back inside the task. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.11): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once and keep working; switch person from home or restart/back inside the task. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then tap Confirm Stock In, print and stick the label, then finish — nothing is stocked before Confirm Stock In, reprinting never stocks twice; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and tap Confirm Issue on the summary page; accessories by quantity also end with Confirm Issue; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, then tap Confirm Return on the summary page; no remnant also ends with Confirm Return. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -11424,7 +11424,10 @@ function wh2FindRoll(ctx) {
       if (String(roll.code).toLowerCase() === code.toLowerCase()) return roll;
     }
   }
-  throw wh2Conflict('roll_not_found', '找不到这一卷布。Roll not found.');
+  const shown = code || id || '';
+  throw wh2Conflict('roll_not_found',
+    `找不到这一卷布${shown ? '：扫到 ' + shown : ''}。请核对卷码，或先上传入库再领料/退料。` +
+    `Roll not found${shown ? ': scanned ' + shown : ''}. Check the roll code, or upload the stock-in first.`);
 }
 function wh2FindBag(ctx) {
   const p = ctx.payload;
@@ -11613,9 +11616,11 @@ function wh2DomesticCheckForInbound(ctx, ref, item, domesticQty, phase, rollId =
   const pending = wh2DomesticPendingQty(ctx.state, ref.po.id, ref.row.lineKey, rollId);
   const committed = wh2Round((Number(check.stockedQty) || 0) + pending);
   if (committed + domesticQty > (Number(check.receivedQty) || 0) + 0.0005) {
+    const received = Number(check.receivedQty) || 0;
+    const remaining = wh2Round(Math.max(0, received - committed));
     throw wh2Conflict('domestic_exceeds_received',
-      `国内货还没查到这么多：已查收 ${check.receivedQty} ${check.unit || ''}，已入库 ${check.stockedQty}，待贴标 ${pending}。先查货再入库。` +
-      `Not enough checked in yet: received ${check.receivedQty}, stocked ${check.stockedQty}, pending label ${pending}. Check the goods first.`);
+      `入库超过已查收数量：货号 ${item.code || check.itemCode || ''}，采购单 ${ref.po.id || ''}，已查收 ${received} ${check.unit || ''}，已入库 ${check.stockedQty}，待贴标 ${pending}，还剩可入 ${remaining}，这次想入 ${domesticQty}。先查货更新实收并单独上传，再入库。` +
+      `Stock-in exceeds checked quantity: item ${item.code || check.itemCode || ''}, PO ${ref.po.id || ''}, received ${received}, stocked ${check.stockedQty}, pending label ${pending}, remaining ${remaining}, this stock-in ${domesticQty}. Update the check and upload it first.`);
   }
   return check;
 }
@@ -13454,12 +13459,32 @@ async function handleWarehouseV2Sync(req, env, user) {
     }
   };
   const recordConflict = async (op, payloadHash, err) => {
+    const p = (op && op.payload) || {};
+    const safe = (v, n = 128) => {
+      const t = v == null ? '' : String(v).trim().slice(0, n);
+      return /person|token|password|hash|signature/i.test(t) ? '' : t;
+    };
+    const context = {};
+    const put = (k, v) => { const t = safe(v); if (t) context[k] = t; };
+    put('operationType', op.type);
+    put('itemCode', p.itemCode || p.code);
+    put('rollCode', p.rollCode || p.code);
+    put('bagCode', p.bagCode);
+    put('orderNo', p.orderNo);
+    put('poId', p.poId || p.purchaseOrderId);
+    put('lineKey', p.lineKey);
+    put('actorName', p.actorName || p.actor || p.personName);
+    put('followClerk', p.followClerk || p.clerkName);
+    const qty = p.qty != null ? p.qty : (p.metres != null ? p.metres :
+      (p.returnedMetres != null ? p.returnedMetres : p.domesticQty));
+    if (qty != null && Number.isFinite(Number(qty))) context.qty = Number(qty);
     const exception = {
       id: `exc-${op.client_id}`.slice(0, 160),
       client_id: op.client_id,
       type: err.code || 'conflict',
       detail: err.message,
       operationType: op.type,
+      context,
       status: 'open',
       userId: user.id,
       username: user.username,
