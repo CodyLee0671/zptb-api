@@ -71,6 +71,10 @@ const SITE_PHOTO_PERMS = {
   warehouse: [
     ['warehouse', 'add'],
     ['warehouse', 'edit'],
+    ['warehouse2', 'catalogEdit'],
+    ['warehouse2', 'catalogManage'],
+    ['warehouse2', 'pdaDevice'],
+    ['warehouse2', 'pickup'],
   ],
   suit: [
     ['suit', 'create'],
@@ -135,6 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
+const ZPTB_VERSION = '2026.12.28.1';
 
 // ---------- small helpers ----------
 
@@ -217,6 +222,12 @@ function defaultPermissions(role) {
   if (role === 'admin') {
     return {
       warehouse: { view: true, add: true, edit: true, check: true, inbound: true, outbound: true, export: true, manage: true, pda: true },
+      // v41 warehouse v2: admins hold every warehouse2 switch except
+      // pdaDevice, which follows the explicit old warehouse.pda
+      // switch (Cody's is false, so the PDA entry stays hidden for
+      // her). parsePermissions applies that derivation when no
+      // warehouse2 object is stored.
+      warehouse2: { query: true, records: true, catalogEdit: true, catalogManage: true, export: true, pdaDevice: false, inbound: true, issue: true, returnFabric: true, pickup: true, count: true, domesticCheck: true, approve: true, tempGrant: true, cardManage: true },
       suit: { view: true, create: true, edit: true, export: true },
       procurement: { view: true, create: true, edit: true, export: true },
       bulk: { view: true, create: true, edit: true, approve: true, export: true, payment_view: true, payment_add: true },
@@ -237,12 +248,15 @@ function defaultPermissions(role) {
     };
   }
   return {
-    // outbound defaults to true for staff: every existing account was
-    // created before this key existed, so their stored JSON has no
-    // outbound field and they must keep being able to stock out.
-    // An admin can turn it off per user in the hub; the stored false
-    // then wins over this default (see normalizePermissions).
-    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: true, export: true, manage: false, pda: false },
+    // v41: warehouse.outbound no longer defaults to true when the
+    // stored JSON omits it. Old warehouse quantity writes are
+    // rejected entirely (warehouse_v2_required); the old object is
+    // kept only so old clients/history keep parsing.
+    warehouse: { view: true, add: true, edit: true, check: false, inbound: false, outbound: false, export: true, manage: false, pda: false },
+    // v41 warehouse v2 switches are opt-in in the stored shape;
+    // duty derivation for accounts stored before warehouse2 existed
+    // is in parsePermissions (deriveWarehouse2Permissions).
+    warehouse2: { query: false, records: false, catalogEdit: false, catalogManage: false, export: false, pdaDevice: false, inbound: false, issue: false, returnFabric: false, pickup: false, count: false, domesticCheck: false, approve: false, tempGrant: false, cardManage: false },
     suit: { view: true, create: true, edit: true, export: true },
     procurement: { view: true, create: true, edit: true, export: true },
     // bulk defaults to all-false here: access for accounts created
@@ -382,7 +396,84 @@ function deriveFactoryCrmPermissions(out, parsed, duty) {
     }
   }
 }
-function parsePermissions(raw, role, duty = '') {
+const WAREHOUSE2_KEYS = ['query', 'records', 'catalogEdit', 'catalogManage', 'export',
+  'pdaDevice', 'inbound', 'issue', 'returnFabric', 'pickup', 'count',
+  'domesticCheck', 'approve', 'tempGrant', 'cardManage'];
+function blankWarehouse2() {
+  const out = {};
+  for (const k of WAREHOUSE2_KEYS) out[k] = false;
+  return out;
+}
+// v41 warehouse2 duty derivation, applied ONLY when the stored JSON
+// has no warehouse2 object at all. An explicitly stored object is
+// authoritative (missing sub-keys stay false). Issue / returnFabric
+// account switches are never inferred for clerks or the boss:
+// issuing and returning fabric is done by the cutting / factory
+// head's personal card (or a temporary grant), not by a clerk
+// account. The baqiang device account gets pdaDevice only.
+function deriveWarehouse2Permissions(parsed, role, duty, username) {
+  const out = blankWarehouse2();
+  const oldWh = parsed && parsed.warehouse && typeof parsed.warehouse === 'object'
+    ? parsed.warehouse : {};
+  const name = String(username || '').trim().toLowerCase();
+  if (name === 'baqiang') {
+    out.pdaDevice = true;
+    return out;
+  }
+  if (role === 'admin') {
+    for (const k of WAREHOUSE2_KEYS) out[k] = true;
+    out.pdaDevice = oldWh.pda === true;
+    return out;
+  }
+  if (duty === '文员A') {
+    for (const k of ['query', 'records', 'catalogEdit', 'catalogManage', 'export',
+      'inbound', 'pickup', 'count', 'domesticCheck', 'approve', 'tempGrant',
+      'cardManage']) out[k] = true;
+    return out;
+  }
+  if (duty === '文员B' || duty === '文员' || name === 'test-pax') {
+    for (const k of ['query', 'records', 'catalogEdit', 'pickup', 'count',
+      'domesticCheck']) out[k] = true;
+    out.export = oldWh.export === true;
+    return out;
+  }
+  if (duty === '老板') {
+    for (const k of ['query', 'records', 'export', 'approve', 'tempGrant',
+      'cardManage']) out[k] = true;
+    return out;
+  }
+  if (duty === '程序员') {
+    for (const k of ['query', 'records', 'catalogEdit', 'catalogManage',
+      'export']) out[k] = true;
+    out.pdaDevice = oldWh.pda === true;
+    return out;
+  }
+  if (duty === '采购') {
+    // Procurement reads the catalog / domestic-check lines it needs
+    // (query + records follow old warehouse.view, domesticCheck
+    // follows old warehouse.check) but never gains count/issue.
+    out.query = oldWh.view === true;
+    out.records = oldWh.view === true;
+    out.domesticCheck = oldWh.check === true;
+    return out;
+  }
+  // Unknown duty: query only, and only when the old
+  // warehouse.view switch was on.
+  out.query = oldWh.view === true;
+  return out;
+}
+function storedWarehouse2(parsed, role, duty, username) {
+  const stored = parsed ? parsed.warehouse2 : null;
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+    return deriveWarehouse2Permissions(parsed, role, duty, username);
+  }
+  const out = blankWarehouse2();
+  for (const k of WAREHOUSE2_KEYS) {
+    if (typeof stored[k] === 'boolean') out[k] = stored[k];
+  }
+  return out;
+}
+function parsePermissions(raw, role, duty = '', username = '') {
   let parsed = null;
   try {
     parsed = JSON.parse(raw || '{}');
@@ -393,7 +484,12 @@ function parsePermissions(raw, role, duty = '') {
     // A corrupt/empty stored value must not widen a staff account.
     // Admins keep the historical all-true fallback for the seeded
     // v1-shaped row.
-    return role === 'admin' ? defaultPermissions('admin') : blankPermissions();
+    if (role === 'admin') {
+      const d = defaultPermissions('admin');
+      d.warehouse2 = deriveWarehouse2Permissions(null, role, duty, username);
+      return d;
+    }
+    return blankPermissions();
   }
   if (role === 'admin') {
     // Missing admin keys default to allowed (existing admins are not
@@ -406,6 +502,10 @@ function parsePermissions(raw, role, duty = '') {
     // v33: admins always hold every factory/CRM permission.
     for (const k of Object.keys(adminOut.factory)) adminOut.factory[k] = true;
     for (const k of Object.keys(adminOut.crm)) adminOut.crm[k] = true;
+    // v41: warehouse2 is NOT force-completed for admins — derive it
+    // from duty/old pda when absent, honour an explicit object
+    // (incl. explicit false switches) when stored.
+    adminOut.warehouse2 = storedWarehouse2(parsed, role, duty, username);
     return adminOut;
   }
   if (Object.keys(parsed).length === 0) {
@@ -413,22 +513,19 @@ function parsePermissions(raw, role, duty = '') {
     // the v33 factory/CRM + approval derivation still applies by
     // duty (there is no explicit object to be authoritative).
     const blank = blankPermissions();
+    blank.warehouse2 = deriveWarehouse2Permissions(parsed, role, duty, username);
     deriveFactoryCrmPermissions(blank, parsed, duty);
     const derived = duty === '老板' || duty === '文员A';
     for (const k of Object.keys(blank.approve)) blank.approve[k] = derived;
     return blank;
   }
   // Stored staff permissions are authoritative: missing keys are
-  // false, never auto-completed from the broad staff defaults. The
-  // one legacy exception is warehouse.outbound — accounts created
-  // before that key existed have no outbound field and must keep
-  // being able to stock out. New accounts are stored complete (see
-  // completePermissions), so an omitted outbound is explicit false.
+  // false, never auto-completed from the broad staff defaults.
+  // v41 removed the old warehouse.outbound missing-key exception:
+  // an omitted outbound is now explicit false (old warehouse writes
+  // are rejected anyway; see warehouseV2RequiredError).
   const out = normalizePermissions(role, parsed, blankPermissions());
-  const wh = parsed.warehouse;
-  if (!wh || typeof wh !== 'object' || typeof wh.outbound !== 'boolean') {
-    out.warehouse.outbound = true;
-  }
+  out.warehouse2 = storedWarehouse2(parsed, role, duty, username);
   // v10 legacy exception, same shape as outbound: accounts created
   // before bulk orders have NO bulk key in their stored JSON, so
   // their bulk access is derived from duty (existing 文员/文员A/文员B/
@@ -759,6 +856,53 @@ async function ensureAuxTables(db) {
       created_at INTEGER NOT NULL, decided_by TEXT, decided_at INTEGER)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_approvals_status ON factory_approval_requests(status, created_at)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_approvals_requester ON factory_approval_requests(requested_by, created_at)'),
+    // v41 warehouse v2 (2026.12.28.1): document-per-entity tables.
+    // Items and people (personal cards, hash only) survive a
+    // warehouse clear; rolls/bags/movements/checks/pickups/counts/
+    // approvals/exceptions/grants/operations are cleared with it.
+    // wh2_operations is the idempotency ledger (client_id PK);
+    // wh2_guard exists only so a batch can fail atomically when an
+    // optimistic version guard does not hold.
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_items (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_rolls (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_bags (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_movements (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_wh2_movements_updated ON wh2_movements(updated_at)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_people (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_grants (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_purchase_checks (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_pickups (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_counts (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_approvals (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_exceptions (
+      id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0, updated_by TEXT)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_operations (
+      client_id TEXT PRIMARY KEY, type TEXT NOT NULL,
+      payload_hash TEXT NOT NULL DEFAULT '', result TEXT NOT NULL,
+      user_id TEXT, created_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS wh2_guard (
+      x INTEGER NOT NULL CHECK (x = 1))`),
     // v32 what's-new announcement popup: one row per account+site+
     // version once confirmed, so it shows once even across devices.
     db.prepare(`CREATE TABLE IF NOT EXISTS announcement_seen (
@@ -970,7 +1114,7 @@ function publicUser(row) {
     role: row.role,
     duty: row.duty || '',
     disabled: row.disabled === 1,
-    permissions: parsePermissions(row.permissions, row.role, row.duty || ''),
+    permissions: parsePermissions(row.permissions, row.role, row.duty || '', row.username || ''),
     created_at: row.created_at,
   };
 }
@@ -1379,80 +1523,32 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026-12-24-courses-ai',
+    version: 'hub-2026.12.28.1',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
       {
-        en: 'Four new learning courses: Hardware Factory Orders, Furniture Factory Orders, Customers, and Follow-up Calls & NPS — real-page video lessons with tests and certificates. Assign them per person in Settings > Learning; nobody is assigned automatically. The AI assistant (star button) also knows the new features now: ask it how to order hardware, add a customer, calculate NPS, or what to say on a follow-up call. New AI analysis: tap the star and ask about overdue follow-ups and open low scores, hardware/furniture delivery and balance risks, customers who have not ordered for a long time, which customers to contact first, NPS trend, payment risk, abnormal orders, or sales trend — calculated from real uploaded data, amounts only with payment permission. Customer Management home has just a one-line reminder bar (important / long-time-no-order / cross-sell counts — tap to see the list), the customer list shows at most one small tag by the name (overdue balance first), and each customer page has one small line under the basic details; detailed analysis comes from asking the AI which customers to contact first. Sales trend lives only in the AI assistant — ask "Sales trend" for the four factories last-6-months mini bars, up/down and best sellers; no sales card on any page and the choose-factory page stays clean. Saving a garment/hardware/furniture order may show an anomaly reminder (price/quantity/delivery date/missing details) — go back and check, or confirm and save anyway; it never blocks saving.',
-        zh: '学习网站新增四门课：五金厂下单、家具厂下单、客户管理、电话回访与NPS，真实页面视频教学，带考试和证书。在设置→学习里逐人派课，不会自动派。AI助手（星星按钮）也学会新功能了：可以问它五金怎么下单、客户怎么添加、NPS怎么算、回访电话怎么说。AI分析也加上了：点星星问「待回访逾期和低分未处理」「五金家具交货和尾款风险」「客户多久没下单了」「哪些客户先联系」「NPS趋势」「回款风险」「异常订单」「销量趋势」，服务器按真实数据算、按权限显示金额。客户管理首页只有一行提醒条（重要客户X · 好久没下单X · 可介绍其他厂X，点开才看名单），客户列表名字旁最多一个小标签（尾款逾期优先），客户页基本资料卡底部一行小字（下单次数、最近下单、买过什么可介绍什么），详细分析点AI问「哪些客户先联系」才展开；销量趋势只在AI助手里，点星星问「销量趋势」看四厂近6个月小柱状图、升降和最好卖产品，页面上不加销量卡、选工厂页保持干净；三厂下单保存时单价/数量/交货日期/电话地址订金有异常会弹提醒，可返回检查也可确认继续保存，绝不拦截。',
+        en: 'Warehouse has been rebuilt (2026.12.28.1). Fabric is now tracked roll by roll: every roll gets its own label with its metres and lot number, and is issued whole to an order; leftover fabric comes back by scanning the same roll label and entering the remaining metres. Accessories are counted by quantity with one shared bag label per item. Finished goods go into the warehouse bag by bag (sizes inside each bag), and the customer pickup sheet has a pickup code: scan each bag, then the customer signs. Issuing and returning fabric needs the cutting / factory head personal card plus the clerk following to check; clerks cannot issue fabric with their account alone. Domestic goods are checked line by line against the purchase order and can arrive and be stocked in batches. Please tap Refresh / Pull in Warehouse once, and do not use the old warehouse pages to change quantities any more.',
+        zh: '仓储系统已重做（2026.12.28.1）。布料按每一卷管理：每卷有自己的标签，写明米数和缸号，整卷领给订单；裁完剩下的布扫原卷标签、填剩余米数退回。辅料按数量管理，同一种辅料共用一个袋子标签。成品按每一袋入库（写清每袋各码多少件），客户提货单上有提货码：逐袋扫码后客户签字。领布、退布必须扫裁床/工厂负责人的个人卡，文员跟着核对；文员账号自己不能领布。国内货对着采购单逐行查货，可以分批到、分批入库。请在仓储里点一次「刷新拉取」，不要再用旧仓储页面改数量。',
       },
       {
-        en: 'Fixed: after an admin clears data in the Hub, the Orders / Customers pages now pull the latest server data as soon as they open, so cleared customers and orders no longer linger from the on-device cache. Old pending uploads from before a clear are dropped instead of reviving cleared data. If you still see old entries, tap Refresh / Pull once.',
-        zh: '已修复：管理员在工作台清空数据后，订单/客户页面一打开就会拉服务器最新数据，已清空的客户和订单不会再留在本机缓存里显示。清空前的旧待上传会被丢掉，不会把已清空的数据传回来复活。如果还看到旧数据，点一次「刷新拉取」。',
+        en: 'On the PDA there is one device for the warehouse: scan your personal card once, then keep working on the same task (inbound, issue, return, pickup, count, domestic check) without scanning the card again; switch person or task in one tap. Work is saved on the device first and sent with Upload; if the server finds a conflict (for example the same roll was already issued) it will not overwrite — it records an exception for the approver to check. Personal cards are printed by Clerk A / boss / admin in card management; a reprint of a lost card needs a new card code from card management.',
+        zh: '巴枪全仓只有一台：扫一次个人卡，就可以一直做同一件事（入库、领料、退料、提货、盘点、国内查货），不用反复扫卡；换人或换任务点一下就行。操作先存巴枪本机，点上传才传服务器；服务器发现冲突（比如同一卷已被领走）不会覆盖，会记一条异常给审批人核对。个人卡由文员A/老板/管理员在卡片管理里打印；卡丢了要在卡片管理里换新码重新打印。',
       },
       {
-        en: 'Settings > Data > Clear Data now has more choices: clear Hardware orders, Furniture orders, Customers, Surveys / NPS, FSA deductions, Approvals or Notifications on their own. Each asks twice and says what is kept — accounts, style/product libraries, FSA employee list, settings and learning records are never cleared. Phones drop the cleared on-device copies and old pending uploads on the next Refresh / Pull.',
-        zh: '设置→数据→一键清空多了几个选项：可单独清空五金厂订单、家具厂订单、客户管理、满意度/NPS、FSA扣分、审批记录、通知。每个都两次确认并写清保留什么——账号、款式库/产品库、FSA员工名单、设置和学习记录永远不清。手机下次刷新拉取后，本机旧数据和旧待上传队列会一起清掉，不会复活。',
-      },
-      {
-        en: 'The office TV big screen now rotates four separate categories — Garment, Hardware, Furniture and Suit orders — never mixed, each page titled by factory. Hardware and Furniture order forms also have a clear Add Photos / Files button for drawings and sample photos (camera or album, saved on device, sent on Upload).',
-        zh: '办公室电视大屏现在按制衣、五金、家具、西装四类分开轮流播放，不混在一起，每页写清哪个厂。五金、家具下单也加了明显的「添加附件图片/文件」按钮，图纸样品照片可拍照或选相册，先存本机点上传才传。',
-      },
-      {
-        en: 'Hub home Order Progress now has four boxes — Garment, Hardware, Furniture and Suit undelivered orders — each with its own count, due dates and red/yellow urgency colours. Tap an order to open that factory\'s order lookup. You only see the factories you have permission for.',
-        zh: '工作台首页订单进度现在是四个框：制衣厂、五金厂、家具厂、西装定制未交货订单，每框有数量、交货日期和红黄到期提醒，点订单进对应工厂查订单。只显示你有权限看的工厂。',
-      },
-      {
-        en: 'Hardware and Furniture order fields (category, material, colour, surface treatment, board, fabric, unit) are now dropdowns with a Custom choice for typing your own. Admins can add or remove options in Hub Settings > Master Data, grouped by Garment / Hardware / Furniture factory; tap Refresh / Pull on the Orders page to get the latest options, which are then kept on the device for offline ordering.',
-        zh: '五金、家具下单的类别、材质、颜色、表面处理、板材、面料、单位现在可以下拉选择，也可以选「自定义」自己填。选项在工作台设置→基础资料里按制衣厂/五金厂/家具厂添加或删除；订单页点「刷新拉取」就能拿到最新选项，之后没网也能用本机存的选项下单。',
-      },
-      {
-        en: 'The Upload button text no longer gets cut off on phones, and Settings is regrouped: Accounts, Master Data, FSA, Learning, Notifications, Data, Version last.',
-        zh: '手机上「一键上传服务器」按钮文字不再被切掉；设置页重新分组：账号与权限、基础资料、FSA、学习、通知、数据，版本检查在最后。',
-      },
-      {
-        en: 'Customer Management, Hardware and Furniture now save on this device first: nothing is sent until you tap "Upload to server", and "Refresh / Pull" merges the latest server data back in. No live connection needed — made for slow network in Zambia.',
-        zh: '客户管理、五金、家具现在先存本机：填写的内容先保存在这台设备上，点「一键上传服务器」才会传上去；点「刷新拉取」会把服务器最新数据合并下来。赞比亚网络不好也不用实时在线。',
-      },
-      {
-        en: 'Please tap "Upload to server" before clearing browser data or changing device, otherwise entries not yet uploaded on this device will be lost.',
-        zh: '没上传前不要清浏览器数据或换设备，不然这台设备上还没传上去的内容会丢。',
-      },
-      {
-        en: 'Orders now cover all three factories: place garment, hardware and furniture orders from the Orders page, each with its own products, delivery tracking and payments.',
-        zh: '下单现在覆盖三个厂：制衣、五金、家具订单都在订单页下，各有产品、交货进度和收款记录。',
-      },
-      {
-        en: 'New Customer Management: one shared customer list for all three factories, with follow-up surveys and NPS scores after delivery. Low scores alert the boss and admin right away.',
-        zh: '新增客户管理：三个厂共用一份客户名单，交货后做回访调查和 NPS 评分，低分会马上通知老板和管理员。',
-      },
-      {
-        en: 'Order edits, deletes and survey score changes that need approval are waiting in Orders > Pending Approvals. Approvers decide there; applicants get a bell notification with the result.',
-        zh: '需要审批的订单修改、删除和调查分数修改，都在订单页的「待审批」里。审批人在那里处理，申请人会收到铃铛通知结果。',
-      },
-      {
-        en: 'The Custom Tailoring (suit) entry has moved inside the Garment Factory section of the Orders page.',
-        zh: '西装定制入口已搬到订单页的「制衣厂」里面。',
+        en: 'Stock Query shows one summary row per fabric/accessory; tap a fabric to see every roll still in the warehouse with its code, metres and lot (issued rolls are not listed). Records & Approvals shows movements, count differences, bag voids and conflicts for approvers to handle; nobody can approve their own request. If a page still looks old, tap Refresh / Pull once in Warehouse and check the version in Settings.',
+        zh: '仓库货物查询每种布料/辅料只显示一条汇总，点开布料能看到还在仓库的每一卷（卷号、米数、缸号；已领走的不显示）。记录/审批里有出入库记录、盘点差异、成品袋作废和冲突异常，给审批人处理；自己提交的不能自己批。如果页面还是旧的，在仓储点一次「刷新拉取」，并在设置里看版本号。',
       },
     ],
   },
   learn: {
-    version: 'learn-2026-12-24-courses',
+    version: 'learn-2026-12-28-warehouse',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
       {
-        en: 'Four new courses are here: Hardware Factory Orders, Furniture Factory Orders, Customers, and Follow-up Calls & NPS. The videos show the real pages step by step — how to order, add customers, make follow-up calls, and what NPS means and how it is calculated. Admins assign the new courses per person in Hub Settings > Learning; nobody is assigned automatically.',
-        zh: '新增四门课：五金厂下单、家具厂下单、客户管理、电话回访与NPS。视频用真实页面一步步演示怎么下单、怎么录客户、回访电话怎么说、NPS是什么怎么算。新课由管理员在工作台设置→学习里逐人派，不会自动派给任何人。',
-      },
-      {
-        en: 'The Learning site has a new unified look: same entry cards, icons and navy/gold colours throughout.',
-        zh: '学习网站换了统一新版面：入口卡、图标、藏青金黄配色全站一致。',
-      },
-      {
-        en: 'Learning reminders now only notify here on the Learning site. Please open the Learning site once so notifications line up again — no need to re-enable them.',
-        zh: '学习提醒现在只在学习网站通知。请把学习网站打开登录一次，通知就重新对上，不用重新开启。',
+        en: 'The Warehouse course has been remade for the new warehouse system (2026.12.28.1): fabric roll by roll with its own label, one PDA with personal cards, label first then confirm, issuing whole rolls to an order, returning leftover fabric, pickup with signature, domestic check and counting, and offline upload. The quiz questions are updated too. If you already finished the Warehouse course, your certificate stays valid — you do not need to take it again unless your admin assigns it.',
+        zh: '仓储课程已按新版仓储系统（2026.12.28.1）重做：布卷逐卷贴自己的标签、一台巴枪扫个人卡、先贴标再确认、整卷领给订单、退余布、提货签字、国内查货与盘点、离线上传。考试题也已更新。已经学完仓储课的，证书继续有效，不用重学，除非管理员重新派课。',
       },
     ],
   },
@@ -1643,18 +1739,18 @@ async function notifyNewPurchaseOrder(db, uploader, change) {
     if (!visibleTo || visibleTo.length === 0) return; // admin-only / nobody: notify nobody
     let rows;
     if (visibleTo.includes('*')) {
-      const res = await db.prepare('SELECT id, role, duty, permissions FROM users WHERE disabled = 0').all();
+      const res = await db.prepare('SELECT id, username, role, duty, permissions FROM users WHERE disabled = 0').all();
       rows = res.results || [];
     } else {
       const placeholders = visibleTo.map(() => '?').join(',');
       const res = await db
-        .prepare(`SELECT id, role, duty, permissions FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
+        .prepare(`SELECT id, username, role, duty, permissions FROM users WHERE disabled = 0 AND id IN (${placeholders})`)
         .bind(...visibleTo)
         .all();
       rows = res.results || [];
     }
     const recipients = rows
-      .filter((r) => hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'procurement', 'view'))
+      .filter((r) => hasPerm(parsePermissions(r.permissions, r.role, r.duty || '', r.username || ''), 'procurement', 'view'))
       .map((r) => r.id);
     for (const userId of recipients) {
       if (userId === uploader.id) continue;
@@ -1850,73 +1946,11 @@ async function collectItemThresholds(db) {
 // changes the settings. Best-effort: never throws, so an evaluation
 // failure can never fail the request that triggered it.
 async function evaluateLowStock(db, { excludeUserId = null } = {}) {
+  // v41: low stock is computed from warehouse v2 items/rolls/
+  // accessory movements. Best-effort: never throws, so an
+  // evaluation failure can never fail the request that triggered it.
   try {
-    const settings = await getLowStockSettings(db);
-    const latest = await collectLatestStock(db);
-    const itemThresholds = await collectItemThresholds(db);
-    // Recipients: the configured list (or the duty default), restricted
-    // to accounts that still exist and are enabled. The user whose push
-    // triggered this evaluation is included (owner decision 2026-12-05:
-    // the operator's own bell should ring too).
-    const enabledRes = await db.prepare('SELECT id FROM users WHERE disabled = 0').all();
-    const enabled = new Set((enabledRes.results || []).map((r) => r.id));
-    const recipients = settings.recipients.filter(
-      (id) => enabled.has(id) && id !== excludeUserId,
-    );
-    const alertRes = await db.prepare('SELECT code, notified FROM low_stock_alerts').all();
-    const prev = new Map((alertRes.results || []).map((r) => [r.code, r.notified === 1]));
-    const now = Date.now();
-    const seen = new Set();
-    for (const [code, info] of latest) {
-      seen.add(code);
-      const threshold = itemThresholds.has(code) ? itemThresholds.get(code) : settings.threshold;
-      const isLow = info.qty <= threshold;
-      const wasNotified = prev.get(code) === true;
-      if (isLow) {
-        let notified = wasNotified;
-        if (!wasNotified) {
-          const namePart = info.name ? `（${info.name}）` : '';
-          const unit = info.unit || '件';
-          const body = `库存不足：${code}${namePart}仅剩 ${info.qty} ${unit}，低于设定的 ${threshold} ${unit}。`;
-          let delivered = 0;
-          for (const userId of recipients) {
-            if (await notifyUser(db, {
-              userId,
-              type: 'low_stock',
-              title: '库存不足提醒',
-              body,
-              link: 'warehouse-lookup',
-              tableName: 'warehouse_sessions',
-            })) delivered++;
-          }
-          // Only a delivered notification consumes the episode. No
-          // recipients, or a failed write, leaves notified=0 so a later
-          // evaluation can still alert.
-          notified = delivered > 0;
-        }
-        await db
-          .prepare(
-            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = excluded.notified, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
-          )
-          .bind(code, notified ? 1 : 0, threshold, info.qty, now)
-          .run();
-      } else if (wasNotified) {
-        // Recovered above the threshold: the episode is over, so the
-        // next drop notifies again.
-        await db
-          .prepare(
-            'INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at) VALUES (?, 0, ?, ?, ?) ON CONFLICT(code) DO UPDATE SET notified = 0, threshold = excluded.threshold, quantity = excluded.quantity, updated_at = excluded.updated_at',
-          )
-          .bind(code, threshold, info.qty, now)
-          .run();
-      }
-    }
-    // Codes no longer in stock data: their episode is over too.
-    for (const code of prev.keys()) {
-      if (!seen.has(code)) {
-        await db.prepare('DELETE FROM low_stock_alerts WHERE code = ?').bind(code).run();
-      }
-    }
+    await evaluateLowStockV2(db);
   } catch {
     // swallow: low-stock evaluation must never break the request
   }
@@ -2014,6 +2048,20 @@ const BACKUP_TABLES = [
   ['factory_orders', 'SELECT id, factory, customer_id, data, updated_at, deleted, updated_by FROM factory_orders', false],
   ['crm_surveys', 'SELECT id, customer_id, order_source, order_id, factory, data, updated_at, deleted, updated_by FROM crm_surveys', false],
   ['factory_approval_requests', 'SELECT * FROM factory_approval_requests', false],
+  // v41 warehouse v2. wh2_people holds card code HASHES only (the
+  // raw code is never stored), so it is safe to export.
+  ['wh2_items', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_items', false],
+  ['wh2_rolls', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_rolls', false],
+  ['wh2_bags', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_bags', false],
+  ['wh2_movements', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_movements', false],
+  ['wh2_people', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_people', false],
+  ['wh2_grants', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_grants', false],
+  ['wh2_purchase_checks', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_purchase_checks', false],
+  ['wh2_pickups', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_pickups', false],
+  ['wh2_counts', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_counts', false],
+  ['wh2_approvals', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_approvals', false],
+  ['wh2_exceptions', 'SELECT id, data, updated_at, deleted, updated_by FROM wh2_exceptions', false],
+  ['wh2_operations', 'SELECT client_id, type, payload_hash, result, user_id, created_at FROM wh2_operations', false],
 ];
 const BACKUP_RETENTION_DAYS = 90;
 async function buildExport(db) {
@@ -2281,6 +2329,10 @@ async function reconcileWarehouseCodes(db, changes, registryStmts = [], warnings
 // a concurrent duplicate: a lost race re-reads the row and returns
 // the same 409 instead of a 500.
 async function handlePoStockIn(req, env, user) {
+  // v41: domestic stock-in now happens per PO line through
+  // warehouse v2 inbound operations; the old one-click flag write
+  // is rejected. The GET list stays as history.
+  throw warehouseV2RequiredError();
   if (!hasPerm(user.permissions, 'warehouse', 'inbound')) {
     throw new HttpError(403, 'forbidden', 'missing permission warehouse.inbound');
   }
@@ -2515,7 +2567,9 @@ async function handlePdaClerks(req, env, user) {
   // No admin bypass: the warehouse.pda switch binds admins too
   // (warehouse.manage still reads the roster to print it).
   const allowed = hasPerm(user.permissions, 'warehouse', 'pda') ||
-    hasPerm(user.permissions, 'warehouse', 'manage');
+    hasPerm(user.permissions, 'warehouse', 'manage') ||
+    wh2Perm(user, 'pdaDevice') || wh2Perm(user, 'catalogManage') ||
+    wh2Perm(user, 'cardManage');
   if (!allowed) throw new HttpError(403, 'forbidden', 'missing permission warehouse.pda （巴枪专用）');
   /* Roster: clerks A+B, the bosses （老板 duty — Mr alee and Qiao),
      and Cody herself, so they can also stock in/out on the PDA. */
@@ -2680,6 +2734,14 @@ async function handlePush(req, env, user) {
   if (!Array.isArray(changes)) throw new HttpError(400, 'invalid_request');
   if (changes.length > MAX_PUSH_CHANGES) {
     throw new HttpError(400, 'invalid_request', `too many changes (max ${MAX_PUSH_CHANGES})`);
+  }
+  // v41: old warehouse quantity writes are rejected wholesale
+  // (including catalog-only rows and tombstones) so the old tables
+  // can never become a second source of stock truth. Pull/history
+  // of the old tables stays available.
+  if (changes.some((c) => c && (c.table === 'warehouse_sessions' ||
+      c.table === 'warehouse_checks'))) {
+    throw warehouseV2RequiredError();
   }
   const now = Date.now();
   for (const c of changes) {
@@ -2996,7 +3058,10 @@ async function handlePull(req, env, user) {
     const alt = TABLE_PERMS[table].altView;
     if (!hasPerm(user.permissions, section, key) &&
         !(alt && hasPerm(user.permissions, alt[0], alt[1])) &&
-        !(TABLE_PERMS[table].pdaView && hasPerm(user.permissions, 'warehouse', 'pda'))) continue;
+        !(TABLE_PERMS[table].pdaView &&
+          (hasPerm(user.permissions, 'warehouse', 'pda') ||
+           wh2Perm(user, 'pdaDevice') || wh2Perm(user, 'query') ||
+           wh2Perm(user, 'records')))) continue;
     // Fetch one extra row per table to detect truncation. >=, not >:
     // a tombstone stamped in the same millisecond as the client's
     // watermark must not be skipped forever.
@@ -3080,7 +3145,10 @@ async function handlePhotoDownload(req, env, user) {
   const site = url.searchParams.get('site');
   if (!site || !SITE_VIEW_PERM[site]) throw new HttpError(400, 'invalid_request', 'unknown photo site');
   const [section, key] = SITE_VIEW_PERM[site];
-  if (!hasPerm(user.permissions, section, key)) {
+  const photoViewOk = hasPerm(user.permissions, section, key) ||
+    (site === 'warehouse' &&
+      (wh2Perm(user, 'query') || wh2Perm(user, 'pdaDevice')));
+  if (!photoViewOk) {
     throw new HttpError(403, 'forbidden', `missing permission ${section}.${key}`);
   }
   let objectKey;
@@ -3235,7 +3303,7 @@ async function handleAdminPatchUser(req, env, user, targetId) {
     // did not send keep their current value (an old account's
     // default-allowed outbound is not silently switched off by an
     // unrelated edit), explicit booleans win.
-    const perms = normalizePermissions(newRole, body.permissions, parsePermissions(target.permissions, target.role, typeof body.duty === 'string' ? body.duty : target.duty || ''));
+    const perms = normalizePermissions(newRole, body.permissions, parsePermissions(target.permissions, target.role, typeof body.duty === 'string' ? body.duty : target.duty || '', target.username || ''));
     sets.push('permissions = ?');
     params.push(JSON.stringify(perms));
   } else if (body.role !== undefined && body.role !== target.role) {
@@ -3456,6 +3524,9 @@ const TABLE_WRITE_PERMS = {
 async function handleDeleteRequestCreate(req, env, user) {
   const body = await readJson(req);
   const table = body.table;
+  if (table === 'warehouse_sessions' || table === 'warehouse_checks') {
+    throw warehouseV2RequiredError();
+  }
   if (typeof table !== 'string' || !TABLE_PERMS[table]) {
     throw new HttpError(400, 'invalid_request', 'unknown table');
   }
@@ -3658,6 +3729,10 @@ async function decideDeleteRequest(env, user, requestId, approve, { bulkOnly = f
   if (!request || (bulkOnly && request.table_name !== 'bulk_orders')) {
     throw new HttpError(404, 'not_found');
   }
+  if (approve && (request.table_name === 'warehouse_sessions' ||
+      request.table_name === 'warehouse_checks')) {
+    throw warehouseV2RequiredError();
+  }
   if (request.status !== 'pending') throw new HttpError(400, 'not_pending');
   const row = await env.DB.prepare(`SELECT id, data, deleted FROM ${request.table_name} WHERE id = ?`)
     .bind(request.row_id)
@@ -3834,6 +3909,7 @@ async function handleDecideBulkDeleteRequest(req, env, user, requestId, approve)
 // row_not_found), except creating needs warehouse.edit and the
 // duplicate-pending answer is 409, not 400.
 async function handleEditRequestCreate(req, env, user) {
+  throw warehouseV2RequiredError();
   if (!hasPerm(user.permissions, 'warehouse', 'edit') &&
       !hasPerm(user.permissions, 'warehouse', 'pda')) {
     throw new HttpError(403, 'forbidden', 'missing permission warehouse.edit');
@@ -4016,6 +4092,7 @@ async function handleListEditRequests(req, env, user) {
 }
 
 async function handleAdminApproveEditRequest(req, env, user, requestId) {
+  throw warehouseV2RequiredError();
   requireApprove(user, 'edit');
   const request = await env.DB.prepare('SELECT * FROM edit_requests WHERE id = ?')
     .bind(requestId)
@@ -4191,12 +4268,12 @@ async function notifyApprovers(db, approveKey, {
   const excluded = new Set(excludeIds);
   try {
     const res = await db
-      .prepare('SELECT id, role, duty, permissions FROM users WHERE disabled = 0')
+      .prepare('SELECT id, username, role, duty, permissions FROM users WHERE disabled = 0')
       .all();
     for (const r of res.results || []) {
       if (excluded.has(r.id)) continue;
       if (r.role === 'admin' ||
-          hasPerm(parsePermissions(r.permissions, r.role, r.duty || ''), 'approve', approveKey)) {
+          hasPerm(parsePermissions(r.permissions, r.role, r.duty || '', r.username || ''), 'approve', approveKey)) {
         await notifyUser(db, { userId: r.id, type, title, body, link, tableName });
       }
     }
@@ -7167,7 +7244,15 @@ const CLEAR_EPOCH_SCOPES = [
 const APPROVAL_TABLES = [
   'delete_requests', 'edit_requests', 'order_status_requests',
   'bulk_edit_requests', 'bulk_payment_delete_requests',
-  'factory_approval_requests',
+  'factory_approval_requests', 'wh2_approvals', 'wh2_exceptions',
+];
+// v41 warehouse v2 business tables cleared with the warehouse (and
+// all) scope. wh2_items (catalog) and wh2_people (personal cards)
+// are kept, like accounts and the style library.
+const WH2_CLEAR_TABLES = [
+  'wh2_rolls', 'wh2_bags', 'wh2_movements', 'wh2_grants',
+  'wh2_purchase_checks', 'wh2_pickups', 'wh2_counts',
+  'wh2_approvals', 'wh2_exceptions', 'wh2_operations',
 ];
 
 async function handleAdminClear(req, env, user) {
@@ -7188,11 +7273,16 @@ async function handleAdminClear(req, env, user) {
   const clearFsa = isAll || scope === 'fsa';
   const clearApprovals = isAll || scope === 'approvals';
   const clearAllNotifications = isAll || scope === 'notifications';
-  const now = Date.now();
+  const clearWarehouseV2 = isAll || scope === 'warehouse';
+  // Epoch must strictly increase even for two clears in one
+  // millisecond, so phones can always tell a new clear happened.
+  const prevEpochs = await readClearEpochs(env.DB);
+  const now = Math.max(Date.now(),
+    ...CLEAR_EPOCH_SCOPES.map((k) => (prevEpochs[k] || 0) + 1));
   await ensureAuxTables(env.DB);
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles']) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles', 'wh2_items', 'wh2_people', ...WH2_CLEAR_TABLES]) {
     has[t] = await optional(t);
   }
   const rowsOf = async (table, where = '', binds = []) => {
@@ -7290,6 +7380,21 @@ async function handleAdminClear(req, env, user) {
       collectPhotoKeys(r.pattern_files, keptKeys);
     }
   }
+  // Warehouse v2: signature/bag photos of cleared entities are
+  // candidates; catalog item photos and card records stay.
+  if (clearWarehouseV2) {
+    for (const t of WH2_CLEAR_TABLES) {
+      if (!has[t]) continue;
+      for (const r of await rowsOf(t)) collectPhotoKeys(r.data, candidateKeys);
+    }
+  }
+  for (const t of ['wh2_items', 'wh2_people']) {
+    if (has[t]) {
+      for (const r of await rowsOf(t)) {
+        if (r.deleted !== 1) collectPhotoKeys(r.data, keptKeys);
+      }
+    }
+  }
   // Orphan sweeps for single-owner file sites, still minus kept keys.
   const orphanSites = [];
   if (isAll || scope === 'bulk') orphanSites.push('bulk');
@@ -7319,6 +7424,11 @@ async function handleAdminClear(req, env, user) {
     add(table, env.DB.prepare(
       `UPDATE ${table} SET data = '{}', deleted = 1, updated_at = ?, updated_by = ?`,
     ).bind(now, user.id));
+  }
+  if (clearWarehouseV2) {
+    for (const t of WH2_CLEAR_TABLES) {
+      if (has[t]) add(t, env.DB.prepare(`DELETE FROM ${t}`));
+    }
   }
   if (factories.length && has.factory_orders) {
     const ph = factories.map(() => '?').join(',');
@@ -7404,16 +7514,19 @@ async function handleAdminClear(req, env, user) {
       ));
     } else {
       const legacySql = {
-        warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
+        warehouse: "type IN ('edit_request', 'edit_decision', 'low_stock', 'warehouse2_approval', 'warehouse2_approval_decision') OR link IN ('warehouse', 'warehouse-lookup', 'admin-edit-requests') OR (type = 'delete_request' AND body LIKE '%申请删除仓库盘点的一行数据%')",
         suit: "link = 'suit' OR (type = 'delete_request' AND body LIKE '%申请删除西装定制的一行数据%')",
         procurement: "type = 'po_new' OR link = 'procurement' OR (type = 'delete_request' AND body LIKE '%申请删除采购单的一行数据%')",
         bulk: "type IN ('order_status_request', 'order_status_decision', 'order_edit_request', 'order_edit_decision', 'payment_delete_request', 'payment_delete_decision') OR link = 'bulk' OR (type = 'delete_request' AND (body LIKE '%申请删除大货订单的一行数据%' OR body LIKE '%申请删除客户的一行数据%'))",
       };
       if (legacySql[scope]) {
-        const placeholders = tables.map(() => '?').join(',');
+        const notifTables = scope === 'warehouse'
+          ? [...tables, 'wh2_items', 'wh2_approvals', 'wh2_exceptions']
+          : tables;
+        const placeholders = notifTables.map(() => '?').join(',');
         add('notifications', env.DB.prepare(
           `DELETE FROM notifications WHERE table_name IN (${placeholders}) OR (table_name IS NULL AND (${legacySql[scope]}))`,
-        ).bind(...tables));
+        ).bind(...notifTables));
       } else if (scope === 'customers') {
         add('notifications', env.DB.prepare(
           "DELETE FROM notifications WHERE table_name IN ('crm_customers', 'crm_surveys') OR type IN ('crm_followup', 'crm_low_nps')",
@@ -7442,8 +7555,8 @@ async function handleAdminClear(req, env, user) {
   }
   if (has.audit_log && (isAll || CLEAR_SCOPE_TABLES[scope])) {
     const auditSql = {
-      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers', 'crm_customers', 'factory_orders', 'crm_surveys', 'fsa_deductions', 'factory_approval_requests') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update', 'clear') OR action LIKE 'crm_%' OR action LIKE 'factory_%' OR action IN ('fsa_deduct', 'fsa_deduction_cancel', 'fsa_deduction_uphold')",
-      warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
+      all: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'wh2_items', 'wh2_people', 'wh2_rolls', 'wh2_bags', 'wh2_movements', 'wh2_grants', 'wh2_purchase_checks', 'wh2_pickups', 'wh2_counts', 'wh2_approvals', 'wh2_exceptions', 'wh2_operations', 'suit_orders', 'purchase_orders', 'bulk_orders', 'customers', 'crm_customers', 'factory_orders', 'crm_surveys', 'fsa_deductions', 'factory_approval_requests') OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update', 'order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update', 'clear') OR action LIKE 'crm_%' OR action LIKE 'factory_%' OR action LIKE 'warehouse2_%' OR action IN ('fsa_deduct', 'fsa_deduction_cancel', 'fsa_deduction_uphold')",
+      warehouse: "table_name IN ('warehouse_sessions', 'warehouse_checks', 'wh2_items', 'wh2_people', 'wh2_rolls', 'wh2_bags', 'wh2_movements', 'wh2_grants', 'wh2_purchase_checks', 'wh2_pickups', 'wh2_counts', 'wh2_approvals', 'wh2_exceptions', 'wh2_operations') OR action LIKE 'warehouse2_%' OR action IN ('edit_request_create', 'edit_request_approve', 'edit_request_reject', 'po_stock_in', 'po_stock_in_duplicate', 'settings_update') OR (action = 'clear' AND (detail LIKE 'warehouse:%' OR detail LIKE 'all:%'))",
       suit: "table_name = 'suit_orders' OR (action = 'clear' AND (detail LIKE 'suit:%' OR detail LIKE 'all:%'))",
       procurement: "table_name = 'purchase_orders' OR action IN ('po_stock_in', 'po_stock_in_duplicate') OR (action = 'clear' AND (detail LIKE 'procurement:%' OR detail LIKE 'all:%'))",
       bulk: "table_name IN ('bulk_orders', 'customers') OR action IN ('order_status_change', 'order_status_request', 'order_status_approve', 'order_status_reject', 'order_edit_request', 'order_edit_approve', 'order_edit_reject', 'payment_delete', 'payment_delete_request', 'payment_delete_approve', 'payment_delete_reject', 'file_upload', 'bulk_config_update') OR (action = 'clear' AND (detail LIKE 'orders:%' OR detail LIKE 'all:%'))",
@@ -7530,13 +7643,16 @@ async function handleAdminBackup(req, env, user) {
 // site calls this on the goods-lookup page to learn the threshold
 // (it falls back to 10 when the call fails, e.g. before migrate-v4).
 async function handleGetSettings(req, env, user) {
-  if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'view')) {
-    throw new HttpError(403, 'forbidden', 'missing permission warehouse.view');
+  if (user.role !== 'admin' && !hasPerm(user.permissions, 'warehouse', 'view') &&
+      !wh2Perm(user, 'query') && !wh2Perm(user, 'pdaDevice')) {
+    throw new HttpError(403, 'forbidden', 'missing permission warehouse2.query');
   }
   const settings = await getLowStockSettings(env.DB);
   // Recipient ids are account metadata: only admins / warehouse
   // managers see them; plain warehouse viewers get the threshold.
-  const canSeeRecipients = user.role === 'admin' || hasPerm(user.permissions, 'warehouse', 'manage');
+  const canSeeRecipients = user.role === 'admin' ||
+    hasPerm(user.permissions, 'warehouse', 'manage') ||
+    wh2Perm(user, 'catalogManage') || wh2Perm(user, 'approve');
   return json(
     {
       low_stock_threshold: settings.threshold,
@@ -7708,7 +7824,7 @@ const LEARN_COURSES = [
   { id: 'overview', title_zh: '总介绍', title_en: 'Overview', duration_seconds: 348 },
   { id: 'bulk', title_zh: '大货下单', title_en: 'Bulk Orders', duration_seconds: 286 },
   { id: 'suit', title_zh: '西装定制', title_en: 'Suit Customisation', duration_seconds: 212 },
-  { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 275 },
+  { id: 'warehouse', title_zh: '仓储系统', title_en: 'Warehouse', duration_seconds: 278 },
   { id: 'procurement', title_zh: '采购', title_en: 'Procurement', duration_seconds: 137,
     // One course, two video versions (same quiz, same certificate,
     // one shared progress row). The learner picks a version when
@@ -7818,26 +7934,26 @@ const LEARN_QUESTIONS = {
     {"id": "suit-q20", "question_zh": "遇到问题找谁？", "question_en": "Who do you ask when there is a problem?", "options": [{"zh": "客户", "en": "The customer"}, {"zh": "管理员", "en": "The admin"}, {"zh": "版师", "en": "The pattern maker"}, {"zh": "没人", "en": "Nobody"}], "answer": 1},
   ],
   "warehouse": [
-    {"id": "warehouse-q1", "question_zh": "仓储系统主要做哪几件事？", "question_en": "What does the Warehouse system mainly do?", "options": [{"zh": "下单、审批、交货", "en": "Order, approve, deliver"}, {"zh": "入库、查货、出库、货物查询，外加出入库记录", "en": "Stock in, Check, Stock out, Lookup, plus movement records"}, {"zh": "采购、运输、到货", "en": "Purchase, ship, arrive"}, {"zh": "量体、选料、订单单", "en": "Measure, materials, sheet"}], "answer": 1},
-    {"id": "warehouse-q2", "question_zh": "入库第一步做什么？", "question_en": "What is the first step of stock-in?", "options": [{"zh": "新建入库表，逐行录货品、数量、颜色尺码、拍照", "en": "Create a stock-in sheet; enter items, qty, colour/size, photos row by row"}, {"zh": "直接放进仓库不用录", "en": "Put goods away without recording"}, {"zh": "先出库", "en": "Stock out first"}, {"zh": "先查货", "en": "Check first"}], "answer": 0},
-    {"id": "warehouse-q3", "question_zh": "入库确认后点什么？货号怎么来？", "question_en": "After confirming stock-in, what do you tap and where does the code come from?", "options": [{"zh": "点放入仓库，货号自动生成", "en": "Tap Put into warehouse; code is automatic"}, {"zh": "点删除，货号手写", "en": "Delete; write code by hand"}, {"zh": "不用点，货号客户给", "en": "Nothing; customer gives the code"}, {"zh": "点刷新", "en": "Refresh"}], "answer": 0},
-    {"id": "warehouse-q4", "question_zh": "同一种货再次入库，会沿用原来的货号。", "question_en": "The same goods stocked in again keep the original code.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 0},
-    {"id": "warehouse-q5", "question_zh": "入库表导出 Excel 有什么特点？", "question_en": "What does the exported stock-in Excel include?", "options": [{"zh": "只有数量", "en": "Quantities only"}, {"zh": "带照片，表头有日期和负责人", "en": "Photos, with date and person in charge in the header"}, {"zh": "只有货号", "en": "Codes only"}, {"zh": "什么都没有", "en": "Nothing"}], "answer": 1},
-    {"id": "warehouse-q6", "question_zh": "查仓库里已有的货，怎么做？", "question_en": "How do you check goods already in the warehouse?", "options": [{"zh": "选一张以前的入库表逐行核对，对打勾，不对打叉填新数量", "en": "Pick an old stock-in sheet; tick if right, cross and enter new qty if wrong"}, {"zh": "全部重新入库", "en": "Stock everything in again"}, {"zh": "只看总数", "en": "Check the total only"}, {"zh": "不用查", "en": "No checking needed"}], "answer": 0},
-    {"id": "warehouse-q7", "question_zh": "查完仓库货之后会发生什么？", "question_en": "What happens after checking warehouse goods?", "options": [{"zh": "什么都不发生", "en": "Nothing"}, {"zh": "自动导出查货表，数量写回库存", "en": "A check sheet exports and quantities write back to stock"}, {"zh": "库存清零", "en": "Stock resets to zero"}, {"zh": "订单自动交货", "en": "Orders deliver automatically"}], "answer": 1},
-    {"id": "warehouse-q8", "question_zh": "国内运过来的货，查货时选什么？", "question_en": "For goods shipped from China, what do you select when checking?", "options": [{"zh": "仓库货", "en": "Warehouse goods"}, {"zh": "国内运过去的，采购单自动带入", "en": "China-shipped goods; the PO loads automatically"}, {"zh": "新客户", "en": "New customer"}, {"zh": "历史订单", "en": "Order history"}], "answer": 1},
-    {"id": "warehouse-q9", "question_zh": "国内的货可以直接入库，不用先查。", "question_en": "Goods from China can be stocked in directly without checking.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
-    {"id": "warehouse-q10", "question_zh": "国内货逐行确认完数量后点什么？", "question_en": "After confirming China goods row by row, what do you tap?", "options": [{"zh": "一键入库", "en": "One-tap stock-in"}, {"zh": "删除采购单", "en": "Delete the PO"}, {"zh": "出库", "en": "Stock out"}, {"zh": "刷新", "en": "Refresh"}], "answer": 0},
-    {"id": "warehouse-q11", "question_zh": "国内货查出数量不对，会生成什么？", "question_en": "If China goods quantities differ, what is generated?", "options": [{"zh": "排产单", "en": "Production sheet"}, {"zh": "差异表", "en": "A discrepancy sheet"}, {"zh": "证书", "en": "A certificate"}, {"zh": "发票", "en": "An invoice"}], "answer": 1},
-    {"id": "warehouse-q12", "question_zh": "出库时填的数量超过库存会怎样？", "question_en": "What if the stock-out quantity exceeds stock?", "options": [{"zh": "照样出", "en": "It still goes out"}, {"zh": "系统拦住出不了", "en": "The system blocks it"}, {"zh": "库存变成负数", "en": "Stock goes negative"}, {"zh": "自动采购补货", "en": "It auto-purchases more"}], "answer": 1},
-    {"id": "warehouse-q13", "question_zh": "谁能做出库？", "question_en": "Who can stock out?", "options": [{"zh": "所有人", "en": "Everyone"}, {"zh": "只有有出库权限的人", "en": "Only users with outbound permission"}, {"zh": "只有客户", "en": "Only customers"}, {"zh": "没人能", "en": "Nobody"}], "answer": 1},
-    {"id": "warehouse-q14", "question_zh": "货物查询怎么查现库存？", "question_en": "How do you look up current stock?", "options": [{"zh": "搜货号看现库存", "en": "Search the code to see current stock"}, {"zh": "翻纸质账本", "en": "Search a paper ledger"}, {"zh": "问采购", "en": "Ask procurement"}, {"zh": "查不到", "en": "It cannot be looked up"}], "answer": 0},
-    {"id": "warehouse-q15", "question_zh": "货物查询里库存不足的货怎么显示？", "question_en": "How is low stock shown in lookup?", "options": [{"zh": "不显示", "en": "Hidden"}, {"zh": "红行排在最前", "en": "Red rows first"}, {"zh": "排在最后", "en": "Last"}, {"zh": "变灰色", "en": "Greyed out"}], "answer": 1},
-    {"id": "warehouse-q16", "question_zh": "在货物查询里改数量、颜色、尺码、备注，要什么？", "question_en": "Editing qty/colour/size/remark in lookup needs what?", "options": [{"zh": "直接改", "en": "Nothing; edit directly"}, {"zh": "管理员审批", "en": "Admin approval"}, {"zh": "客户同意", "en": "Customer consent"}, {"zh": "不能改任何东西", "en": "Nothing can be edited"}], "answer": 1},
-    {"id": "warehouse-q17", "question_zh": "货号也可以在货物查询里改。", "question_en": "The item code can also be edited in lookup.", "options": [{"zh": "对", "en": "True"}, {"zh": "错", "en": "False"}], "answer": 1},
-    {"id": "warehouse-q18", "question_zh": "出入库记录是什么样的？", "question_en": "What are the movement records like?", "options": [{"zh": "一条时间线，谁、什么时候、入了出了什么，点进去看明细", "en": "A timeline: who, when, what moved; tap for details"}, {"zh": "只有总数", "en": "Totals only"}, {"zh": "只有照片", "en": "Photos only"}, {"zh": "没有记录", "en": "No records"}], "answer": 0},
-    {"id": "warehouse-q19", "question_zh": "低库存提醒通知谁？", "question_en": "Who gets low-stock notifications?", "options": [{"zh": "所有客户", "en": "All customers"}, {"zh": "铃铛通知老板和采购", "en": "Boss and procurement via the bell"}, {"zh": "没人", "en": "Nobody"}, {"zh": "车间", "en": "The workshop"}], "answer": 1},
-    {"id": "warehouse-q20", "question_zh": "仓储的黄金法则是什么？", "question_en": "What is the warehouse golden rule?", "options": [{"zh": "做完点一键上传，黄色待上传，刷新只下载", "en": "Upload when done; yellow = pending; refresh only downloads"}, {"zh": "永远离线用", "en": "Always stay offline"}, {"zh": "每天清空库存", "en": "Clear stock daily"}, {"zh": "只导出 Excel", "en": "Excel only"}], "answer": 0},
+    {"id": "warehouse-q1", "question_zh": "新版仓储布料怎么管理？", "question_en": "How is fabric managed in the new Warehouse?", "options": [{"zh": "按总数记一个数", "en": "One total number"}, {"zh": "按每一卷管理，每卷有自己的标签和唯一码", "en": "Roll by roll; every roll has its own label and code"}, {"zh": "不用记", "en": "Not recorded"}, {"zh": "只记颜色", "en": "Colour only"}], "answer": 1},
+    {"id": "warehouse-q2", "question_zh": "手机或电脑上仓储有哪四个入口？", "question_en": "What are the four entries on phone/computer?", "options": [{"zh": "入库、领料、提货、盘点查货", "en": "Stock In, Issue, Pickup, Count/Check"}, {"zh": "货品资料、仓库货物查询、出入库记录、设置", "en": "Goods Catalog, Goods Lookup, Stock Movements, Settings"}, {"zh": "下单、客户、采购、FSA", "en": "Orders, Customers, Procurement, FSA"}, {"zh": "只有一个入口", "en": "Only one entry"}], "answer": 1},
+    {"id": "warehouse-q3", "question_zh": "巴枪主页四个大入口是什么？", "question_en": "What are the four big PDA entries?", "options": [{"zh": "入库、领料、提货、盘点查货", "en": "Stock In, Issue, Pickup, Count/Check"}, {"zh": "货品资料、查询、记录、设置", "en": "Catalog, Lookup, Records, Settings"}, {"zh": "下单、收款、交货、回访", "en": "Order, Pay, Deliver, Follow-up"}, {"zh": "打印、拍照、签字、上传", "en": "Print, Photo, Sign, Upload"}], "answer": 0},
+    {"id": "warehouse-q4", "question_zh": "全仓有几台巴枪？", "question_en": "How many PDAs does the warehouse have?", "options": [{"zh": "每人一台", "en": "One per person"}, {"zh": "一台，全仓共用", "en": "One, shared by the whole warehouse"}, {"zh": "三台", "en": "Three"}, {"zh": "不用巴枪", "en": "No PDA"}], "answer": 1},
+    {"id": "warehouse-q5", "question_zh": "扫一次个人卡之后，同一件事还要反复扫卡吗？", "question_en": "After scanning your card once, must you scan it again for the same task?", "options": [{"zh": "要，每扫一件货扫一次卡", "en": "Yes, before every item"}, {"zh": "不用，一直做同一件事，换人点一下就行", "en": "No; keep working, switch person in one tap"}, {"zh": "要扫客户的卡", "en": "Scan the customer's card"}, {"zh": "不用卡也能改数量", "en": "Quantities can change without a card"}], "answer": 1},
+    {"id": "warehouse-q6", "question_zh": "没有有权限的个人卡，能改库存数量吗？", "question_en": "Without a permitted personal card, can quantities be changed?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能", "en": "No"}], "answer": 1},
+    {"id": "warehouse-q7", "question_zh": "布卷入库要填什么？", "question_en": "What do you enter for a fabric roll stock-in?", "options": [{"zh": "只填颜色", "en": "Colour only"}, {"zh": "扫册子码，填这一卷的米数和缸号", "en": "Scan the book code; enter metres and lot number"}, {"zh": "填客户电话", "en": "Customer phone"}, {"zh": "什么都不填", "en": "Nothing"}], "answer": 1},
+    {"id": "warehouse-q8", "question_zh": "布卷什么时候才算入库、库存才增加？", "question_en": "When does a roll count as stocked in?", "options": [{"zh": "打印标签时", "en": "When the label prints"}, {"zh": "把标签贴好、点确认之后", "en": "After sticking the label on and confirming"}, {"zh": "货到门口时", "en": "When goods reach the door"}, {"zh": "上传之后才算", "en": "Only after upload"}], "answer": 1},
+    {"id": "warehouse-q9", "question_zh": "标签没打出来怎么办？", "question_en": "The label did not print. What do you do?", "options": [{"zh": "重新入库一次", "en": "Stock in again"}, {"zh": "补打同一张标签，不要重复入库", "en": "Reprint the same label; do not stock in again"}, {"zh": "手写一张", "en": "Write one by hand"}, {"zh": "不管了", "en": "Ignore it"}], "answer": 1},
+    {"id": "warehouse-q10", "question_zh": "辅料入库怎么管？", "question_en": "How are accessories stocked in?", "options": [{"zh": "每一颗一个码", "en": "One code per piece"}, {"zh": "按数量入库，同一种辅料共用一个袋子标签", "en": "By quantity; one shared bag label per item"}, {"zh": "不用入库", "en": "No stock-in"}, {"zh": "按米数", "en": "By metres"}], "answer": 1},
+    {"id": "warehouse-q11", "question_zh": "成品袋入库要写清什么？", "question_en": "What must a finished bag stock-in record?", "options": [{"zh": "只写总件数", "en": "Total pieces only"}, {"zh": "每一袋每个码多少件", "en": "How many pieces of each size in the bag"}, {"zh": "客户电话", "en": "Customer phone"}, {"zh": "布料缸号", "en": "Fabric lot"}], "answer": 1},
+    {"id": "warehouse-q12", "question_zh": "领布的正确顺序是什么？", "question_en": "What is the correct issue order?", "options": [{"zh": "先拿布再扫码", "en": "Take fabric, scan later"}, {"zh": "扫负责人个人卡→扫排产单订单码→逐卷扫标签整卷领", "en": "Head's card → order code on production sheet → scan each roll whole"}, {"zh": "文员账号直接领", "en": "Clerk account issues directly"}, {"zh": "扫客户卡→拿布", "en": "Customer card, then take fabric"}], "answer": 1},
+    {"id": "warehouse-q13", "question_zh": "领布时要填领多少米吗？", "question_en": "When issuing fabric, do you enter metres?", "options": [{"zh": "要，填领的米数", "en": "Yes, enter metres taken"}, {"zh": "不用，整卷领走", "en": "No; rolls are issued whole"}], "answer": 1},
+    {"id": "warehouse-q14", "question_zh": "文员账号自己能领布吗？", "question_en": "Can a clerk account issue fabric by itself?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能，要扫裁床/工厂负责人卡，文员跟着核对", "en": "No; the head's card is needed, clerk follows to check"}], "answer": 1},
+    {"id": "warehouse-q15", "question_zh": "裁完剩下的余布怎么退？", "question_en": "How is leftover fabric returned?", "options": [{"zh": "扔掉", "en": "Throw it away"}, {"zh": "裁床负责人扫原卷标签，填剩余米数退回", "en": "Cutting head scans the original roll label and enters remaining metres"}, {"zh": "重新入库成新卷", "en": "Stock in as a new roll"}, {"zh": "放车间不用管", "en": "Leave it in the workshop"}], "answer": 1},
+    {"id": "warehouse-q16", "question_zh": "客户提货的正确做法是什么？", "question_en": "What is the correct pickup process?", "options": [{"zh": "客户自己拿走就行", "en": "Customer just takes the bags"}, {"zh": "扫提货码→逐袋扫码→扫齐后客户签字", "en": "Scan pickup code → scan every bag → customer signs"}, {"zh": "只扫一袋代表全部", "en": "Scan one bag for all"}, {"zh": "先签字再找货", "en": "Sign first, find goods later"}], "answer": 1},
+    {"id": "warehouse-q17", "question_zh": "国内货查货在哪里做、怎么做？", "question_en": "Where and how are domestic goods checked?", "options": [{"zh": "直接入库不用查", "en": "Stock in directly, no check"}, {"zh": "在盘点查货里对着采购单逐行查，可分批到分批入库", "en": "In Count/Check, line by line against the PO; batches are OK"}, {"zh": "在客户管理里查", "en": "In Customers"}, {"zh": "打电话问采购", "en": "Phone purchasing"}], "answer": 1},
+    {"id": "warehouse-q18", "question_zh": "盘点发现数量有差异怎么办？", "question_en": "Count shows a difference. What happens?", "options": [{"zh": "自己改掉", "en": "Fix it yourself"}, {"zh": "提交等审批，审批人核对调账，自己不能批自己", "en": "Submit for approval; approver adjusts; never approve your own"}, {"zh": "不管", "en": "Ignore it"}, {"zh": "清零重来", "en": "Reset to zero"}], "answer": 1},
+    {"id": "warehouse-q19", "question_zh": "仓库货物查询里同一种布怎么显示？", "question_en": "How does the same fabric show in Goods Lookup?", "options": [{"zh": "每一卷一条，排很多条", "en": "One row per roll, many rows"}, {"zh": "只显示一条汇总，点进去看每一卷；已领走的不显示", "en": "One summary row; tap to see each roll; issued rolls hidden"}, {"zh": "不显示布料", "en": "Fabric is hidden"}, {"zh": "只显示已领走的", "en": "Only issued rolls show"}], "answer": 1},
+    {"id": "warehouse-q20", "question_zh": "没网时扫码记录怎么办？", "question_en": "No network: what happens to scan records?", "options": [{"zh": "不能干活", "en": "Work must stop"}, {"zh": "先存巴枪本机，黄色待上传，有网点上传；冲突不覆盖、记异常", "en": "Saved on the PDA, yellow pending; upload when back; conflicts never overwrite"}, {"zh": "记在纸上", "en": "Write on paper"}, {"zh": "自动删除", "en": "Auto-deleted"}], "answer": 1},
   ],
   "procurement": [
     {"id": "procurement-q1", "question_zh": "采购系统是给谁用的？", "question_en": "Who is the Procurement system for?", "options": [{"zh": "赞比亚车间", "en": "Zambia workshop"}, {"zh": "国内采购填采购单，赞比亚仓储查货入库", "en": "China purchasing writes POs; Zambia warehouse checks and stocks in"}, {"zh": "客户下单", "en": "Customers ordering"}, {"zh": "版师", "en": "Pattern makers"}], "answer": 1},
@@ -7998,12 +8114,12 @@ const LEARN_CHECKPOINTS = {
     {"id": "suit-cp6", "question_zh": "历史订单里有谁的订单？", "question_en": "Whose orders are in history?", "options": [{"zh": "只有自己的", "en": "Only yours"}, {"zh": "所有人的，自动同步", "en": "Everyone's, auto-synced"}], "answer": 1, "at_seconds": 130},
   ],
   "warehouse": [
-    {"id": "warehouse-cp1", "question_zh": "刚才讲的：入库确认后点什么？", "question_en": "Just covered: after confirming stock-in, tap?", "options": [{"zh": "放入仓库，货号自动生成", "en": "Put into warehouse; code automatic"}, {"zh": "删除", "en": "Delete"}, {"zh": "刷新", "en": "Refresh"}], "answer": 0, "at_seconds": 45},
-    {"id": "warehouse-cp2", "question_zh": "查仓库货时，数量不对怎么办？", "question_en": "When checking, if quantity is wrong?", "options": [{"zh": "打勾带过", "en": "Tick it anyway"}, {"zh": "打叉填新数量", "en": "Cross it and enter the new quantity"}], "answer": 1, "at_seconds": 75},
-    {"id": "warehouse-cp3", "question_zh": "国内货能直接入库吗？", "question_en": "Can China goods be stocked in directly?", "options": [{"zh": "能", "en": "Yes"}, {"zh": "不能，必须先逐行查货确认", "en": "No; check row by row first"}], "answer": 1, "at_seconds": 105},
-    {"id": "warehouse-cp4", "question_zh": "出库数量超库存会怎样？", "question_en": "Stock-out over available quantity?", "options": [{"zh": "系统拦住", "en": "The system blocks it"}, {"zh": "照样出", "en": "It goes out anyway"}], "answer": 0, "at_seconds": 130},
-    {"id": "warehouse-cp5", "question_zh": "货物查询里库存不足怎么显示？", "question_en": "How is low stock shown in lookup?", "options": [{"zh": "红行排最前", "en": "Red rows first"}, {"zh": "不显示", "en": "Hidden"}, {"zh": "排最后", "en": "Last"}], "answer": 0, "at_seconds": 155},
-    {"id": "warehouse-cp6", "question_zh": "改货物数量要谁审批？", "question_en": "Who approves editing item quantity?", "options": [{"zh": "不用审批", "en": "Nobody"}, {"zh": "管理员", "en": "The admin"}, {"zh": "客户", "en": "The customer"}], "answer": 1, "at_seconds": 170},
+    {"id": "warehouse-cp1", "question_zh": "刚才讲的：手机或电脑上仓储有几个入口？", "question_en": "Just covered: how many entries on phone/computer?", "options": [{"zh": "四个：货品资料、查询、记录、设置", "en": "Four: Catalog, Lookup, Records, Settings"}, {"zh": "七个", "en": "Seven"}, {"zh": "一个", "en": "One"}], "answer": 0, "at_seconds": 55},
+    {"id": "warehouse-cp2", "question_zh": "扫一次个人卡后，同一件事还要反复扫卡吗？", "question_en": "After scanning your card once, scan again for the same task?", "options": [{"zh": "要，每件货扫一次", "en": "Yes, every item"}, {"zh": "不用，一直做，换人点一下", "en": "No; keep working, switch in one tap"}], "answer": 1, "at_seconds": 75},
+    {"id": "warehouse-cp3", "question_zh": "布卷什么时候库存才增加？", "question_en": "When does roll stock increase?", "options": [{"zh": "打印标签时", "en": "When label prints"}, {"zh": "贴好标签点确认后", "en": "After sticking the label and confirming"}], "answer": 1, "at_seconds": 110},
+    {"id": "warehouse-cp4", "question_zh": "领布要扫谁的卡？", "question_en": "Whose card is scanned to issue fabric?", "options": [{"zh": "文员自己的账号就行", "en": "Clerk account is enough"}, {"zh": "裁床/工厂负责人卡，文员跟着核对", "en": "Cutting/factory head's card; clerk checks"}], "answer": 1, "at_seconds": 145},
+    {"id": "warehouse-cp5", "question_zh": "客户提货扫齐袋子后还要做什么？", "question_en": "After scanning all pickup bags, what next?", "options": [{"zh": "客户签字，签完才算交货", "en": "Customer signs; then delivered"}, {"zh": "直接让客户走", "en": "Let the customer leave"}], "answer": 0, "at_seconds": 180},
+    {"id": "warehouse-cp6", "question_zh": "盘点有差异、国内货查货，正确做法是？", "question_en": "Count differences and domestic check: correct way?", "options": [{"zh": "差异提交等审批；国内货逐行对采购单查", "en": "Submit differences for approval; check domestic goods line by line"}, {"zh": "自己改数量；国内货直接入库", "en": "Fix quantities yourself; stock domestic goods directly"}], "answer": 0, "at_seconds": 218},
   ],
   "procurement": [
     {"id": "procurement-cp1", "question_zh": "刚才讲的：采购系统是给谁用的？", "question_en": "Just covered: who uses Procurement?", "options": [{"zh": "国内采购填单，赞比亚查货入库", "en": "China writes POs; Zambia checks in"}, {"zh": "客户下单", "en": "Customers"}, {"zh": "版师", "en": "Pattern makers"}], "answer": 0, "at_seconds": 30},
@@ -8766,7 +8882,7 @@ async function handleLearnAdminAccess(req, env, user) {
   }
   const target = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(body.user_id).first();
   if (!target) throw new HttpError(404, 'not_found', 'unknown user');
-  const perms = parsePermissions(target.permissions, target.role, target.duty || '');
+  const perms = parsePermissions(target.permissions, target.role, target.duty || '', target.username || '');
   if (body.manage !== undefined && user.role !== 'admin' &&
       body.manage !== hasPerm(perms, 'learn', 'manage')) {
     throw new HttpError(403, 'forbidden', 'only an admin can grant or revoke learn.manage');
@@ -8787,7 +8903,7 @@ async function handleLearnAdminAccess(req, env, user) {
     tableName: 'users', rowId: target.id, detail: `${target.username} ${changes.join(' ')}`,
   });
   const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(target.id).first();
-  const updatedPerms = parsePermissions(updated.permissions, updated.role, updated.duty || '');
+  const updatedPerms = parsePermissions(updated.permissions, updated.role, updated.duty || '', updated.username || '');
   return json({
     user: publicUser(updated),
     learn_access: updated.role === 'admin' || hasPerm(updatedPerms, 'learn', 'access'),
@@ -9308,7 +9424,7 @@ HARDWARE & FURNITURE ORDERS 五金/家具下单： inside each factory: 新客�
 CUSTOMERS 客户管理： hub card 客户管理 Customers (not inside Place Order). List with search by name/phone/company and filters by business category （制衣/五金/家具/外贸 garment/hardware/furniture/foreign trade), area, type and status. Customer page: basic details on top, orders by category below （全部/制衣/五金/家具/外贸）, unfinished orders first, with progress and satisfaction/NPS. 添加客户 Add Customer records offline prospects before they order: company/shop, contact, phone, WhatsApp, city/area, address, customer type, 感兴趣分类 interested categories (multi-select across the four), visit date and clerk, notes, shop/name-card photos; required: name, phone, area, interested categories. Duplicate warning (same phone/company): use the existing customer first, force-create only if it is truly a different customer. Status: 潜在 potential / 已拜访 visited / 有兴趣 interested / 已报价 quoted / 已下单 ordered, plus 下次跟进 next follow-up date. 宣传导出 Marketing Export: filter by category/area/type/status and export only customers who agreed to receive marketing (do-not-contact excluded); the system does NOT send anything automatically — staff review the list and decide. Foreign trade is a customer category only; there is no foreign-trade ordering module. Customer data also saves on device first, Upload to share, Refresh to pull, works offline.
 FOLLOW-UP CALLS & NPS 电话回访与满意度： when an order is fully delivered it enters 待回访 Pending Follow-ups; reminder defaults to 2 days after delivery and the responsible clerk calls. Open the survey from the customer page or the order's 满意度 satisfaction entry. NPS question: how likely is the customer to recommend us to a friend or another business, 0 to 10. 9-10 = promoters 推荐者， 7-8 = passives 中立， 0-6 = detractors 不满意. NPS = promoter percentage minus detractor percentage, range -100 to 100. Example: 10 follow-ups, 6 promoters, 2 passives, 2 detractors => 60% - 20% = NPS 40. 个人 NPS personal NPS is for one customer; 整体 NPS overall NPS is per factory （制衣/五金/家具） across all its follow-ups; always look at the number of follow-ups too, few follow-ups means the score swings a lot. Call script points (give the English sentence when asked how to say it): open "Hello, this is [name] from ZPTB. I'm calling about your order delivered on [date]. Is now a good time?"; confirm receipt "Did you receive everything, and was the quantity correct?"; ask NPS "On a scale of 0 to 10, how likely are you to recommend us to a friend or another business?" — never lead the score or ask for 10; ask the reason "Thank you. May I ask the main reason for that score?" and record the customer's own words; rate 质量 quality / 交期 delivery / 服务 service / 价格 price from 1 to 5 one by one; if there was a problem ask after-sales "I'm sorry about that. How was our after-sales handling, and is the problem solved now?"; low score: apologise, never argue, "I'm very sorry we let you down. May I ask our manager to follow up with you?"; close "Is there anything else we can help with, or would you like a new quotation? Thank you for your time and your business. Goodbye." Busy customer: ask only the NPS score and reason, save, arrange a callback. Unreachable: record each attempt; after three failed attempts it does not count in NPS. Submitted surveys lock; changing a score needs approval. Low scores (6 or below) notify boss/admin and need a handling result recorded before they can be closed. Surveys save on device first, Upload to share.
 SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 start: 4 steps — customer info (incl. 交货日期 Delivery Date), measurements (fill what you have, cm), materials picked by warehouse code, order sheet. 查看历史订单 history: view/edit orders, change status （待生产/生产中/已交货）, export/import the Word order sheet for printing. History auto-syncs when online.
-WAREHOUSE 仓储系统： 入库 Inbound/count sheets, 查货 Check: check China goods line by line against the procurement PO (tick/cross quantities) before one-click stock-in — domestic goods cannot be stocked directly without checking. 货物查询 Goods Lookup: search current stock by code/name; low-stock items show first in red with 库存不足 tag. 出库 Outbound: record stock-out with quantity and remark (needs outbound permission); stock deducts on outbound. Manual one-click upload like bulk; refresh and upload buttons are on the same row. Editing uploaded records needs approval; item codes cannot be changed.
+WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1): normal home has four entries — 仓库货物查询 Stock Query (one summary row per fabric/accessory, tap to see every roll with its unique code/metres/lot; issued rolls are not shown), 货品资料 Catalog (clerks create/edit fabric/accessory items with photo and low-stock threshold), 国内查货 Domestic Check (check China goods line by line against the purchase order, received/shortage/damaged; goods can arrive and be stocked in batches, stocked never exceeds received), 记录/审批 Records & Approvals (movements, count differences, bag voids, exceptions; approvers cannot approve their own requests). PDA 巴枪 home: 入库 Inbound / 领料 Issue / 退料 Return / 盘点查货 Count & Check as four big entries, 仓库货物查询 Stock Query and 今日记录 Today side by side below, 打印机设置 Printer Settings as a flat bar at the bottom. One PDA only: scan the personal card once and keep working on the same task; switch person/task in one tap. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), print the roll label (choose copies), stick it on, then confirm — stock counts only after confirm; cancel keeps the record. Every roll has a unique code. Issue: scan the cutting/factory head personal card, scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type) and accessories by quantity; the clerk follows and checks. Lot-mix and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code and enter remaining metres; no remnant means close the roll. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (no inbound/issue/return/pickup) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin. Personal cards are printed in card management; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers and Follow-up Calls & NPS; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
@@ -9615,88 +9731,10 @@ async function aiDataContext(db, user, question) {
   }
 
   if (wantStock) {
-    if (!hasPerm(user.permissions, 'warehouse', 'view') && user.role !== 'admin') {
-      parts.push('The user has NO permission to view warehouse stock. Do not give any stock figures.');
-    } else {
-      const stock = await collectLatestStock(db);
-      const thresholds = await collectItemThresholds(db);
-      const settings = await getLowStockSettings(db);
-      const entries = [...stock.entries()].map(([code, info]) => ({ code, ...info }));
-      if (wantStale || wantReplenish) {
-        const movement = await aiWarehouseMovement(db);
-        const now = Date.now();
-        const enriched = entries.map((e) => {
-          const m = movement.get(e.code) || {};
-          const lastAt = m.lastMoveAt || m.lastSeenAt || 0;
-          return {
-            ...e,
-            name: e.name || m.name || '',
-            unit: e.unit || m.unit || '',
-            idleDays: lastAt ? Math.floor((now - lastAt) / 86400000) : null,
-            out30: m.out30 || 0,
-            out90: m.out90 || 0,
-          };
-        });
-        if (wantStale) {
-          const stale = enriched
-            .filter((e) => e.qty > 0 && e.idleDays !== null && e.idleDays >= 60)
-            .sort((a, b) => b.idleDays - a.idleDays);
-          parts.push('Slow-moving stock (qty > 0 and no stock-in/out movement for 60+ days): ' +
-            stale.length + '.' + (stale.length
-              ? '\n' + stale.slice(0, 20).map((e) =>
-                  `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | no movement for ${e.idleDays} day(s)`).join('\n')
-              : ' None.'));
-        }
-        if (wantReplenish) {
-          const rows = [];
-          for (const e of enriched) {
-            const threshold = thresholds.has(e.code) ? thresholds.get(e.code) : settings.threshold;
-            const dailyOut = e.out90 / 90;
-            const coverDays = dailyOut > 0 ? Math.floor(e.qty / dailyOut) : null;
-            const low = e.qty <= threshold;
-            if (!low && !(coverDays !== null && coverDays < 30)) continue;
-            const suggest = dailyOut > 0
-              ? Math.max(0, Math.ceil(dailyOut * 30 - e.qty))
-              : null;
-            rows.push({ ...e, threshold, coverDays, suggest });
-          }
-          rows.sort((a, b) => (a.coverDays === null ? 9999 : a.coverDays) -
-            (b.coverDays === null ? 9999 : b.coverDays));
-          parts.push('Replenishment check (low stock, or under 30 days of stock at the ' +
-            'last-90-days outbound rate; suggested qty is an estimate for ~30 days, ' +
-            'the human decides): ' + rows.length + ' item(s).' + (rows.length
-              ? '\n' + rows.slice(0, 20).map((e) =>
-                  `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | threshold ${e.threshold} | ` +
-                  `outbound last 90d ${e.out90}` +
-                  (e.coverDays !== null ? ` | ~${e.coverDays} day(s) of stock left` : ' | no recent outbound') +
-                  (e.suggest !== null && e.suggest > 0 ? ` | suggested restock ~${e.suggest} ${e.unit} (estimate)` : '')
-                ).join('\n')
-              : ' None.'));
-        }
-      }
-      // Plain stock lookup / low stock (original behaviour), skipped
-      // when the question was purely stale/replenishment analysis.
-      if (!wantStale && !wantReplenish) {
-        const cleaned = q.replace(/库存|还剩多少|还剩|低库存|多少|查询|查一下|查|stock|inventory|low|how much|how many|left|remaining/g, ' ');
-        const tokens = cleaned.split(/[\s,，。？?！!、:：;；/\\|()（）[\]"']+/).filter((t) => t.length >= 2);
-        let matched = tokens.length
-          ? entries.filter((e) => tokens.some((t) =>
-              e.code.toLowerCase().includes(t) || (e.name || '').toLowerCase().includes(t)))
-          : [];
-        const low = entries.filter((e) =>
-          e.qty <= (thresholds.has(e.code) ? thresholds.get(e.code) : settings.threshold));
-        if (matched.length) {
-          parts.push('Matching warehouse stock:\n' + matched.slice(0, 30)
-            .map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n'));
-        } else if (tokens.length && !has('低库存', 'low stock')) {
-          parts.push('No warehouse stock item matched the keyword in the question.');
-        }
-        if (has('低库存', 'low stock') || !matched.length) {
-          parts.push(`Low-stock items (at/below threshold): ${low.length}.` + (low.length
-            ? '\n' + low.slice(0, 30).map((e) => `${e.code} ${e.name || ''} | qty ${e.qty} ${e.unit || ''}`).join('\n')
-            : ' None.'));
-        }
-      }
+    try {
+      parts.push(await aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish));
+    } catch {
+      parts.push('Warehouse stock could not be loaded; suggest checking the Warehouse page directly. Do not invent figures.');
     }
   }
 
@@ -10352,6 +10390,3226 @@ return json({ reply: reply.trim()}, 200, req);
 }
 
 
+// ---------- v41 warehouse v2 (2026.12.28.1) ----------
+//
+// Roll-by-roll fabric, quantity accessories, finished-goods bags,
+// personal-card issuing/returning, domestic PO checks in batches,
+// pickup signing, count locks and approvals. One PDA on site, but
+// the server is still idempotent (client_id ledger) and
+// conflict-safe (optimistic version guards inside the write batch;
+// a conflict records an exception and never overwrites).
+// Old warehouse quantity writes (sync push to warehouse_sessions /
+// warehouse_checks, PO stock-in flag, edit/delete approvals) are
+// rejected with 409 warehouse_v2_required; pulls/history stay.
+
+const WH2_COLLECTIONS = {
+  items: 'wh2_items',
+  rolls: 'wh2_rolls',
+  bags: 'wh2_bags',
+  movements: 'wh2_movements',
+  people: 'wh2_people',
+  grants: 'wh2_grants',
+  purchaseChecks: 'wh2_purchase_checks',
+  pickups: 'wh2_pickups',
+  counts: 'wh2_counts',
+  approvals: 'wh2_approvals',
+  exceptions: 'wh2_exceptions',
+};
+const WH2_CARD_ROLES = ['inbound', 'issue', 'returnFabric', 'returnAccessory',
+  'pickup', 'count', 'domesticCheck'];
+const WH2_OP_TYPES = new Set([
+  'item_upsert', 'item_disable', 'item_merge',
+  'roll_inbound_prepare', 'roll_inbound_confirm', 'roll_inbound_cancel',
+  'accessory_inbound', 'accessory_issue', 'accessory_return',
+  'bag_inbound_prepare', 'bag_inbound_confirm', 'bag_inbound_cancel',
+  'bag_void_request', 'issue_roll', 'return_roll', 'close_roll_no_remnant',
+  'non_order_issue', 'pickup_create', 'pickup_scan', 'pickup_sign',
+  'pickup_void', 'count_start', 'count_scan', 'count_review',
+  'count_submit', 'domestic_check', 'approval_request', 'approval_decide',
+  'temp_grant_create', 'temp_grant_revoke', 'label_reprint',
+  'exception_resolve',
+]);
+
+class Wh2OpError extends Error {
+  constructor(code, message, conflict = false) {
+    super(message || code);
+    this.code = code;
+    this.conflict = conflict === true;
+    // persist=true: state changes made before the throw are kept
+    // (e.g. pickup signaturePending) together with the exception.
+    this.persist = false;
+  }
+}
+function wh2Conflict(code, message) { return new Wh2OpError(code, message, true); }
+function wh2Forbidden(message) { return new Wh2OpError('forbidden', message, false); }
+function warehouseV2RequiredError() {
+  const err = new HttpError(409, 'warehouse_v2_required',
+    '旧仓储数量写入已停用，请在新仓储系统里操作（刷新拉取后使用入库/领料/退料/提货）。' +
+    'Old warehouse quantity writes are disabled; use the new warehouse system ' +
+    '(Refresh / Pull, then Inbound / Issue / Return / Pickup).');
+  err.extra = { version: ZPTB_VERSION };
+  return err;
+}
+function wh2Perm(user, key) {
+  return hasPerm(user.permissions, 'warehouse2', key);
+}
+function wh2Clone(o) { return o == null ? o : JSON.parse(JSON.stringify(o)); }
+function wh2Str(v, max = 200) {
+  return typeof v === 'string' ? v.trim().slice(0, max) : '';
+}
+function wh2Num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+function wh2Round(n) { return Math.round(n * 1000) / 1000; }
+function wh2ValidId(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v);
+}
+// Scanned codes carry a prefix (ZPTB-ROLL:<code> etc.); stored entity
+// codes are bare. Accept either spelling everywhere.
+function wh2BareCode(v, prefix) {
+  let s = wh2Str(v, 160);
+  const p = prefix + ':';
+  if (s.toUpperCase().startsWith(p)) s = s.slice(p.length);
+  return s.trim();
+}
+function wh2UnitKind(unit) {
+  const u = String(unit || '').trim().toLowerCase();
+  if (['m', 'metre', 'metres', 'meter', 'meters', '米'].includes(u)) return 'metre';
+  if (['roll', 'rolls', '卷'].includes(u)) return 'roll';
+  return u;
+}
+
+async function loadWh2State(db) {
+  await ensureAuxTables(db);
+  const state = {
+    versions: new Map(), // collection:id -> row updated_at
+    orderVersions: new Map(),
+    operations: new Map(),
+    _dirty: new Map(),
+    _dirtyOrders: new Map(),
+  };
+  for (const [collection, table] of Object.entries(WH2_COLLECTIONS)) {
+    const res = await db.prepare(
+      `SELECT id, data, updated_at FROM ${table} WHERE deleted = 0`,
+    ).all();
+    const map = new Map();
+    for (const r of res.results || []) {
+      const data = parseDataObject(r.data);
+      if (!data) continue;
+      data.id = r.id;
+      map.set(r.id, data);
+      state.versions.set(collection + ':' + r.id, r.updated_at);
+    }
+    state[collection] = map;
+  }
+  const usersRes = await db.prepare(
+    'SELECT id, username, role, duty, permissions, disabled FROM users ORDER BY username ASC',
+  ).all();
+  state.users = usersRes.results || [];
+  const ordersRes = await db.prepare(
+    'SELECT id, data, updated_at FROM bulk_orders WHERE deleted = 0',
+  ).all();
+  state.orders = [];
+  state.orderByKey = new Map();
+  for (const r of ordersRes.results || []) {
+    const data = parseDataObject(r.data);
+    if (!data) continue;
+    const order = {
+      id: r.id, data,
+      orderNo: orderDisplayNo(data, r.id),
+      customer: wh2OrderCustomer(data),
+      status: typeof data.status === 'string' && data.status ? data.status : 'pending',
+    };
+    state.orders.push(order);
+    state.orderVersions.set(r.id, r.updated_at);
+    state.orderByKey.set(r.id.toLowerCase(), order);
+    state.orderByKey.set(String(order.orderNo).toLowerCase(), order);
+  }
+  const poRes = await db.prepare(
+    'SELECT id, data, updated_at FROM purchase_orders WHERE deleted = 0',
+  ).all();
+  state.purchaseOrders = [];
+  state.poById = new Map();
+  for (const r of poRes.results || []) {
+    const data = parseDataObject(r.data);
+    if (!data) continue;
+    const po = { id: r.id, data };
+    state.purchaseOrders.push(po);
+    state.poById.set(r.id, po);
+  }
+  return state;
+}
+function wh2OrderCustomer(data) {
+  const c = data.customer && typeof data.customer === 'object' ? data.customer : {};
+  return wh2Str(c.name || data.customer_name || data.customerName || data.name || '', 200) ||
+    wh2Str(c.company || data.company || '', 200);
+}
+function wh2FindOrder(state, ref) {
+  const key = wh2BareCode(ref, 'ZPTB-ORDER').toLowerCase();
+  return key ? state.orderByKey.get(key) || null : null;
+}
+
+// ----- personal cards (people) -----
+function wh2DefaultCardPerms(userRow) {
+  const perms = {};
+  for (const r of WH2_CARD_ROLES) perms[r] = false;
+  const duty = userRow.duty || '';
+  if (userRow.role === 'admin' || duty === '文员A') {
+    perms.inbound = true; perms.pickup = true;
+    perms.count = true; perms.domesticCheck = true;
+  } else if (duty === '文员B' || duty === '文员') {
+    perms.pickup = true; perms.count = true; perms.domesticCheck = true;
+  }
+  // 老板 / 程序员 / 采购 / unknown: no card quantity role is inferred.
+  // Issue/return is never inferred for any account; the cutting /
+  // factory head card (created in card management) carries it.
+  return perms;
+}
+// People = existing accounts synthesized as cards, merged with
+// wh2_people overrides (card hash/version, role edits, and extra
+// people such as cutting/factory heads who have no account).
+// The baqiang device account is not a person.
+function wh2People(state) {
+  const byId = new Map();
+  const byUserId = new Map();
+  for (const u of state.users) {
+    if (String(u.username || '').trim().toLowerCase() === 'baqiang') continue;
+    const person = {
+      id: u.id,
+      name: u.username,
+      username: u.username,
+      userId: u.id,
+      user_id: u.id,
+      duty: u.duty || '',
+      role: u.role,
+      permissions: wh2DefaultCardPerms(u),
+      cardVersion: 0,
+      cardCodeHash: null,
+      cardHash: null,
+      active: u.disabled !== 1,
+      source: 'account',
+    };
+    person.roles = person.permissions;
+    byId.set(person.id, person);
+    byUserId.set(u.id, person);
+  }
+  for (const override of state.people.values()) {
+    const linked = (override.userId && byUserId.get(override.userId)) ||
+      (override.user_id && byUserId.get(override.user_id)) ||
+      byId.get(override.id);
+    const base = linked || {
+      id: override.id, name: '', username: '', userId: null, user_id: null,
+      duty: '', role: '', permissions: {}, cardVersion: 0,
+      cardCodeHash: null, active: true, source: 'card',
+    };
+    const perms = {};
+    for (const r of WH2_CARD_ROLES) {
+      const src = override.permissions || override.roles || {};
+      perms[r] = typeof src[r] === 'boolean' ? src[r] : base.permissions[r] === true;
+    }
+    const person = {
+      ...base,
+      id: override.id || base.id,
+      name: wh2Str(override.name, 100) || base.name,
+      username: base.username || wh2Str(override.username, 100),
+      userId: override.userId || override.user_id || base.userId || null,
+      duty: wh2Str(override.duty, 64) || base.duty || '',
+      permissions: perms,
+      cardVersion: Number(override.cardVersion) || 0,
+      cardCodeHash: typeof override.cardCodeHash === 'string' ? override.cardCodeHash : null,
+      cardHash: typeof override.cardCodeHash === 'string' ? override.cardCodeHash : null,
+      active: override.active !== false && base.active !== false,
+      source: linked ? 'account' : 'card',
+      createdAt: override.createdAt || null,
+      updatedAt: override.updatedAt || null,
+    };
+    person.user_id = person.userId;
+    person.roles = person.permissions;
+    if (linked && linked.id !== person.id) byId.delete(linked.id);
+    byId.set(person.id, person);
+    if (person.userId) byUserId.set(person.userId, person);
+  }
+  return [...byId.values()].sort((a, b) =>
+    String(a.name).localeCompare(String(b.name)));
+}
+function wh2PersonById(state, id) {
+  return wh2People(state).find((p) => p.id === id) || null;
+}
+// Validate a scanned personal card. The raw code arrives in the sync
+// payload, is hashed here, and is never stored or logged.
+async function wh2ValidateCard(state, payload) {
+  const code = wh2Str(payload.cardCode || payload.personCode || payload.card_code, 300);
+  if (!code) {
+    throw new Wh2OpError('card_required',
+      '请先扫个人卡。Please scan a personal card first.');
+  }
+  const m = /^ZPTB-PERSON2:([^:]+):(\d+):(.+)$/.exec(code);
+  if (!m) {
+    throw new Wh2OpError('card_invalid',
+      '个人卡码不对，请重新扫卡。Invalid personal card code; please scan again.');
+  }
+  const [, personId, versionStr] = m;
+  const person = wh2PersonById(state, personId);
+  if (!person || !person.cardCodeHash) {
+    throw new Wh2OpError('card_invalid',
+      '这张个人卡还没有开通，请找文员A/老板/管理员在卡片管理里打印。' +
+      'This personal card is not set up yet; ask Clerk A / boss / admin to print it in card management.');
+  }
+  if (person.active === false) {
+    throw new Wh2OpError('card_disabled',
+      '这张个人卡已停用。This personal card is disabled.');
+  }
+  if (Number(versionStr) !== Number(person.cardVersion) ||
+      (await sha256Hex(code)) !== person.cardCodeHash) {
+    throw new Wh2OpError('card_invalid',
+      '个人卡已换新码，请扫新卡。This card code was replaced; please scan the new card.');
+  }
+  const claimed = wh2Str(payload.actorPersonId || payload.personId, 128);
+  if (claimed && claimed !== person.id) {
+    throw new Wh2OpError('card_mismatch',
+      '扫的卡和选择的人不一致。The scanned card does not match the selected person.');
+  }
+  return person;
+}
+function wh2FollowClerk(ctx, required) {
+  const raw = ctx.payload.followClerk ?? ctx.payload.follow_clerk;
+  let name = '';
+  if (typeof raw === 'string') name = raw.trim();
+  else if (raw && typeof raw === 'object') name = wh2Str(raw.name || raw.username || raw.id, 100);
+  if (!name && !wh2Perm(ctx.user, 'pdaDevice')) name = ctx.user.username;
+  if (required && wh2Perm(ctx.user, 'pdaDevice') && !name) {
+    throw new Wh2OpError('follow_clerk_required',
+      '领/退料要有跟随核对的文员。A following clerk is required for issue/return.');
+  }
+  return name || null;
+}
+// Quantity action gate: a scanned card with the role is always
+// required. On a normal account the matching warehouse2 account
+// switch must also be on (an admin account cannot bypass the card);
+// on the PDA device account the card alone decides.
+async function wh2CardGate(ctx, accountKey, cardRoles, opts = {}) {
+  const isDevice = wh2Perm(ctx.user, 'pdaDevice');
+  if (!isDevice && accountKey && !wh2Perm(ctx.user, accountKey)) {
+    throw wh2Forbidden(
+      `missing permission warehouse2.${accountKey} （仓储权限不足）`);
+  }
+  const person = await wh2ValidateCard(ctx.state, ctx.payload);
+  const roles = Array.isArray(cardRoles) ? cardRoles : [cardRoles];
+  let granted = roles.some((r) => person.permissions[r] === true);
+  let grant = null;
+  if (!granted && roles.includes('issue')) {
+    grant = wh2ActiveGrant(ctx.state, person.id, ctx.payload.orderNo);
+    granted = !!grant;
+  }
+  if (!granted) {
+    throw wh2Forbidden(
+      `${person.name} 的个人卡没有${roles.join('/')}权限。` +
+      `${person.name}'s card has no ${roles.join('/')} permission.`);
+  }
+  ctx.actorPerson = person;
+  ctx.tempGrant = grant;
+  ctx.followClerk = wh2FollowClerk(ctx, opts.followRequired === true);
+  return person;
+}
+// Clerk actions (catalog/domestic/count/pickup): the account switch
+// decides on a normal account; on the PDA the scanned card decides.
+async function wh2ClerkGate(ctx, accountKey, cardRole) {
+  if (wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, accountKey)) {
+    return wh2CardGate(ctx, null, cardRole);
+  }
+  if (!wh2Perm(ctx.user, accountKey)) {
+    throw wh2Forbidden(
+      `missing permission warehouse2.${accountKey} （仓储权限不足）`);
+  }
+  ctx.followClerk = wh2FollowClerk(ctx, false);
+  if (ctx.payload.cardCode || ctx.payload.personCode || ctx.payload.card_code) {
+    const person = await wh2ValidateCard(ctx.state, ctx.payload);
+    if (cardRole && person.permissions[cardRole] !== true) {
+      throw wh2Forbidden(
+        `${person.name} 的个人卡没有${cardRole}权限。` +
+        `${person.name}'s card has no ${cardRole} permission.`);
+    }
+    ctx.actorPerson = person;
+    return person;
+  }
+  ctx.actorPerson = null;
+  return null;
+}
+function wh2ActiveGrant(state, personId, orderNo) {
+  const now = Date.now();
+  for (const g of state.grants.values()) {
+    if (g.personId !== personId || g.action !== 'issue') continue;
+    if (g.revoked === true || g.status === 'revoked') continue;
+    if (Number(g.expiresAt) && Number(g.expiresAt) <= now) continue;
+    if (g.orderNo && orderNo &&
+        String(g.orderNo).toLowerCase() !== String(orderNo).toLowerCase()) continue;
+    if (g.orderNo && !orderNo) continue;
+    return g;
+  }
+  return null;
+}
+
+// ----- orders / purchase orders (lite, no phone/money) -----
+function wh2PlannedRef(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    return raw.trim() ? { name: raw.trim() } : null;
+  }
+  if (typeof raw !== 'object') return null;
+  const ref = {
+    itemId: wh2Str(raw.itemId || raw.item_id || raw.id, 128) || null,
+    code: wh2Str(raw.code || raw.itemCode || raw.item_code ||
+      raw.warehouse_code || raw.fabric_code || raw.fabricCode, 64) || null,
+    name: wh2Str(raw.name || raw.nameZh || raw.nameEn || raw.fabric ||
+      raw.accessory, 200) || null,
+    unit: wh2Str(raw.unit, 20) || null,
+    customerSupplied: raw.customerSupplied === true || raw.customer_supplied === true ||
+      raw.own === true || raw.ownership === 'customer',
+  };
+  const total = wh2Num(raw.plannedQty ?? raw.planned_qty ?? raw.usage_total ??
+    raw.total_usage ?? raw.usage ?? raw.fabric_usage ?? raw.fabricUsage ??
+    raw.qty ?? raw.quantity);
+  if (Number.isFinite(total)) ref.plannedQty = wh2Round(total);
+  const perPiece = wh2Num(raw.usage_per_piece ?? raw.per_piece ?? raw.fabric_per_piece);
+  if (Number.isFinite(perPiece)) ref.usagePerPiece = perPiece;
+  return (ref.itemId || ref.code || ref.name) ? ref : null;
+}
+function wh2OrderItemsLite(data) {
+  const items = Array.isArray(data.items) ? data.items : [];
+  return items.filter((it) => it && typeof it === 'object').map((it) => {
+    const sizes = it.sizes && typeof it.sizes === 'object' && !Array.isArray(it.sizes)
+      ? it.sizes : {};
+    let qty = 0;
+    for (const v of Object.values(sizes)) qty += Number(v) || 0;
+    if (!qty) qty = Number(it.qty ?? it.quantity) || 0;
+    const fabricRaw = it.fabric && typeof it.fabric === 'object'
+      ? it.fabric
+      : {
+          name: typeof it.fabric === 'string' ? it.fabric : '',
+          code: it.fabric_code || it.fabricCode || it.warehouse_code || '',
+          itemId: it.fabric_item_id || it.fabricItemId || '',
+          usage: it.fabric_usage ?? it.usage ?? it.fabricUsage,
+          usage_per_piece: it.usage_per_piece ?? it.fabric_per_piece,
+          customerSupplied: it.fabric_customer_supplied === true ||
+            it.customer_supplied_fabric === true,
+        };
+    const fabric = wh2PlannedRef(fabricRaw);
+    if (fabric && fabric.plannedQty === undefined &&
+        fabric.usagePerPiece !== undefined && qty > 0) {
+      fabric.plannedQty = wh2Round(fabric.usagePerPiece * qty);
+    }
+    let accessories = [];
+    const accRaw = it.accessories;
+    if (Array.isArray(accRaw)) accessories = accRaw.map(wh2PlannedRef).filter(Boolean);
+    else if (typeof accRaw === 'string' && accRaw.trim()) {
+      accessories = accRaw.split(/[,，、;；]/).map((x) => wh2PlannedRef(x)).filter(Boolean);
+    }
+    for (const acc of accessories) {
+      if (acc.plannedQty === undefined && acc.usagePerPiece !== undefined && qty > 0) {
+        acc.plannedQty = wh2Round(acc.usagePerPiece * qty);
+      }
+    }
+    return {
+      styleNo: wh2Str(it.style_no || it.styleNo, 64) || null,
+      style: wh2Str(it.style, 200) || null,
+      category: wh2Str(it.category, 200) || null,
+      color: wh2Str(it.color, 100) || null,
+      sizes,
+      qty,
+      fabric,
+      accessories,
+      usage: fabric ? (fabric.plannedQty ?? null) : null,
+    };
+  });
+}
+function wh2OrdersLite(state) {
+  return state.orders.map((o) => ({
+    id: o.id,
+    order_no: o.orderNo,
+    orderNo: o.orderNo,
+    customer: o.customer,
+    status: o.status,
+    deliveryDate: wh2Str(o.data.delivery_date || o.data.deliveryDate, 32) || null,
+    responsibleClerk: wh2Str(o.data.responsible_clerk || o.data.responsibleClerk ||
+      o.data.taken_by || o.data.takenBy, 100) || null,
+    items: wh2OrderItemsLite(o.data),
+  }));
+}
+function wh2PoRowsLite(po) {
+  const rows = Array.isArray(po.data.rows) ? po.data.rows
+    : Array.isArray(po.data.items) ? po.data.items : [];
+  return rows.filter((r) => r && typeof r === 'object').map((r, i) => {
+    const code = wh2Str(r.code || r.itemCode || r.item_code || r.newCode, 64) || null;
+    const lineKey = wh2Str(r.lineKey || r.line_key || r.id || r.line_id, 128) ||
+      `${i + 1}:${code || wh2Str(r.name, 64) || 'row'}`;
+    return {
+      lineKey,
+      itemId: wh2Str(r.itemId || r.item_id, 128) || null,
+      itemCode: code,
+      code,
+      nameZh: wh2Str(r.nameZh || r.name_zh || r.name, 200) || null,
+      nameEn: wh2Str(r.nameEn || r.name_en, 200) || null,
+      name: wh2Str(r.name || r.nameZh || r.nameEn, 200) || null,
+      kind: r.kind === 'fabric' || r.kind === 'accessory' ? r.kind : null,
+      orderedQty: Number.isFinite(wh2Num(r.qty ?? r.quantity ?? r.orderedQty))
+        ? wh2Round(wh2Num(r.qty ?? r.quantity ?? r.orderedQty)) : 0,
+      unit: wh2Str(r.unit, 20) || null,
+      color: wh2Str(r.color, 100) || null,
+      spec: wh2Str(r.spec || r.specification, 200) || null,
+      lowThreshold: Number.isFinite(wh2Num(r.low_stock_threshold ?? r.lowThreshold))
+        ? wh2Num(r.low_stock_threshold ?? r.lowThreshold) : null,
+    };
+  });
+}
+function wh2PurchaseOrdersLite(state, user) {
+  const canProcurement = hasPerm(user.permissions, 'procurement', 'view');
+  const canDomestic = wh2Perm(user, 'domesticCheck');
+  const isDevice = wh2Perm(user, 'pdaDevice');
+  if (!canProcurement && !canDomestic && !isDevice) return [];
+  const out = [];
+  for (const po of state.purchaseOrders) {
+    // Account viewers (procurement view or domestic-check) keep the
+    // per-PO audience list; only the PDA device sees every PO line
+    // (no prices) so it can check goods whoever the PO was
+    // addressed to.
+    if (!isDevice && !canSeePurchaseOrder(user, po.data)) continue;
+    const d = po.data;
+    out.push({
+      id: po.id,
+      poNo: wh2Str(d.po_no || d.poNo || d.no || d.number, 64) || po.id,
+      supplier: wh2Str(d.supplier || d.supplier_name, 200) || null,
+      shipDate: wh2Str(d.shipDate || d.shippingDate || d.date, 32) || null,
+      eta: wh2Str(d.eta || d.ETA, 32) || null,
+      transport: d.transport === 'air' || d.shipMethod === 'air' ? 'air' : 'sea',
+      container: wh2Str(d.container || d.containerNo, 64) || null,
+      status: wh2Str(d.status, 32) || null,
+      rows: wh2PoRowsLite(po),
+    });
+  }
+  return out;
+}
+
+// ----- items / stock summary -----
+function wh2ResolveItemId(state, itemId) {
+  let id = itemId;
+  const seen = new Set();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const item = state.items.get(id);
+    if (!item || !item.mergedInto) break;
+    id = item.mergedInto;
+  }
+  return id;
+}
+function wh2FindItem(state, ref) {
+  if (!ref) return null;
+  const idRef = typeof ref === 'object' ? (ref.itemId || ref.id) : null;
+  if (idRef && state.items.has(idRef)) {
+    return state.items.get(wh2ResolveItemId(state, idRef)) || null;
+  }
+  const codeRef = wh2BareCode(
+    typeof ref === 'object' ? (ref.code || ref.itemCode) : ref, 'ZPTB-ITEM');
+  if (codeRef) {
+    for (const item of state.items.values()) {
+      if (String(item.code).toLowerCase() === codeRef.toLowerCase()) {
+        return state.items.get(wh2ResolveItemId(state, item.id)) || item;
+      }
+    }
+  }
+  const nameRef = typeof ref === 'object' ? wh2Str(ref.name, 200) : '';
+  if (nameRef) {
+    for (const item of state.items.values()) {
+      if (item.active === false) continue;
+      if ([item.nameZh, item.nameEn].some((n) =>
+        n && String(n).toLowerCase() === nameRef.toLowerCase())) return item;
+    }
+  }
+  return null;
+}
+function wh2AccessoryStock(state) {
+  const stock = new Map();
+  const add = (itemId, delta) => {
+    if (!itemId || !Number.isFinite(delta)) return;
+    const id = wh2ResolveItemId(state, itemId);
+    stock.set(id, wh2Round((stock.get(id) || 0) + delta));
+  };
+  for (const m of state.movements.values()) {
+    const qty = Number(m.qty) || 0;
+    if (m.type === 'accessory_inbound' || m.type === 'accessory_return') add(m.itemId, qty);
+    else if (m.type === 'accessory_issue') add(m.itemId, -qty);
+    else if (m.type === 'non_order_issue' && m.meta && m.meta.kind === 'accessory') add(m.itemId, -qty);
+    else if ((m.type === 'count_adjust' || m.type === 'stock_adjust') &&
+             m.meta && m.meta.kind === 'accessory') add(m.itemId, qty);
+  }
+  return stock;
+}
+function wh2NetIssued(state, orderNo, itemId) {
+  let net = 0;
+  const target = wh2ResolveItemId(state, itemId);
+  for (const m of state.movements.values()) {
+    if (!m.orderNo || String(m.orderNo).toLowerCase() !== String(orderNo).toLowerCase()) continue;
+    if (wh2ResolveItemId(state, m.itemId) !== target) continue;
+    const qty = Number(m.qty) || 0;
+    if (m.type === 'issue_roll' || m.type === 'accessory_issue') net += qty;
+    else if (m.type === 'return_roll' || m.type === 'accessory_return') net -= qty;
+  }
+  return wh2Round(net);
+}
+function wh2PlannedForOrder(state, order, item) {
+  let planned = 0;
+  let matched = false;
+  let hasPlannedInfo = false;
+  let customerSupplied = false;
+  for (const line of wh2OrderItemsLite(order.data)) {
+    const refs = [];
+    if (line.fabric) refs.push(line.fabric);
+    refs.push(...line.accessories);
+    for (const ref of refs) {
+      hasPlannedInfo = true;
+      const refItem = wh2FindItem(state, ref);
+      if (refItem && refItem.id === item.id) {
+        matched = true;
+        if (ref.customerSupplied) customerSupplied = true;
+        else if (Number.isFinite(ref.plannedQty)) planned += ref.plannedQty;
+      }
+    }
+  }
+  return { planned: wh2Round(planned), matched, hasPlannedInfo, customerSupplied };
+}
+function wh2CatalogSummary(state) {
+  const accStock = wh2AccessoryStock(state);
+  const reserved = new Map();
+  for (const order of state.orders) {
+    if (['delivered', 'cancelled', 'canceled'].includes(order.status)) continue;
+    const perItem = new Map();
+    for (const line of wh2OrderItemsLite(order.data)) {
+      const refs = [];
+      if (line.fabric) refs.push(line.fabric);
+      refs.push(...line.accessories);
+      for (const ref of refs) {
+        if (ref.customerSupplied || !Number.isFinite(ref.plannedQty)) continue;
+        const item = wh2FindItem(state, ref);
+        if (!item) continue;
+        perItem.set(item.id, (perItem.get(item.id) || 0) + ref.plannedQty);
+      }
+    }
+    for (const [itemId, planned] of perItem) {
+      const unissued = Math.max(0, planned - wh2NetIssued(state, order.orderNo, itemId));
+      reserved.set(itemId, wh2Round((reserved.get(itemId) || 0) + unissued));
+    }
+  }
+  const out = [];
+  for (const item of state.items.values()) {
+    let rolls = 0, metres = 0, pendingRolls = 0, issuedRolls = 0;
+    for (const roll of state.rolls.values()) {
+      if (wh2ResolveItemId(state, roll.itemId) !== item.id) continue;
+      if (roll.status === 'in_stock') { rolls++; metres += Number(roll.metres) || 0; }
+      else if (roll.status === 'pending_label') pendingRolls++;
+      else if (roll.status === 'issued') issuedRolls++;
+    }
+    const accessoryQty = item.kind === 'accessory'
+      ? wh2Round(accStock.get(item.id) || 0) : 0;
+    const stockQty = item.kind === 'fabric' ? wh2Round(metres) : accessoryQty;
+    const reservedQty = wh2Round(reserved.get(item.id) || 0);
+    out.push({
+      ...wh2Clone(item),
+      rolls,
+      metres: wh2Round(metres),
+      pendingRolls,
+      issuedRolls,
+      accessoryQty,
+      qty: stockQty,
+      quantity: stockQty,
+      stockQty,
+      stockMetres: wh2Round(metres),
+      rollCount: rolls,
+      reserved: reservedQty,
+      reservedUnissuedPlanned: reservedQty,
+      available: wh2Round(stockQty - reservedQty),
+      availableQty: wh2Round(stockQty - reservedQty),
+    });
+  }
+  out.sort((a, b) => String(a.code).localeCompare(String(b.code)));
+  return out;
+}
+function wh2LockedItemIds(state, excludeCountId = null) {
+  const locked = new Set();
+  for (const count of state.counts.values()) {
+    if (count.id === excludeCountId) continue;
+    if (!['open', 'review', 'pending_approval'].includes(count.status)) continue;
+    for (const id of count.itemIds || []) locked.add(wh2ResolveItemId(state, id));
+  }
+  return locked;
+}
+function wh2AssertNotLocked(state, itemId) {
+  if (!itemId) return;
+  if (wh2LockedItemIds(state).has(wh2ResolveItemId(state, itemId))) {
+    throw wh2Conflict('count_locked',
+      '这个货正在盘点，盘点完成前不能入库/领料/退料/提货。' +
+      'This item is being counted; inbound/issue/return/pickup is locked until the count finishes.');
+  }
+}
+
+// ----- dirty tracking / persistence with version guards -----
+function wh2MarkDirty(state, collection, entity) {
+  const key = collection + ':' + entity.id;
+  if (!state._dirty.has(key)) {
+    const existed = state.versions.has(key);
+    state._dirty.set(key, {
+      collection, id: entity.id, existed,
+      before: existed ? wh2Clone(state[collection].get(entity.id)) : null,
+      beforeVersion: state.versions.get(key) || 0,
+    });
+  }
+  state[collection].set(entity.id, entity);
+  return entity;
+}
+function wh2MarkOrderDirty(state, order) {
+  if (!state._dirtyOrders.has(order.id)) {
+    state._dirtyOrders.set(order.id, {
+      before: wh2Clone(order.data),
+      beforeStatus: order.status,
+      beforeVersion: state.orderVersions.get(order.id) || 0,
+    });
+  }
+}
+function wh2RollbackDirty(state) {
+  for (const snap of state._dirty.values()) {
+    if (snap.existed) state[snap.collection].set(snap.id, snap.before);
+    else state[snap.collection].delete(snap.id);
+  }
+  state._dirty.clear();
+  for (const [orderId, snap] of state._dirtyOrders) {
+    const order = state.orders.find((o) => o.id === orderId);
+    if (order) { order.data = snap.before; order.status = snap.beforeStatus; }
+  }
+  state._dirtyOrders.clear();
+}
+async function wh2Persist(db, user, state, opRecord) {
+  const stmts = [];
+  const now = Date.now();
+  const newVersions = [];
+  for (const snap of state._dirty.values()) {
+    const table = WH2_COLLECTIONS[snap.collection];
+    const entity = state[snap.collection].get(snap.id);
+    const version = Math.max(now, (snap.beforeVersion || 0) + 1);
+    entity.updatedAt = version;
+    // Guard first, inside the same batch/transaction: if another
+    // sync already changed this row, the CHECK fails and the whole
+    // batch rolls back instead of overwriting.
+    if (snap.existed) {
+      stmts.push(db.prepare(
+        `INSERT INTO wh2_guard SELECT CASE WHEN EXISTS
+           (SELECT 1 FROM ${table} WHERE id = ? AND updated_at = ?)
+           THEN 1 ELSE 0 END`,
+      ).bind(snap.id, snap.beforeVersion));
+    } else {
+      stmts.push(db.prepare(
+        `INSERT INTO wh2_guard SELECT CASE WHEN NOT EXISTS
+           (SELECT 1 FROM ${table} WHERE id = ?) THEN 1 ELSE 0 END`,
+      ).bind(snap.id));
+    }
+    stmts.push(db.prepare('DELETE FROM wh2_guard'));
+    stmts.push(db.prepare(
+      `INSERT INTO ${table} (id, data, updated_at, deleted, updated_by)
+       VALUES (?, ?, ?, 0, ?)
+       ON CONFLICT(id) DO UPDATE SET data = excluded.data,
+         updated_at = excluded.updated_at, deleted = 0,
+         updated_by = excluded.updated_by`,
+    ).bind(snap.id, JSON.stringify(entity), version, user.id));
+    newVersions.push([snap.collection + ':' + snap.id, version]);
+  }
+  for (const [orderId, snap] of state._dirtyOrders) {
+    const order = state.orders.find((o) => o.id === orderId);
+    const version = Math.max(now, (snap.beforeVersion || 0) + 1);
+    stmts.push(db.prepare(
+      `INSERT INTO wh2_guard SELECT CASE WHEN EXISTS
+         (SELECT 1 FROM bulk_orders WHERE id = ? AND updated_at = ? AND deleted = 0)
+         THEN 1 ELSE 0 END`,
+    ).bind(orderId, snap.beforeVersion));
+    stmts.push(db.prepare('DELETE FROM wh2_guard'));
+    stmts.push(db.prepare(
+      'UPDATE bulk_orders SET data = ?, updated_at = ?, updated_by = ? WHERE id = ?',
+    ).bind(JSON.stringify(order.data), version, user.id, orderId));
+    newVersions.push(['order:' + orderId, version]);
+  }
+  if (opRecord) {
+    stmts.push(db.prepare(
+      `INSERT INTO wh2_operations (client_id, type, payload_hash, result, user_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(opRecord.client_id, opRecord.type, opRecord.payload_hash,
+      JSON.stringify(opRecord.result), user.id, now));
+  }
+  if (stmts.length) await runBatches(db, stmts);
+  for (const [key, version] of newVersions) {
+    if (key.startsWith('order:')) state.orderVersions.set(key.slice(6), version);
+    else state.versions.set(key, version);
+  }
+  state._dirty.clear();
+  state._dirtyOrders.clear();
+}
+function wh2Movement(ctx, fields) {
+  const state = ctx.state;
+  const baseId = 'mov-' + ctx.op.client_id;
+  let id = baseId;
+  let n = 2;
+  while (state.movements.has(id)) id = `${baseId}-${n++}`;
+  const movement = {
+    id,
+    client_id: ctx.op.client_id,
+    type: fields.type,
+    at: ctx.at,
+    actorPersonId: ctx.actorPerson ? ctx.actorPerson.id : null,
+    actorName: ctx.actorPerson ? ctx.actorPerson.name : ctx.user.username,
+    accountUserId: ctx.user.id,
+    accountUsername: ctx.user.username,
+    followClerk: ctx.followClerk || null,
+    itemId: fields.itemId || null,
+    rollId: fields.rollId || null,
+    bagId: fields.bagId || null,
+    orderNo: fields.orderNo || null,
+    qty: fields.qty !== undefined ? wh2Round(Number(fields.qty) || 0) : null,
+    unit: fields.unit || null,
+    reason: fields.reason || null,
+    meta: fields.meta || {},
+    createdAt: Date.now(),
+  };
+  return wh2MarkDirty(state, 'movements', movement);
+}
+function wh2NotifyApprovers(ctx, title, body) {
+  const userIds = [];
+  for (const u of ctx.state.users) {
+    if (u.disabled === 1 || u.id === ctx.user.id) continue;
+    const perms = parsePermissions(u.permissions, u.role, u.duty || '', u.username || '');
+    if (u.role === 'admin' || hasPerm(perms, 'warehouse2', 'approve')) {
+      userIds.push(u.id);
+    }
+  }
+  if (userIds.length) {
+    ctx.notifications.push({
+      userIds, type: 'warehouse2_approval', title, body,
+      link: 'warehouse', tableName: 'wh2_approvals',
+    });
+  }
+}
+
+// ----- operation helpers -----
+function wh2PayloadItem(ctx, kind) {
+  const p = ctx.payload;
+  const item = wh2FindItem(ctx.state, {
+    itemId: p.itemId || p.item_id, code: p.itemCode || p.code, name: p.itemName,
+  });
+  if (!item) {
+    throw wh2Conflict('item_not_found',
+      '找不到这个货品，请先在货品资料里建好。Item not found; create it in the catalog first.');
+  }
+  if (kind && item.kind !== kind) {
+    throw wh2Conflict('item_kind_mismatch',
+      `这个货品不是${kind === 'fabric' ? '布料' : '辅料'}。This item is not ${kind}.`);
+  }
+  if (item.active === false) {
+    throw wh2Conflict('item_inactive',
+      '这个货品已停用。This item is disabled.');
+  }
+  return item;
+}
+function wh2FindRoll(ctx) {
+  const p = ctx.payload;
+  const id = wh2Str(p.rollId || p.roll_id, 128);
+  if (id && ctx.state.rolls.has(id)) return ctx.state.rolls.get(id);
+  const code = wh2BareCode(p.rollCode || p.code, 'ZPTB-ROLL');
+  if (code) {
+    for (const roll of ctx.state.rolls.values()) {
+      if (String(roll.code).toLowerCase() === code.toLowerCase()) return roll;
+    }
+  }
+  throw wh2Conflict('roll_not_found', '找不到这一卷布。Roll not found.');
+}
+function wh2FindBag(ctx) {
+  const p = ctx.payload;
+  const id = wh2Str(p.bagId || p.bag_id, 128);
+  if (id && ctx.state.bags.has(id)) return ctx.state.bags.get(id);
+  const code = wh2BareCode(p.bagCode || p.code, 'ZPTB-FBAG');
+  if (code) {
+    for (const bag of ctx.state.bags.values()) {
+      if (String(bag.code).toLowerCase() === code.toLowerCase()) return bag;
+    }
+  }
+  throw wh2Conflict('bag_not_found', '找不到这一袋成品。Finished-goods bag not found.');
+}
+function wh2OrderForIssue(ctx, orderRef) {
+  const order = wh2FindOrder(ctx.state, orderRef);
+  if (!order) {
+    throw wh2Conflict('order_not_found',
+      '找不到这个订单号。Order number not found.');
+  }
+  if (['delivered', 'cancelled', 'canceled'].includes(order.status)) {
+    throw wh2Conflict('order_closed',
+      `订单 ${order.orderNo} 已${order.status === 'delivered' ? '交货' : '取消'}，不能再领料。` +
+      `Order ${order.orderNo} is ${order.status}; no more issuing.`);
+  }
+  return order;
+}
+function wh2ApprovedApproval(ctx, kinds, orderNo, itemId) {
+  const id = wh2Str(ctx.payload.approvalId || ctx.payload.approval_id, 128);
+  if (!id) return null;
+  const approval = ctx.state.approvals.get(id);
+  if (!approval || approval.status !== 'approved') return null;
+  if (kinds && !kinds.includes(approval.kind)) return null;
+  const ap = approval.payload || {};
+  if (ap.orderNo && orderNo &&
+      String(ap.orderNo).toLowerCase() !== String(orderNo).toLowerCase()) return null;
+  if (ap.itemId && itemId &&
+      wh2ResolveItemId(ctx.state, ap.itemId) !== wh2ResolveItemId(ctx.state, itemId)) return null;
+  return approval;
+}
+// Item-vs-order match, substitution and over-planned checks shared
+// by fabric and accessory issuing. Returns warning flags for the
+// movement meta; throws a conflict when a reason/approval is needed.
+function wh2CheckIssueMatch(ctx, order, item, qty) {
+  const info = wh2PlannedForOrder(ctx.state, order, item);
+  const flags = {};
+  const substitutionReason = wh2Str(
+    ctx.payload.substitutionReason || ctx.payload.substituteReason, 500);
+  const approval = wh2ApprovedApproval(
+    ctx, ['substitution', 'over_issue', 'issue_exception'], order.orderNo, item.id);
+  if (info.customerSupplied && !info.planned) {
+    if (!substitutionReason && !approval) {
+      throw wh2Conflict('customer_supplied',
+        '这个订单的这个物料是客户自带的，不用从仓库领；如要改用仓库的，请写替代原因。' +
+        'This material is customer-supplied for this order; add a substitution reason to issue from stock.');
+    }
+    flags.substitution = true;
+  } else if (info.hasPlannedInfo && !info.matched) {
+    if (!substitutionReason && !approval) {
+      throw wh2Conflict('substitution_required',
+        '这个货不在订单的布料/辅料里，如要替代请写原因或先申请审批。' +
+        'This item is not on the order; add a substitution reason or get approval first.');
+    }
+    flags.substitution = true;
+  } else if (!info.hasPlannedInfo) {
+    flags.itemMatchUnknown = true;
+  }
+  if (info.planned > 0) {
+    const net = wh2NetIssued(ctx.state, order.orderNo, item.id);
+    if (net + qty > info.planned + 0.0005) {
+      flags.overPlanned = true;
+      flags.plannedQty = info.planned;
+      flags.netIssuedBefore = net;
+      const overReason = wh2Str(
+        ctx.payload.overReason || ctx.payload.reason, 500);
+      if (item.kind === 'accessory' && !overReason && !approval &&
+          ctx.payload.overPlannedAcknowledged !== true) {
+        throw wh2Conflict('over_planned',
+          `辅料已超过订单用量（计划 ${info.planned}，已领 ${net}），请写超领原因。` +
+          `Accessory issue exceeds the planned quantity (planned ${info.planned}, already issued ${net}); add a reason.`);
+      }
+    }
+  }
+  if (approval) flags.approvalId = approval.id;
+  if (substitutionReason) flags.substitutionReason = substitutionReason;
+  return flags;
+}
+function wh2CheckLotMix(ctx, order, item, roll) {
+  if (!roll.lotNo || roll.noLot) return {};
+  for (const other of ctx.state.rolls.values()) {
+    if (other.id === roll.id || other.status !== 'issued') continue;
+    if (wh2ResolveItemId(ctx.state, other.itemId) !== item.id) continue;
+    if (!other.orderNo ||
+        String(other.orderNo).toLowerCase() !== String(order.orderNo).toLowerCase()) continue;
+    if (other.lotNo && !other.noLot &&
+        String(other.lotNo).toLowerCase() !== String(roll.lotNo).toLowerCase()) {
+      if (ctx.payload.lotMixAcknowledged !== true &&
+          ctx.payload.lot_mix_acknowledged !== true) {
+        throw wh2Conflict('lot_mix_warning',
+          `注意混缸：这个订单已领缸号 ${other.lotNo}，这一卷是 ${roll.lotNo}。确认混缸后重新提交。` +
+          `Lot mix warning: this order already has lot ${other.lotNo}, this roll is ${roll.lotNo}. Acknowledge and resubmit.`);
+      }
+      return { lotMix: true, otherLotNo: other.lotNo };
+    }
+  }
+  return {};
+}
+// Domestic PO check bookkeeping. stockedQty only moves here, driven
+// by inbound operations that reference the PO line, and can never
+// pass receivedQty. Pending-label rolls reserve their quantity so
+// two prepares cannot both pass against the same received amount.
+function wh2PurchaseCheckEntity(state, poId, lineKey) {
+  for (const check of state.purchaseChecks.values()) {
+    if (check.poId === poId && check.lineKey === lineKey) return check;
+  }
+  return null;
+}
+function wh2SynthesizedCheck(state, po, row) {
+  const stored = wh2PurchaseCheckEntity(state, po.id, row.lineKey);
+  if (stored) return wh2Clone(stored);
+  const item = wh2FindItem(state, { itemId: row.itemId, code: row.itemCode, name: row.name });
+  return {
+    id: `chk-${po.id}-${row.lineKey}`.slice(0, 160),
+    poId: po.id,
+    lineKey: row.lineKey,
+    itemId: item ? item.id : (row.itemId || null),
+    itemCode: row.itemCode || null,
+    nameZh: row.nameZh, nameEn: row.nameEn,
+    orderedQty: row.orderedQty,
+    unit: row.unit,
+    receivedQty: 0,
+    stockedQty: 0,
+    shortage: 0,
+    damaged: 0,
+    status: 'pending',
+  };
+}
+function wh2DomesticRef(ctx) {
+  const p = ctx.payload;
+  const poId = wh2Str(p.poId || p.po_id, 128);
+  const lineKey = wh2Str(p.lineKey || p.line_key, 128);
+  if (!poId && !lineKey) return null;
+  if (!poId || !lineKey) {
+    throw new Wh2OpError('invalid_request',
+      '国内货入库要同时带采购单和行号。Domestic inbound needs both poId and lineKey.');
+  }
+  const po = ctx.state.poById.get(poId);
+  if (!po) {
+    throw wh2Conflict('po_not_found', '找不到这张采购单。Purchase order not found.');
+  }
+  const row = wh2PoRowsLite(po).find((r) => r.lineKey === lineKey);
+  if (!row) {
+    throw wh2Conflict('po_line_not_found', '采购单里没有这一行。Purchase order line not found.');
+  }
+  return { po, row };
+}
+function wh2DomesticQtyFor(ref, item, qty, unitHint) {
+  // Quantity counted against the PO line, in the PO line's unit.
+  const unitKind = wh2UnitKind(ref.row.unit || unitHint || item.unit);
+  if (item.kind === 'fabric') {
+    if (unitKind === 'roll') return 1;
+    if (unitKind === 'metre' || unitKind === '') return qty;
+    throw wh2Conflict('unit_mismatch',
+      `采购单单位 ${ref.row.unit} 和布料米数对不上。PO unit ${ref.row.unit} does not match fabric metres.`);
+  }
+  return qty;
+}
+function wh2DomesticPendingQty(state, poId, lineKey, excludeRollId = null) {
+  let pending = 0;
+  for (const roll of state.rolls.values()) {
+    if (roll.status !== 'pending_label' || roll.id === excludeRollId) continue;
+    const src = roll.source || {};
+    if (src.poId !== poId || src.lineKey !== lineKey) continue;
+    pending += Number(src.domesticQty) || 0;
+  }
+  return wh2Round(pending);
+}
+function wh2DomesticCheckForInbound(ctx, ref, item, domesticQty, phase, rollId = null) {
+  const check = wh2SynthesizedCheck(ctx.state, ref.po, ref.row);
+  if (check.itemCode && item.code &&
+      String(check.itemCode).toLowerCase() !== String(item.code).toLowerCase() &&
+      (!check.itemId || wh2ResolveItemId(ctx.state, check.itemId) !== item.id)) {
+    throw wh2Conflict('domestic_item_mismatch',
+      '入库的货和采购单这一行对不上。Inbound item does not match this PO line.');
+  }
+  const pending = wh2DomesticPendingQty(ctx.state, ref.po.id, ref.row.lineKey, rollId);
+  const committed = wh2Round((Number(check.stockedQty) || 0) + pending);
+  if (committed + domesticQty > (Number(check.receivedQty) || 0) + 0.0005) {
+    throw wh2Conflict('domestic_exceeds_received',
+      `国内货还没查到这么多：已查收 ${check.receivedQty} ${check.unit || ''}，已入库 ${check.stockedQty}，待贴标 ${pending}。先查货再入库。` +
+      `Not enough checked in yet: received ${check.receivedQty}, stocked ${check.stockedQty}, pending label ${pending}. Check the goods first.`);
+  }
+  return check;
+}
+function wh2DomesticApplyStocked(ctx, ref, item, domesticQty) {
+  let check = wh2PurchaseCheckEntity(ctx.state, ref.po.id, ref.row.lineKey);
+  if (!check) {
+    check = wh2SynthesizedCheck(ctx.state, ref.po, ref.row);
+    check.createdAt = Date.now();
+  }
+  check.itemId = item.id;
+  check.stockedQty = wh2Round((Number(check.stockedQty) || 0) + domesticQty);
+  check.status = check.receivedQty > 0 && check.stockedQty >= check.receivedQty - 0.0005
+    ? 'complete' : 'partial';
+  return wh2MarkDirty(ctx.state, 'purchaseChecks', check);
+}
+function wh2CreateApproval(ctx, kind, payload, reason) {
+  const approval = {
+    id: wh2Str(payload.approvalId, 128) && !ctx.state.approvals.has(payload.approvalId)
+      ? payload.approvalId : `apr-${ctx.op.client_id}`,
+    kind,
+    payload: wh2Clone(payload),
+    reason: reason || null,
+    requestedBy: ctx.user.id,
+    requestedByName: ctx.user.username,
+    requestedByPersonId: ctx.actorPerson ? ctx.actorPerson.id : null,
+    status: 'pending',
+    decidedBy: null,
+    decidedAt: null,
+    createdAt: Date.now(),
+  };
+  delete approval.payload.cardCode;
+  delete approval.payload.personCode;
+  delete approval.payload.card_code;
+  wh2MarkDirty(ctx.state, 'approvals', approval);
+  wh2NotifyApprovers(ctx,
+    '仓储审批 Warehouse approval',
+    `${ctx.user.username} 提交了仓储审批（${kind}）${reason ? '：' + reason : ''}，请处理。` +
+    ` Warehouse approval requested (${kind}).`);
+  return approval;
+}
+
+function wh2ItemPhoto(input, existing) {
+  const raw = input.photo ?? input.photoDataUrl ?? input.photo_data_url ??
+    input.image ?? (existing && existing.photo);
+  if (typeof raw !== 'string' || !raw) return null;
+  if (raw.startsWith('data:image/')) {
+    if (raw.length > 1500000) {
+      throw new Wh2OpError('photo_too_large',
+        '货品照片太大了，请压缩后再传。Item photo is too large; please compress it.');
+    }
+    return raw;
+  }
+  return raw.trim().slice(0, 512) || null;
+}
+// ----- catalog operations -----
+async function wh2OpItemUpsert(ctx) {
+  if (!wh2Perm(ctx.user, 'catalogEdit') && !wh2Perm(ctx.user, 'catalogManage')) {
+    throw wh2Forbidden('missing permission warehouse2.catalogEdit （货品资料）');
+  }
+  const p = ctx.payload;
+  const input = p.item && typeof p.item === 'object' ? p.item : p;
+  const code = wh2BareCode(input.code, 'ZPTB-ITEM').toUpperCase();
+  if (!code || code.length > 64) {
+    throw new Wh2OpError('invalid_request', '货号不能为空。Item code is required.');
+  }
+  const kind = input.kind;
+  if (kind !== 'fabric' && kind !== 'accessory') {
+    throw new Wh2OpError('invalid_request',
+      '货品类别要是布料或辅料。Item kind must be fabric or accessory.');
+  }
+  const id = wh2Str(input.id, 128) || `item-${code.toLowerCase()}`;
+  if (!wh2ValidId(id)) throw new Wh2OpError('invalid_request', 'invalid item id');
+  for (const other of ctx.state.items.values()) {
+    if (other.id !== id &&
+        String(other.code).toLowerCase() === code.toLowerCase()) {
+      throw wh2Conflict('duplicate_code',
+        `货号 ${code} 已被别的货品用着。Item code ${code} is already used.`);
+    }
+  }
+  const existing = ctx.state.items.get(id);
+  if (existing && existing.kind !== kind) {
+    const hasStock = [...ctx.state.rolls.values()].some((r) => r.itemId === id) ||
+      [...ctx.state.movements.values()].some((m) => m.itemId === id);
+    if (hasStock) {
+      throw wh2Conflict('kind_locked',
+        '这个货品已有库存记录，不能改布料/辅料类别。Item kind cannot change after stock movements.');
+    }
+  }
+  const item = {
+    ...(existing ? wh2Clone(existing) : {}),
+    id,
+    code,
+    kind,
+    nameZh: wh2Str(input.nameZh ?? input.name_zh ?? (existing && existing.nameZh), 200),
+    nameEn: wh2Str(input.nameEn ?? input.name_en ?? (existing && existing.nameEn), 200),
+    color: wh2Str(input.color ?? (existing && existing.color), 100),
+    spec: wh2Str(input.spec ?? (existing && existing.spec), 300),
+    unit: wh2Str(input.unit ?? (existing && existing.unit), 20) ||
+      (kind === 'fabric' ? 'metre' : 'pcs'),
+    photo: wh2ItemPhoto(input, existing),
+    lowThreshold: Number.isFinite(wh2Num(input.lowThreshold ?? input.low_threshold))
+      ? wh2Num(input.lowThreshold ?? input.low_threshold)
+      : (existing ? existing.lowThreshold ?? null : null),
+    lowUnit: wh2Str(input.lowUnit ?? (existing && existing.lowUnit), 20) || null,
+    active: input.active !== undefined ? input.active !== false
+      : (existing ? existing.active !== false : true),
+    mergedInto: existing ? existing.mergedInto || null : null,
+    createdAt: existing ? existing.createdAt : Date.now(),
+  };
+  if (!item.nameZh && !item.nameEn) {
+    throw new Wh2OpError('invalid_request',
+      '货品名称（中文或英文）至少填一个。Item name (Chinese or English) is required.');
+  }
+  wh2MarkDirty(ctx.state, 'items', item);
+  wh2Movement(ctx, {
+    type: existing ? 'item_update' : 'item_create',
+    itemId: item.id, qty: null, unit: item.unit,
+    meta: { code: item.code, kind: item.kind },
+  });
+  return item;
+}
+async function wh2OpItemDisable(ctx) {
+  if (!wh2Perm(ctx.user, 'catalogManage')) {
+    throw wh2Forbidden('missing permission warehouse2.catalogManage （货品管理）');
+  }
+  const item = wh2PayloadItem(ctx, null);
+  wh2AssertNotLocked(ctx.state, item.id);
+  item.active = false;
+  wh2MarkDirty(ctx.state, 'items', item);
+  wh2Movement(ctx, {
+    type: 'item_disable', itemId: item.id,
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: item.code },
+  });
+  return item;
+}
+async function wh2OpItemMerge(ctx) {
+  if (!wh2Perm(ctx.user, 'catalogManage')) {
+    throw wh2Forbidden('missing permission warehouse2.catalogManage （货品管理）');
+  }
+  const p = ctx.payload;
+  const source = wh2FindItem(ctx.state, {
+    itemId: p.sourceItemId || p.fromItemId || p.itemId,
+    code: p.sourceCode || p.fromCode,
+  });
+  const target = wh2FindItem(ctx.state, {
+    itemId: p.targetItemId || p.intoItemId || p.mergedInto,
+    code: p.targetCode || p.intoCode,
+  });
+  if (!source || !target || source.id === target.id) {
+    throw wh2Conflict('merge_invalid',
+      '合并的两个货品不对。Merge source/target items are invalid.');
+  }
+  if (source.kind !== target.kind) {
+    throw wh2Conflict('merge_kind_mismatch',
+      '布料和辅料不能合并。Fabric and accessory items cannot merge.');
+  }
+  wh2AssertNotLocked(ctx.state, source.id);
+  wh2AssertNotLocked(ctx.state, target.id);
+  for (const roll of ctx.state.rolls.values()) {
+    if (roll.itemId === source.id) {
+      roll.itemId = target.id;
+      wh2MarkDirty(ctx.state, 'rolls', roll);
+    }
+  }
+  source.active = false;
+  source.mergedInto = target.id;
+  wh2MarkDirty(ctx.state, 'items', source);
+  wh2Movement(ctx, {
+    type: 'item_merge', itemId: target.id,
+    reason: wh2Str(p.reason, 500) || null,
+    meta: { fromItemId: source.id, fromCode: source.code, intoCode: target.code },
+  });
+  ctx.stockChanged = true;
+  return target;
+}
+
+// ----- fabric roll inbound (prepare -> label -> confirm) -----
+async function wh2OpRollInboundPrepare(ctx) {
+  const item = wh2PayloadItem(ctx, 'fabric');
+  await wh2CardGate(ctx, 'inbound', 'inbound');
+  wh2AssertNotLocked(ctx.state, item.id);
+  const p = ctx.payload;
+  const metres = wh2Num(p.metres ?? p.qty ?? p.quantity);
+  if (!Number.isFinite(metres) || metres <= 0) {
+    throw new Wh2OpError('invalid_request',
+      '这一卷多少米要填大于0的数。Roll metres must be greater than 0.');
+  }
+  const code = wh2BareCode(p.rollCode || p.code, 'ZPTB-ROLL') ||
+    `ROLL-${ctx.op.client_id}`.slice(0, 64);
+  for (const other of ctx.state.rolls.values()) {
+    if (String(other.code).toLowerCase() === code.toLowerCase()) {
+      throw wh2Conflict('duplicate_roll_code',
+        `卷号 ${code} 已存在，每卷只能有一个唯一码。Roll code ${code} already exists.`);
+    }
+  }
+  const id = wh2Str(p.rollId || p.id, 128) || `roll-${ctx.op.client_id}`;
+  if (!wh2ValidId(id) || ctx.state.rolls.has(id)) {
+    throw wh2Conflict('duplicate_roll', '这一卷已存在。This roll already exists.');
+  }
+  const ref = wh2DomesticRef(ctx);
+  let domesticQty = null;
+  if (ref) {
+    domesticQty = wh2DomesticQtyFor(ref, item, metres, 'metre');
+    wh2DomesticCheckForInbound(ctx, ref, item, domesticQty, 'prepare');
+  }
+  const roll = {
+    id,
+    code,
+    itemId: item.id,
+    lotNo: p.noLot === true ? null : (wh2Str(p.lotNo || p.lot_no, 64) || null),
+    noLot: p.noLot === true || !wh2Str(p.lotNo || p.lot_no, 64),
+    metres: wh2Round(metres),
+    status: 'pending_label',
+    orderNo: null,
+    issuedTo: null,
+    issuedAt: null,
+    issuedMetres: null,
+    returnedMetres: null,
+    source: {
+      type: ref ? 'domestic' : wh2Str(p.sourceType, 32) || 'inbound',
+      poId: ref ? ref.po.id : null,
+      lineKey: ref ? ref.row.lineKey : null,
+      domesticQty,
+      note: wh2Str(p.note, 300) || null,
+    },
+    createdAt: Date.now(),
+  };
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  wh2Movement(ctx, {
+    type: 'roll_inbound_prepare', itemId: item.id, rollId: roll.id,
+    qty: roll.metres, unit: 'metre',
+    meta: { code: roll.code, lotNo: roll.lotNo, draft: true,
+      poId: roll.source.poId, lineKey: roll.source.lineKey },
+  });
+  return roll;
+}
+async function wh2OpRollInboundConfirm(ctx) {
+  const roll = wh2FindRoll(ctx);
+  const item = ctx.state.items.get(wh2ResolveItemId(ctx.state, roll.itemId));
+  await wh2CardGate(ctx, 'inbound', 'inbound');
+  wh2AssertNotLocked(ctx.state, roll.itemId);
+  if (roll.status !== 'pending_label') {
+    throw wh2Conflict('roll_not_pending',
+      `这一卷状态是 ${roll.status}，不能确认入库。Roll is ${roll.status}; cannot confirm inbound.`);
+  }
+  const src = roll.source || {};
+  let ref = null;
+  if (src.poId && src.lineKey) {
+    ref = wh2DomesticRef({ ...ctx, payload: { poId: src.poId, lineKey: src.lineKey } });
+    wh2DomesticCheckForInbound(
+      ctx, ref, item, Number(src.domesticQty) || 0, 'confirm', roll.id);
+  }
+  roll.status = 'in_stock';
+  roll.confirmedAt = Date.now();
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  if (ref) wh2DomesticApplyStocked(ctx, ref, item, Number(src.domesticQty) || 0);
+  wh2Movement(ctx, {
+    type: 'roll_inbound', itemId: item.id, rollId: roll.id,
+    qty: roll.metres, unit: 'metre',
+    meta: { code: roll.code, lotNo: roll.lotNo,
+      poId: src.poId || null, lineKey: src.lineKey || null },
+  });
+  ctx.stockChanged = true;
+  return roll;
+}
+async function wh2OpRollInboundCancel(ctx) {
+  const roll = wh2FindRoll(ctx);
+  await wh2CardGate(ctx, 'inbound', 'inbound');
+  if (roll.status !== 'pending_label') {
+    throw wh2Conflict('roll_not_pending',
+      '只有待贴标的卷可以取消入库。Only a pending-label roll can cancel inbound.');
+  }
+  roll.status = 'void';
+  roll.voidReason = wh2Str(ctx.payload.reason, 500) || 'inbound cancelled';
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  wh2Movement(ctx, {
+    type: 'roll_inbound_cancel', itemId: roll.itemId, rollId: roll.id,
+    qty: roll.metres, unit: 'metre',
+    reason: roll.voidReason, meta: { code: roll.code },
+  });
+  return roll;
+}
+
+// ----- accessories -----
+async function wh2OpAccessoryInbound(ctx) {
+  const item = wh2PayloadItem(ctx, 'accessory');
+  await wh2CardGate(ctx, 'inbound', 'inbound');
+  wh2AssertNotLocked(ctx.state, item.id);
+  const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Wh2OpError('invalid_request', '入库数量要大于0。Inbound quantity must be greater than 0.');
+  }
+  const ref = wh2DomesticRef(ctx);
+  let domesticQty = null;
+  if (ref) {
+    domesticQty = wh2DomesticQtyFor(ref, item, qty, item.unit);
+    wh2DomesticCheckForInbound(ctx, ref, item, domesticQty, 'confirm');
+  }
+  if (ref) wh2DomesticApplyStocked(ctx, ref, item, domesticQty);
+  wh2Movement(ctx, {
+    type: 'accessory_inbound', itemId: item.id,
+    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    meta: { code: item.code, bagCode: `ZPTB-ACCBAG:${item.code}`,
+      poId: ref ? ref.po.id : null, lineKey: ref ? ref.row.lineKey : null },
+  });
+  ctx.stockChanged = true;
+  const summary = wh2CatalogSummary(ctx.state).find((x) => x.id === item.id);
+  return summary || item;
+}
+async function wh2OpAccessoryIssue(ctx) {
+  const item = wh2PayloadItem(ctx, 'accessory');
+  await wh2CardGate(ctx, 'issue', 'issue', { followRequired: true });
+  wh2AssertNotLocked(ctx.state, item.id);
+  const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Wh2OpError('invalid_request', '领料数量要大于0。Issue quantity must be greater than 0.');
+  }
+  const order = wh2OrderForIssue(ctx, ctx.payload.orderNo || ctx.payload.order_no);
+  const flags = wh2CheckIssueMatch(ctx, order, item, qty);
+  const stock = wh2AccessoryStock(ctx.state).get(item.id) || 0;
+  if (qty > stock + 0.0005) {
+    throw wh2Conflict('insufficient_stock',
+      `辅料库存不够：现有 ${stock} ${item.unit}，要领 ${qty}。` +
+      `Not enough accessory stock: ${stock} ${item.unit} available, ${qty} requested.`);
+  }
+  wh2Movement(ctx, {
+    type: 'accessory_issue', itemId: item.id, orderNo: order.orderNo,
+    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: item.code, ...flags,
+      tempGrantId: ctx.tempGrant ? ctx.tempGrant.id : null },
+  });
+  ctx.stockChanged = true;
+  return wh2CatalogSummary(ctx.state).find((x) => x.id === item.id) || item;
+}
+async function wh2OpAccessoryReturn(ctx) {
+  const item = wh2PayloadItem(ctx, 'accessory');
+  await wh2CardGate(ctx, 'returnFabric', 'returnAccessory', { followRequired: true });
+  wh2AssertNotLocked(ctx.state, item.id);
+  const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Wh2OpError('invalid_request', '退料数量要大于0。Return quantity must be greater than 0.');
+  }
+  const orderRef = ctx.payload.orderNo || ctx.payload.order_no;
+  let orderNo = null;
+  if (orderRef) {
+    const order = wh2FindOrder(ctx.state, orderRef);
+    if (!order) throw wh2Conflict('order_not_found', '找不到这个订单号。Order number not found.');
+    orderNo = order.orderNo;
+    const net = wh2NetIssued(ctx.state, orderNo, item.id);
+    if (qty > net + 0.0005) {
+      throw wh2Conflict('return_exceeds_issued',
+        `退回数量超过这个订单已领未退的数量（${net}）。Return exceeds net issued for this order (${net}).`);
+    }
+  }
+  wh2Movement(ctx, {
+    type: 'accessory_return', itemId: item.id, orderNo,
+    qty, unit: wh2Str(ctx.payload.unit, 20) || item.unit,
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: item.code },
+  });
+  ctx.stockChanged = true;
+  return wh2CatalogSummary(ctx.state).find((x) => x.id === item.id) || item;
+}
+
+// ----- fabric issue / return -----
+async function wh2OpIssueRoll(ctx) {
+  const roll = wh2FindRoll(ctx);
+  const item = ctx.state.items.get(wh2ResolveItemId(ctx.state, roll.itemId));
+  if (!item) throw wh2Conflict('item_not_found', '这一卷的货品资料不存在。Roll item not found.');
+  await wh2CardGate(ctx, 'issue', 'issue', { followRequired: true });
+  wh2AssertNotLocked(ctx.state, item.id);
+  if (roll.status !== 'in_stock') {
+    throw wh2Conflict('roll_not_in_stock',
+      `这一卷状态是 ${roll.status}，不能领。Roll is ${roll.status}; it cannot be issued.`);
+  }
+  const order = wh2OrderForIssue(ctx, ctx.payload.orderNo || ctx.payload.order_no);
+  const flags = {
+    ...wh2CheckIssueMatch(ctx, order, item, Number(roll.metres) || 0),
+    ...wh2CheckLotMix(ctx, order, item, roll),
+  };
+  roll.status = 'issued';
+  roll.orderNo = order.orderNo;
+  roll.issuedTo = ctx.actorPerson ? ctx.actorPerson.name : null;
+  roll.issuedToPersonId = ctx.actorPerson ? ctx.actorPerson.id : null;
+  roll.issuedAt = ctx.at;
+  roll.issuedMetres = roll.metres;
+  roll.returnedMetres = null;
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  wh2Movement(ctx, {
+    type: 'issue_roll', itemId: item.id, rollId: roll.id,
+    orderNo: order.orderNo, qty: roll.metres, unit: 'metre',
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: roll.code, lotNo: roll.lotNo, ...flags,
+      tempGrantId: ctx.tempGrant ? ctx.tempGrant.id : null },
+  });
+  ctx.stockChanged = true;
+  return roll;
+}
+async function wh2OpReturnRoll(ctx) {
+  const roll = wh2FindRoll(ctx);
+  await wh2CardGate(ctx, 'returnFabric', 'returnFabric', { followRequired: true });
+  wh2AssertNotLocked(ctx.state, roll.itemId);
+  const metres = wh2Num(ctx.payload.metres ?? ctx.payload.qty ??
+    ctx.payload.returnedMetres);
+  if (!Number.isFinite(metres) || metres < 0) {
+    throw new Wh2OpError('invalid_request',
+      '退回米数要填0或大于0的数（没有余布用「无余布关闭」）。' +
+      'Returned metres must be 0 or more (use close-no-remnant when nothing is left).');
+  }
+  if (roll.status === 'closed') {
+    // A closed roll coming back needs approval; stock does not move
+    // until an approver confirms the remnant really exists.
+    const approval = wh2CreateApproval(ctx, 'closed_roll_return', {
+      rollId: roll.id, rollCode: roll.code, itemId: roll.itemId,
+      orderNo: roll.orderNo, metres: wh2Round(metres),
+    }, wh2Str(ctx.payload.reason, 500) || '已关闭的卷退回余布');
+    wh2Movement(ctx, {
+      type: 'return_roll_pending_approval', itemId: roll.itemId,
+      rollId: roll.id, orderNo: roll.orderNo, qty: metres, unit: 'metre',
+      meta: { code: roll.code, approvalId: approval.id },
+    });
+    return approval;
+  }
+  if (roll.status !== 'issued') {
+    throw wh2Conflict('roll_not_issued',
+      `这一卷状态是 ${roll.status}，不能退。Roll is ${roll.status}; it cannot be returned.`);
+  }
+  const issuedMetres = Number(roll.issuedMetres ?? roll.metres) || 0;
+  if (metres > issuedMetres + 0.0005) {
+    throw wh2Conflict('return_exceeds_issued',
+      `退回米数超过领出米数（领出 ${issuedMetres} 米）。` +
+      `Returned metres exceed issued metres (${issuedMetres}).`);
+  }
+  const orderNo = roll.orderNo;
+  if (metres === 0) {
+    roll.status = 'closed';
+    roll.returnedMetres = 0;
+    roll.metres = 0;
+  } else {
+    roll.status = 'in_stock';
+    roll.returnedMetres = wh2Round(metres);
+    roll.metres = wh2Round(metres);
+  }
+  roll.orderNo = null;
+  roll.issuedTo = null;
+  roll.issuedToPersonId = null;
+  roll.issuedAt = null;
+  roll.issuedMetres = null;
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  wh2Movement(ctx, {
+    type: 'return_roll', itemId: roll.itemId, rollId: roll.id,
+    orderNo, qty: metres, unit: 'metre',
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: roll.code, lotNo: roll.lotNo, issuedMetres },
+  });
+  ctx.stockChanged = true;
+  return roll;
+}
+async function wh2OpCloseRollNoRemnant(ctx) {
+  const roll = wh2FindRoll(ctx);
+  await wh2CardGate(ctx, 'returnFabric', 'returnFabric', { followRequired: true });
+  wh2AssertNotLocked(ctx.state, roll.itemId);
+  if (roll.status !== 'issued') {
+    throw wh2Conflict('roll_not_issued',
+      '只有已领出的卷可以无余布关闭。Only an issued roll can be closed with no remnant.');
+  }
+  const orderNo = roll.orderNo;
+  const issuedMetres = Number(roll.issuedMetres ?? roll.metres) || 0;
+  roll.status = 'closed';
+  roll.returnedMetres = 0;
+  roll.metres = 0;
+  roll.orderNo = null;
+  roll.issuedTo = null;
+  roll.issuedToPersonId = null;
+  roll.issuedAt = null;
+  roll.issuedMetres = null;
+  wh2MarkDirty(ctx.state, 'rolls', roll);
+  wh2Movement(ctx, {
+    type: 'close_roll_no_remnant', itemId: roll.itemId, rollId: roll.id,
+    orderNo, qty: 0, unit: 'metre',
+    reason: wh2Str(ctx.payload.reason, 500) || null,
+    meta: { code: roll.code, issuedMetres },
+  });
+  ctx.stockChanged = true;
+  return roll;
+}
+async function wh2OpNonOrderIssue(ctx) {
+  const reason = wh2Str(ctx.payload.reason, 500);
+  if (!reason) {
+    throw new Wh2OpError('reason_required',
+      '非订单领料必须写原因。Non-order issue requires a reason.');
+  }
+  await wh2CardGate(ctx, 'issue', 'issue', { followRequired: true });
+  if (ctx.payload.rollId || ctx.payload.rollCode) {
+    const roll = wh2FindRoll(ctx);
+    wh2AssertNotLocked(ctx.state, roll.itemId);
+    if (roll.status !== 'in_stock') {
+      throw wh2Conflict('roll_not_in_stock',
+        `这一卷状态是 ${roll.status}，不能领。Roll is ${roll.status}; it cannot be issued.`);
+    }
+    roll.status = 'issued';
+    roll.orderNo = null;
+    roll.issuedTo = ctx.actorPerson ? ctx.actorPerson.name : null;
+    roll.issuedToPersonId = ctx.actorPerson ? ctx.actorPerson.id : null;
+    roll.issuedAt = ctx.at;
+    roll.issuedMetres = roll.metres;
+    wh2MarkDirty(ctx.state, 'rolls', roll);
+    wh2Movement(ctx, {
+      type: 'non_order_issue', itemId: roll.itemId, rollId: roll.id,
+      qty: roll.metres, unit: 'metre', reason,
+      meta: { kind: 'fabric', code: roll.code, lotNo: roll.lotNo },
+    });
+    ctx.stockChanged = true;
+    return roll;
+  }
+  const item = wh2PayloadItem(ctx, 'accessory');
+  wh2AssertNotLocked(ctx.state, item.id);
+  const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
+  if (!Number.isFinite(qty) || qty <= 0) {
+    throw new Wh2OpError('invalid_request', '领料数量要大于0。Issue quantity must be greater than 0.');
+  }
+  const stock = wh2AccessoryStock(ctx.state).get(item.id) || 0;
+  if (qty > stock + 0.0005) {
+    throw wh2Conflict('insufficient_stock',
+      `辅料库存不够：现有 ${stock} ${item.unit}。Not enough accessory stock: ${stock} ${item.unit}.`);
+  }
+  wh2Movement(ctx, {
+    type: 'non_order_issue', itemId: item.id, qty,
+    unit: wh2Str(ctx.payload.unit, 20) || item.unit, reason,
+    meta: { kind: 'accessory', code: item.code },
+  });
+  ctx.stockChanged = true;
+  return wh2CatalogSummary(ctx.state).find((x) => x.id === item.id) || item;
+}
+
+// ----- finished-goods bags + pickup -----
+async function wh2OpBagInboundPrepare(ctx) {
+  await wh2CardGate(ctx, 'pickup', ['inbound', 'pickup']);
+  const p = ctx.payload;
+  const order = wh2FindOrder(ctx.state, p.orderNo || p.order_no);
+  if (!order) {
+    throw wh2Conflict('order_not_found', '找不到这个订单号。Order number not found.');
+  }
+  const sizes = p.sizes && typeof p.sizes === 'object' && !Array.isArray(p.sizes)
+    ? p.sizes : {};
+  let sizeTotal = 0;
+  for (const v of Object.values(sizes)) sizeTotal += Number(v) || 0;
+  const total = Number.isFinite(wh2Num(p.total)) ? wh2Num(p.total) : sizeTotal;
+  if (!(total > 0)) {
+    throw new Wh2OpError('invalid_request',
+      '这一袋多少件要填（或填各码件数）。Bag total (or per-size quantities) is required.');
+  }
+  if (sizeTotal > 0 && Math.abs(sizeTotal - total) > 0.0005) {
+    throw new Wh2OpError('invalid_request',
+      '各码件数加起来和总件数对不上。Per-size quantities do not add up to the bag total.');
+  }
+  const code = wh2BareCode(p.bagCode || p.code, 'ZPTB-FBAG') ||
+    `BAG-${ctx.op.client_id}`.slice(0, 64);
+  for (const other of ctx.state.bags.values()) {
+    if (String(other.code).toLowerCase() === code.toLowerCase()) {
+      throw wh2Conflict('duplicate_bag_code',
+        `袋号 ${code} 已存在，每袋只能有一个唯一码。Bag code ${code} already exists.`);
+    }
+  }
+  const id = wh2Str(p.bagId || p.id, 128) || `bag-${ctx.op.client_id}`;
+  if (!wh2ValidId(id) || ctx.state.bags.has(id)) {
+    throw wh2Conflict('duplicate_bag', '这一袋已存在。This bag already exists.');
+  }
+  const itemId = wh2Str(p.itemId, 128) || null;
+  if (itemId) wh2AssertNotLocked(ctx.state, itemId);
+  const bag = {
+    id,
+    code,
+    orderNo: order.orderNo,
+    customer: wh2Str(p.customer, 200) || order.customer,
+    styleNo: wh2Str(p.styleNo || p.style_no, 64) || null,
+    bagNo: wh2Str(p.bagNo || p.bag_no, 64) || code,
+    sizes,
+    total,
+    itemId,
+    status: 'pending_label',
+    pickupId: null,
+    createdAt: Date.now(),
+  };
+  wh2MarkDirty(ctx.state, 'bags', bag);
+  wh2Movement(ctx, {
+    type: 'bag_inbound_prepare', bagId: bag.id, itemId,
+    orderNo: order.orderNo, qty: total, unit: 'pcs',
+    meta: { code: bag.code, styleNo: bag.styleNo, draft: true },
+  });
+  return bag;
+}
+async function wh2OpBagInboundConfirm(ctx) {
+  const bag = wh2FindBag(ctx);
+  await wh2CardGate(ctx, 'pickup', ['inbound', 'pickup']);
+  if (bag.itemId) wh2AssertNotLocked(ctx.state, bag.itemId);
+  if (bag.status !== 'pending_label') {
+    throw wh2Conflict('bag_not_pending',
+      `这一袋状态是 ${bag.status}，不能确认入库。Bag is ${bag.status}; cannot confirm inbound.`);
+  }
+  bag.status = 'in_stock';
+  bag.confirmedAt = Date.now();
+  wh2MarkDirty(ctx.state, 'bags', bag);
+  wh2Movement(ctx, {
+    type: 'bag_inbound', bagId: bag.id, itemId: bag.itemId,
+    orderNo: bag.orderNo, qty: bag.total, unit: 'pcs',
+    meta: { code: bag.code, styleNo: bag.styleNo },
+  });
+  ctx.stockChanged = true;
+  return bag;
+}
+async function wh2OpBagInboundCancel(ctx) {
+  const bag = wh2FindBag(ctx);
+  await wh2CardGate(ctx, 'pickup', ['inbound', 'pickup']);
+  if (bag.status !== 'pending_label') {
+    throw wh2Conflict('bag_not_pending',
+      '只有待贴标的袋可以取消入库。Only a pending-label bag can cancel inbound.');
+  }
+  bag.status = 'void';
+  bag.voidReason = wh2Str(ctx.payload.reason, 500) || 'inbound cancelled';
+  wh2MarkDirty(ctx.state, 'bags', bag);
+  wh2Movement(ctx, {
+    type: 'bag_inbound_cancel', bagId: bag.id, itemId: bag.itemId,
+    orderNo: bag.orderNo, qty: bag.total, unit: 'pcs',
+    reason: bag.voidReason, meta: { code: bag.code },
+  });
+  return bag;
+}
+async function wh2OpBagVoidRequest(ctx) {
+  const bag = wh2FindBag(ctx);
+  await wh2ClerkGate(ctx, 'pickup', 'pickup');
+  if (bag.status === 'picked' || bag.status === 'void') {
+    throw wh2Conflict('bag_not_voidable',
+      `这一袋状态是 ${bag.status}，不能申请作废。Bag is ${bag.status}; it cannot be voided.`);
+  }
+  const approval = wh2CreateApproval(ctx, 'bag_void', {
+    bagId: bag.id, bagCode: bag.code, orderNo: bag.orderNo,
+  }, wh2Str(ctx.payload.reason, 500) || '成品袋作废');
+  wh2Movement(ctx, {
+    type: 'bag_void_request', bagId: bag.id, itemId: bag.itemId,
+    orderNo: bag.orderNo, qty: bag.total, unit: 'pcs',
+    reason: approval.reason, meta: { code: bag.code, approvalId: approval.id },
+  });
+  return approval;
+}
+function wh2FindPickup(ctx) {
+  const p = ctx.payload;
+  const id = wh2Str(p.pickupId || p.pickup_id, 128);
+  if (id && ctx.state.pickups.has(id)) return ctx.state.pickups.get(id);
+  const code = wh2BareCode(p.pickupCode || p.code, 'ZPTB-PICKUP');
+  if (code) {
+    for (const pickup of ctx.state.pickups.values()) {
+      if (String(pickup.code).toLowerCase() === code.toLowerCase()) return pickup;
+    }
+  }
+  throw wh2Conflict('pickup_not_found', '找不到这张提货单。Pickup sheet not found.');
+}
+function wh2ReserveBagForPickup(ctx, pickup, bag) {
+  if (String(bag.orderNo).toLowerCase() !== String(pickup.orderNo).toLowerCase()) {
+    throw wh2Conflict('bag_wrong_order',
+      `这一袋是订单 ${bag.orderNo} 的，不是 ${pickup.orderNo} 的。` +
+      `This bag belongs to order ${bag.orderNo}, not ${pickup.orderNo}.`);
+  }
+  if (bag.itemId) wh2AssertNotLocked(ctx.state, bag.itemId);
+  if (bag.status === 'picked' || bag.status === 'void' ||
+      bag.status === 'pending_label') {
+    throw wh2Conflict('bag_not_pickable',
+      `这一袋状态是 ${bag.status}，不能提货。Bag is ${bag.status}; it cannot be picked up.`);
+  }
+  if (bag.pickupId && bag.pickupId !== pickup.id) {
+    const other = ctx.state.pickups.get(bag.pickupId);
+    if (other && ['open', 'scanned'].includes(other.status)) {
+      throw wh2Conflict('bag_in_other_pickup',
+        '这一袋已在另一张未完成的提货单里。This bag is already on another open pickup sheet.');
+    }
+  }
+}
+async function wh2OpPickupCreate(ctx) {
+  await wh2ClerkGate(ctx, 'pickup', 'pickup');
+  const p = ctx.payload;
+  const order = wh2FindOrder(ctx.state, p.orderNo || p.order_no);
+  if (!order) {
+    throw wh2Conflict('order_not_found', '找不到这个订单号。Order number not found.');
+  }
+  const code = wh2BareCode(p.pickupCode || p.code, 'ZPTB-PICKUP') ||
+    `PU-${ctx.op.client_id}`.slice(0, 64);
+  for (const other of ctx.state.pickups.values()) {
+    if (String(other.code).toLowerCase() === code.toLowerCase()) {
+      throw wh2Conflict('duplicate_pickup_code',
+        `提货码 ${code} 已存在。Pickup code ${code} already exists.`);
+    }
+  }
+  const id = wh2Str(p.pickupId || p.id, 128) || `pickup-${ctx.op.client_id}`;
+  if (!wh2ValidId(id) || ctx.state.pickups.has(id)) {
+    throw wh2Conflict('duplicate_pickup', '这张提货单已存在。This pickup sheet already exists.');
+  }
+  const bagIds = Array.isArray(p.bagIds) ? p.bagIds.map((x) => wh2Str(x, 128)).filter(Boolean) : [];
+  const pickup = {
+    id,
+    code,
+    orderNo: order.orderNo,
+    customer: wh2Str(p.customer, 200) || order.customer,
+    bagIds: [],
+    scannedBagIds: [],
+    status: 'open',
+    signaturePhoto: null,
+    signerName: null,
+    paperSigned: false,
+    signaturePending: false,
+    createdBy: ctx.user.id,
+    createdByName: ctx.user.username,
+    createdByPersonId: ctx.actorPerson ? ctx.actorPerson.id : null,
+    createdAt: Date.now(),
+  };
+  const bags = [];
+  for (const bagId of bagIds) {
+    const bag = ctx.state.bags.get(bagId);
+    if (!bag) throw wh2Conflict('bag_not_found', `找不到袋 ${bagId}。Bag ${bagId} not found.`);
+    wh2ReserveBagForPickup(ctx, pickup, bag);
+    bags.push(bag);
+  }
+  for (const bag of bags) {
+    bag.status = 'reserved';
+    bag.pickupId = pickup.id;
+    wh2MarkDirty(ctx.state, 'bags', bag);
+    pickup.bagIds.push(bag.id);
+  }
+  wh2MarkDirty(ctx.state, 'pickups', pickup);
+  wh2Movement(ctx, {
+    type: 'pickup_create', orderNo: order.orderNo,
+    qty: bags.reduce((sum, b) => sum + (Number(b.total) || 0), 0), unit: 'pcs',
+    meta: { pickupId: pickup.id, code: pickup.code, bagIds: pickup.bagIds },
+  });
+  return pickup;
+}
+async function wh2OpPickupScan(ctx) {
+  await wh2ClerkGate(ctx, 'pickup', 'pickup');
+  const pickup = wh2FindPickup(ctx);
+  if (!['open', 'scanned'].includes(pickup.status)) {
+    throw wh2Conflict('pickup_not_open',
+      `提货单状态是 ${pickup.status}，不能再扫袋。Pickup is ${pickup.status}; no more scanning.`);
+  }
+  const bag = wh2FindBag(ctx);
+  if ((pickup.scannedBagIds || []).includes(bag.id)) {
+    throw wh2Conflict('bag_already_scanned',
+      '这一袋已经扫过了，不要重复扫。This bag was already scanned.');
+  }
+  wh2ReserveBagForPickup(ctx, pickup, bag);
+  if (!pickup.bagIds.includes(bag.id)) pickup.bagIds.push(bag.id);
+  pickup.scannedBagIds = [...(pickup.scannedBagIds || []), bag.id];
+  pickup.status = 'scanned';
+  bag.status = 'reserved';
+  bag.pickupId = pickup.id;
+  wh2MarkDirty(ctx.state, 'bags', bag);
+  wh2MarkDirty(ctx.state, 'pickups', pickup);
+  wh2Movement(ctx, {
+    type: 'pickup_scan', bagId: bag.id, itemId: bag.itemId,
+    orderNo: pickup.orderNo, qty: bag.total, unit: 'pcs',
+    meta: { pickupId: pickup.id, code: bag.code,
+      scanned: pickup.scannedBagIds.length, totalBags: pickup.bagIds.length },
+  });
+  return pickup;
+}
+async function wh2OpPickupSign(ctx) {
+  await wh2ClerkGate(ctx, 'pickup', 'pickup');
+  const pickup = wh2FindPickup(ctx);
+  if (!['open', 'scanned'].includes(pickup.status)) {
+    throw wh2Conflict('pickup_not_open',
+      `提货单状态是 ${pickup.status}，不能签字。Pickup is ${pickup.status}; it cannot be signed.`);
+  }
+  const scanned = new Set(pickup.scannedBagIds || []);
+  const missing = (pickup.bagIds || []).filter((id) => !scanned.has(id));
+  if (!pickup.bagIds.length || missing.length) {
+    throw wh2Conflict('pickup_not_fully_scanned',
+      `还有 ${missing.length || pickup.bagIds.length} 袋没扫，扫齐才能签字。` +
+      `${missing.length} bag(s) not scanned yet; scan all bags before signing.`);
+  }
+  const signerName = wh2Str(ctx.payload.signerName || ctx.payload.signer_name, 100);
+  const signaturePhoto = wh2Str(
+    ctx.payload.signaturePhoto || ctx.payload.signature_photo, 512) || null;
+  const paperSigned = ctx.payload.paperSigned === true ||
+    ctx.payload.paper_signed === true;
+  if (!signerName && !signaturePhoto && !paperSigned) {
+    // Record that the signature is still owed (photo upload failed /
+    // customer has not signed), but the pickup is NOT signed and
+    // the bags stay reserved.
+    pickup.signaturePending = true;
+    wh2MarkDirty(ctx.state, 'pickups', pickup);
+    const err = wh2Conflict('signature_required',
+      '客户还没签字（填签字人姓名、上传签字照片，或勾选纸质单已签）。' +
+      'Customer signature is still required (signer name, signature photo, or paper-signed).');
+    err.persist = true;
+    throw err;
+  }
+  pickup.status = 'signed';
+  pickup.signerName = signerName || null;
+  pickup.signaturePhoto = signaturePhoto;
+  pickup.paperSigned = paperSigned;
+  pickup.signaturePending = ctx.payload.signaturePending === true && !signaturePhoto;
+  pickup.signedAt = ctx.at;
+  wh2MarkDirty(ctx.state, 'pickups', pickup);
+  let totalPcs = 0;
+  for (const bagId of pickup.bagIds) {
+    const bag = ctx.state.bags.get(bagId);
+    if (!bag) continue;
+    bag.status = 'picked';
+    bag.pickedAt = ctx.at;
+    wh2MarkDirty(ctx.state, 'bags', bag);
+    totalPcs += Number(bag.total) || 0;
+  }
+  wh2Movement(ctx, {
+    type: 'pickup_sign', orderNo: pickup.orderNo, qty: totalPcs, unit: 'pcs',
+    meta: { pickupId: pickup.id, code: pickup.code, bagIds: pickup.bagIds,
+      signerName: pickup.signerName, paperSigned,
+      signaturePending: pickup.signaturePending },
+  });
+  ctx.stockChanged = true;
+  // All bags for the order picked -> order delivered + follow-up
+  // survey trigger (delivered_at / survey_due_date + bell), reusing
+  // the factory-order convention of survey due 2 days after delivery.
+  const order = wh2FindOrder(ctx.state, pickup.orderNo);
+  if (order && order.status !== 'delivered') {
+    const remaining = [...ctx.state.bags.values()].filter((b) =>
+      String(b.orderNo).toLowerCase() === String(order.orderNo).toLowerCase() &&
+      ['pending_label', 'in_stock', 'reserved'].includes(b.status));
+    const anyPicked = [...ctx.state.bags.values()].some((b) =>
+      String(b.orderNo).toLowerCase() === String(order.orderNo).toLowerCase() &&
+      b.status === 'picked');
+    if (anyPicked && remaining.length === 0) {
+      wh2MarkOrderDirty(ctx.state, order);
+      order.data.status = 'delivered';
+      order.status = 'delivered';
+      const deliveredDate = new Date(ctx.at).toISOString().slice(0, 10);
+      order.data.delivered_at = deliveredDate;
+      order.data.survey_due_date = addDaysValue(deliveredDate, 2);
+      pickup.orderDelivered = true;
+      wh2MarkDirty(ctx.state, 'pickups', pickup);
+      const responsible = wh2Str(order.data.responsible_clerk ||
+        order.data.responsibleClerk || order.data.taken_by || order.data.takenBy, 100);
+      const target = ctx.state.users.find((u) =>
+        u.disabled !== 1 && (u.id === responsible ||
+          u.username === responsible ||
+          u.id === order.data.owner_id || u.id === order.data.created_by));
+      if (target && target.id !== ctx.user.id) {
+        ctx.notifications.push({
+          userIds: [target.id], type: 'crm_followup',
+          title: '订单已交货，待回访 Follow-up due',
+          body: `订单 ${order.orderNo} 已交货，请回访客户做满意度调查。回访日期：${order.data.survey_due_date}`,
+          link: 'bulk', tableName: 'bulk_orders',
+        });
+      }
+    }
+  }
+  return pickup;
+}
+async function wh2OpPickupVoid(ctx) {
+  await wh2ClerkGate(ctx, 'pickup', 'pickup');
+  const pickup = wh2FindPickup(ctx);
+  if (!['open', 'scanned'].includes(pickup.status)) {
+    throw wh2Conflict('pickup_not_voidable',
+      `提货单状态是 ${pickup.status}，不能作废。Pickup is ${pickup.status}; it cannot be voided.`);
+  }
+  for (const bagId of pickup.bagIds || []) {
+    const bag = ctx.state.bags.get(bagId);
+    if (bag && bag.pickupId === pickup.id && bag.status === 'reserved') {
+      bag.status = 'in_stock';
+      bag.pickupId = null;
+      wh2MarkDirty(ctx.state, 'bags', bag);
+    }
+  }
+  pickup.status = 'void';
+  pickup.voidReason = wh2Str(ctx.payload.reason, 500) || null;
+  wh2MarkDirty(ctx.state, 'pickups', pickup);
+  wh2Movement(ctx, {
+    type: 'pickup_void', orderNo: pickup.orderNo,
+    reason: pickup.voidReason,
+    meta: { pickupId: pickup.id, code: pickup.code },
+  });
+  return pickup;
+}
+
+// ----- stock count (locks items until done/cancelled) -----
+function wh2FindCount(ctx) {
+  const id = wh2Str(ctx.payload.countId || ctx.payload.count_id || ctx.payload.id, 128);
+  const count = id ? ctx.state.counts.get(id) : null;
+  if (!count) throw wh2Conflict('count_not_found', '找不到这张盘点单。Count sheet not found.');
+  return count;
+}
+async function wh2OpCountStart(ctx) {
+  await wh2ClerkGate(ctx, 'count', 'count');
+  const p = ctx.payload;
+  let itemIds = Array.isArray(p.itemIds) ? p.itemIds.map((x) => wh2Str(x, 128)).filter(Boolean) : [];
+  const scope = p.scope && typeof p.scope === 'object' ? p.scope : {};
+  if (!itemIds.length && Array.isArray(scope.itemIds)) {
+    itemIds = scope.itemIds.map((x) => wh2Str(x, 128)).filter(Boolean);
+  }
+  const kind = p.kind || scope.kind;
+  if (!itemIds.length && (kind === 'fabric' || kind === 'accessory')) {
+    itemIds = [...ctx.state.items.values()]
+      .filter((i) => i.kind === kind && i.active !== false).map((i) => i.id);
+  }
+  if (!itemIds.length) {
+    throw new Wh2OpError('invalid_request',
+      '盘点要选货品范围。Count scope (itemIds or kind) is required.');
+  }
+  const resolved = [...new Set(itemIds.map((id) => {
+    const item = wh2FindItem(ctx.state, { itemId: id, code: id });
+    if (!item) throw wh2Conflict('item_not_found', `找不到货品 ${id}。Item ${id} not found.`);
+    return item.id;
+  }))];
+  const locked = wh2LockedItemIds(ctx.state);
+  const overlap = resolved.filter((id) => locked.has(id));
+  if (overlap.length) {
+    throw wh2Conflict('count_overlap',
+      '有货品正在另一张盘点单里盘点。Some items are already in another open count.');
+  }
+  const id = wh2Str(p.countId || p.id, 128) || `count-${ctx.op.client_id}`;
+  if (!wh2ValidId(id) || ctx.state.counts.has(id)) {
+    throw wh2Conflict('duplicate_count', '这张盘点单已存在。This count sheet already exists.');
+  }
+  const count = {
+    id,
+    scope: { itemIds: resolved, kind: kind || null },
+    itemIds: resolved,
+    lines: [],
+    createdBy: ctx.user.id,
+    createdByName: ctx.user.username,
+    createdByPersonId: ctx.actorPerson ? ctx.actorPerson.id : null,
+    reviewer: null,
+    status: 'open',
+    createdAt: Date.now(),
+  };
+  wh2MarkDirty(ctx.state, 'counts', count);
+  wh2Movement(ctx, {
+    type: 'count_start', meta: { countId: id, itemIds: resolved },
+  });
+  return count;
+}
+async function wh2OpCountScan(ctx) {
+  await wh2ClerkGate(ctx, 'count', 'count');
+  const count = wh2FindCount(ctx);
+  if (!['open', 'review'].includes(count.status)) {
+    throw wh2Conflict('count_not_open',
+      `盘点单状态是 ${count.status}，不能再扫。Count is ${count.status}; no more scanning.`);
+  }
+  const p = ctx.payload;
+  let line = null;
+  if (p.rollId || p.rollCode) {
+    const roll = wh2FindRoll(ctx);
+    if (!count.itemIds.includes(wh2ResolveItemId(ctx.state, roll.itemId))) {
+      throw wh2Conflict('count_item_out_of_scope',
+        '这一卷不在本次盘点范围内。This roll is outside the count scope.');
+    }
+    const counted = Number.isFinite(wh2Num(p.metres ?? p.qty))
+      ? wh2Num(p.metres ?? p.qty) : Number(roll.metres) || 0;
+    line = {
+      itemId: wh2ResolveItemId(ctx.state, roll.itemId),
+      rollId: roll.id, rollCode: roll.code,
+      found: p.found !== false,
+      countedQty: wh2Round(counted),
+      unit: 'metre',
+      at: ctx.at,
+    };
+  } else {
+    const item = wh2PayloadItem(ctx, null);
+    if (!count.itemIds.includes(item.id)) {
+      throw wh2Conflict('count_item_out_of_scope',
+        '这个货品不在本次盘点范围内。This item is outside the count scope.');
+    }
+    const counted = wh2Num(p.countedQty ?? p.qty ?? p.quantity);
+    if (!Number.isFinite(counted) || counted < 0) {
+      throw new Wh2OpError('invalid_request',
+        '盘点数量要填0或大于0的数。Counted quantity must be 0 or more.');
+    }
+    line = {
+      itemId: item.id, rollId: null,
+      found: true, countedQty: wh2Round(counted),
+      unit: wh2Str(p.unit, 20) || item.unit, at: ctx.at,
+    };
+  }
+  count.lines = (count.lines || []).filter((l) =>
+    line.rollId ? l.rollId !== line.rollId
+      : !(l.itemId === line.itemId && !l.rollId));
+  count.lines.push(line);
+  wh2MarkDirty(ctx.state, 'counts', count);
+  wh2Movement(ctx, {
+    type: 'count_scan', itemId: line.itemId, rollId: line.rollId,
+    qty: line.countedQty, unit: line.unit,
+    meta: { countId: count.id, found: line.found },
+  });
+  return count;
+}
+function wh2CountReviewLines(ctx, count) {
+  const accStock = wh2AccessoryStock(ctx.state);
+  const lines = [];
+  const scannedRollIds = new Set();
+  for (const line of count.lines || []) {
+    if (line.rollId) {
+      scannedRollIds.add(line.rollId);
+      const roll = ctx.state.rolls.get(line.rollId);
+      const systemQty = roll && roll.status === 'in_stock'
+        ? Number(roll.metres) || 0 : 0;
+      const countedQty = line.found === false ? 0 : Number(line.countedQty) || 0;
+      lines.push({
+        ...line, systemQty: wh2Round(systemQty),
+        countedQty: wh2Round(countedQty),
+        diff: wh2Round(countedQty - systemQty),
+      });
+    } else {
+      const item = ctx.state.items.get(line.itemId);
+      const systemQty = item && item.kind === 'accessory'
+        ? accStock.get(item.id) || 0
+        : [...ctx.state.rolls.values()]
+            .filter((r) => wh2ResolveItemId(ctx.state, r.itemId) === line.itemId &&
+              r.status === 'in_stock')
+            .reduce((sum, r) => sum + (Number(r.metres) || 0), 0);
+      lines.push({
+        ...line, systemQty: wh2Round(systemQty),
+        diff: wh2Round((Number(line.countedQty) || 0) - systemQty),
+      });
+    }
+  }
+  // In-stock rolls in scope that nobody scanned are missing lines.
+  for (const roll of ctx.state.rolls.values()) {
+    if (roll.status !== 'in_stock') continue;
+    const itemId = wh2ResolveItemId(ctx.state, roll.itemId);
+    if (!count.itemIds.includes(itemId)) continue;
+    if (scannedRollIds.has(roll.id)) continue;
+    // Only auto-flag missing rolls when the count scanned rolls at
+    // all for that item; a pure quantity count stays quantity-based.
+    const scannedForItem = (count.lines || []).some((l) =>
+      l.rollId && l.itemId === itemId);
+    if (!scannedForItem) continue;
+    lines.push({
+      itemId, rollId: roll.id, rollCode: roll.code, found: false,
+      countedQty: 0, systemQty: wh2Round(Number(roll.metres) || 0),
+      diff: wh2Round(-(Number(roll.metres) || 0)), unit: 'metre',
+      missing: true,
+    });
+  }
+  return lines;
+}
+async function wh2OpCountReview(ctx) {
+  await wh2ClerkGate(ctx, 'count', 'count');
+  const count = wh2FindCount(ctx);
+  if (ctx.payload.status === 'cancelled' || ctx.payload.cancel === true) {
+    if (!['open', 'review'].includes(count.status)) {
+      throw wh2Conflict('count_not_open', '这张盘点单不能取消。This count cannot be cancelled.');
+    }
+    count.status = 'cancelled';
+    wh2MarkDirty(ctx.state, 'counts', count);
+    wh2Movement(ctx, { type: 'count_cancel', meta: { countId: count.id } });
+    return count;
+  }
+  if (!['open', 'review'].includes(count.status)) {
+    throw wh2Conflict('count_not_open',
+      `盘点单状态是 ${count.status}，不能复核。Count is ${count.status}; it cannot be reviewed.`);
+  }
+  count.lines = wh2CountReviewLines(ctx, count);
+  count.reviewer = ctx.user.username;
+  count.status = 'review';
+  wh2MarkDirty(ctx.state, 'counts', count);
+  wh2Movement(ctx, {
+    type: 'count_review',
+    meta: { countId: count.id,
+      differences: count.lines.filter((l) => l.diff !== 0).length },
+  });
+  return count;
+}
+async function wh2OpCountSubmit(ctx) {
+  await wh2ClerkGate(ctx, 'count', 'count');
+  const count = wh2FindCount(ctx);
+  if (ctx.payload.cancel === true) {
+    if (!['open', 'review'].includes(count.status)) {
+      throw wh2Conflict('count_not_open', '这张盘点单不能取消。This count cannot be cancelled.');
+    }
+    count.status = 'cancelled';
+    wh2MarkDirty(ctx.state, 'counts', count);
+    wh2Movement(ctx, { type: 'count_cancel', meta: { countId: count.id } });
+    return count;
+  }
+  if (!['open', 'review'].includes(count.status)) {
+    throw wh2Conflict('count_not_open',
+      `盘点单状态是 ${count.status}，不能提交。Count is ${count.status}; it cannot be submitted.`);
+  }
+  count.lines = wh2CountReviewLines(ctx, count);
+  const differences = count.lines.filter((l) => l.diff !== 0);
+  if (!differences.length) {
+    count.status = 'done';
+    count.finishedAt = Date.now();
+    wh2MarkDirty(ctx.state, 'counts', count);
+    wh2Movement(ctx, {
+      type: 'count_done', meta: { countId: count.id, differences: 0 },
+    });
+    return count;
+  }
+  count.status = 'pending_approval';
+  wh2MarkDirty(ctx.state, 'counts', count);
+  const approval = wh2CreateApproval(ctx, 'count_adjust', {
+    countId: count.id, lines: differences,
+  }, wh2Str(ctx.payload.reason, 500) ||
+    `盘点差异 ${differences.length} 项待审批`);
+  count.approvalId = approval.id;
+  wh2MarkDirty(ctx.state, 'counts', count);
+  wh2Movement(ctx, {
+    type: 'count_submit',
+    meta: { countId: count.id, differences: differences.length,
+      approvalId: approval.id },
+  });
+  return count;
+}
+
+// ----- domestic check -----
+async function wh2OpDomesticCheck(ctx) {
+  await wh2ClerkGate(ctx, 'domesticCheck', 'domesticCheck');
+  const ref = wh2DomesticRef(ctx);
+  if (!ref) {
+    throw new Wh2OpError('invalid_request',
+      '国内查货要带采购单和行号。Domestic check needs poId and lineKey.');
+  }
+  const p = ctx.payload;
+  let check = wh2PurchaseCheckEntity(ctx.state, ref.po.id, ref.row.lineKey);
+  if (!check) check = wh2SynthesizedCheck(ctx.state, ref.po, ref.row);
+  const item = wh2FindItem(ctx.state, {
+    itemId: p.itemId || check.itemId, code: p.itemCode || check.itemCode,
+  });
+  if (item) check.itemId = item.id;
+  if (p.receivedDelta !== undefined || p.addReceivedQty !== undefined) {
+    const delta = wh2Num(p.receivedDelta ?? p.addReceivedQty);
+    if (!Number.isFinite(delta) || delta < 0) {
+      throw new Wh2OpError('invalid_request', '到货数量不对。Invalid received quantity.');
+    }
+    check.receivedQty = wh2Round((Number(check.receivedQty) || 0) + delta);
+  } else if (p.receivedQty !== undefined) {
+    const received = wh2Num(p.receivedQty);
+    if (!Number.isFinite(received) || received < 0) {
+      throw new Wh2OpError('invalid_request', '到货数量不对。Invalid received quantity.');
+    }
+    check.receivedQty = wh2Round(received);
+  }
+  for (const field of ['shortage', 'damaged']) {
+    if (p[field] !== undefined) {
+      const v = wh2Num(p[field]);
+      if (!Number.isFinite(v) || v < 0) {
+        throw new Wh2OpError('invalid_request', `${field} 数量不对。Invalid ${field}.`);
+      }
+      check[field] = wh2Round(v);
+    }
+  }
+  if (check.receivedQty < (Number(check.stockedQty) || 0) - 0.0005) {
+    throw wh2Conflict('received_below_stocked',
+      '查收数量不能小于已入库数量。Received quantity cannot be below stocked quantity.');
+  }
+  check.orderedQty = ref.row.orderedQty;
+  check.unit = ref.row.unit || check.unit;
+  check.status = wh2Str(p.status, 32) ||
+    (check.stockedQty > 0 && check.stockedQty >= check.receivedQty - 0.0005 &&
+     check.receivedQty > 0 ? 'complete'
+      : check.receivedQty > 0 ? 'checked' : 'pending');
+  check.checkedBy = ctx.actorPerson ? ctx.actorPerson.name : ctx.user.username;
+  check.checkedAt = ctx.at;
+  wh2MarkDirty(ctx.state, 'purchaseChecks', check);
+  wh2Movement(ctx, {
+    type: 'domestic_check', itemId: check.itemId,
+    qty: check.receivedQty, unit: check.unit,
+    reason: wh2Str(p.reason, 500) || null,
+    meta: { poId: ref.po.id, lineKey: ref.row.lineKey,
+      shortage: check.shortage, damaged: check.damaged,
+      stockedQty: check.stockedQty },
+  });
+  return check;
+}
+
+// ----- approvals / grants / reprint / exceptions -----
+async function wh2OpApprovalRequest(ctx) {
+  if (!wh2Perm(ctx.user, 'query') && !wh2Perm(ctx.user, 'records') &&
+      !wh2Perm(ctx.user, 'pdaDevice')) {
+    throw wh2Forbidden('missing permission warehouse2.query （仓储查询）');
+  }
+  if (ctx.payload.cardCode || ctx.payload.personCode || ctx.payload.card_code) {
+    ctx.actorPerson = await wh2ValidateCard(ctx.state, ctx.payload);
+  }
+  const kind = wh2Str(ctx.payload.kind, 64);
+  if (!kind) throw new Wh2OpError('invalid_request', '审批类型不能为空。Approval kind is required.');
+  const approval = wh2CreateApproval(ctx, kind,
+    ctx.payload.payload && typeof ctx.payload.payload === 'object'
+      ? ctx.payload.payload : ctx.payload,
+    wh2Str(ctx.payload.reason, 500) || null);
+  wh2Movement(ctx, {
+    type: 'approval_request',
+    reason: approval.reason,
+    meta: { approvalId: approval.id, kind },
+  });
+  return approval;
+}
+function wh2ApplyApproval(ctx, approval) {
+  const ap = approval.payload || {};
+  if (approval.kind === 'bag_void') {
+    const bag = ctx.state.bags.get(ap.bagId);
+    if (!bag) throw wh2Conflict('bag_not_found', '找不到这一袋成品。Bag not found.');
+    if (bag.status === 'picked') {
+      throw wh2Conflict('bag_already_picked', '这一袋已提走，不能作废。Bag already picked up.');
+    }
+    if (bag.pickupId) {
+      const pickup = ctx.state.pickups.get(bag.pickupId);
+      if (pickup && ['open', 'scanned'].includes(pickup.status)) {
+        pickup.bagIds = pickup.bagIds.filter((id) => id !== bag.id);
+        pickup.scannedBagIds = (pickup.scannedBagIds || []).filter((id) => id !== bag.id);
+        wh2MarkDirty(ctx.state, 'pickups', pickup);
+      }
+    }
+    bag.status = 'void';
+    bag.pickupId = null;
+    bag.voidReason = approval.reason || 'approved void';
+    wh2MarkDirty(ctx.state, 'bags', bag);
+    wh2Movement(ctx, {
+      type: 'bag_void', bagId: bag.id, itemId: bag.itemId,
+      orderNo: bag.orderNo, qty: bag.total, unit: 'pcs',
+      reason: approval.reason, meta: { code: bag.code, approvalId: approval.id },
+    });
+    ctx.stockChanged = true;
+    return bag;
+  }
+  if (approval.kind === 'count_adjust') {
+    const count = ctx.state.counts.get(ap.countId);
+    if (!count) throw wh2Conflict('count_not_found', '找不到这张盘点单。Count sheet not found.');
+    for (const line of count.lines || []) {
+      if (!line.diff) continue;
+      if (line.rollId) {
+        const roll = ctx.state.rolls.get(line.rollId);
+        if (!roll) continue;
+        if (line.found === false || line.countedQty === 0) {
+          if (roll.status === 'in_stock') {
+            roll.status = 'void';
+            roll.voidReason = 'count missing';
+          }
+        } else {
+          roll.status = 'in_stock';
+          roll.metres = wh2Round(line.countedQty);
+          roll.orderNo = null;
+        }
+        wh2MarkDirty(ctx.state, 'rolls', roll);
+        wh2Movement(ctx, {
+          type: 'count_adjust', itemId: line.itemId, rollId: roll.id,
+          qty: line.diff, unit: 'metre',
+          meta: { kind: 'fabric', countId: count.id, approvalId: approval.id,
+            systemQty: line.systemQty, countedQty: line.countedQty },
+        });
+      } else {
+        const item = ctx.state.items.get(line.itemId);
+        wh2Movement(ctx, {
+          type: 'count_adjust', itemId: line.itemId,
+          qty: line.diff, unit: line.unit || (item && item.unit),
+          meta: { kind: item ? item.kind : 'accessory', countId: count.id,
+            approvalId: approval.id, systemQty: line.systemQty,
+            countedQty: line.countedQty },
+        });
+        if (item && item.kind === 'fabric') {
+          // Quantity-only fabric count: adjust via a correction roll
+          // is not invented; the movement records the difference and
+          // rolls must be recounted roll-by-roll to change metres.
+          ctx.countFabricQtyOnly = true;
+        }
+      }
+    }
+    count.status = 'done';
+    count.finishedAt = Date.now();
+    wh2MarkDirty(ctx.state, 'counts', count);
+    ctx.stockChanged = true;
+    return count;
+  }
+  if (approval.kind === 'closed_roll_return') {
+    const roll = ctx.state.rolls.get(ap.rollId);
+    if (!roll) throw wh2Conflict('roll_not_found', '找不到这一卷布。Roll not found.');
+    wh2AssertNotLocked(ctx.state, roll.itemId);
+    if (roll.status !== 'closed') {
+      throw wh2Conflict('roll_not_closed', '这一卷已不是关闭状态。Roll is no longer closed.');
+    }
+    const metres = wh2Round(Number(ap.metres) || 0);
+    roll.status = metres > 0 ? 'in_stock' : 'closed';
+    roll.metres = metres;
+    roll.returnedMetres = metres;
+    roll.orderNo = null;
+    wh2MarkDirty(ctx.state, 'rolls', roll);
+    wh2Movement(ctx, {
+      type: 'return_roll', itemId: roll.itemId, rollId: roll.id,
+      orderNo: ap.orderNo || null, qty: metres, unit: 'metre',
+      reason: approval.reason,
+      meta: { code: roll.code, approvalId: approval.id, closedRollReturn: true },
+    });
+    ctx.stockChanged = true;
+    return roll;
+  }
+  if (approval.kind === 'stock_adjust' || approval.kind === 'accessory_adjust') {
+    const item = wh2FindItem(ctx.state, { itemId: ap.itemId, code: ap.itemCode });
+    if (!item) throw wh2Conflict('item_not_found', '找不到这个货品。Item not found.');
+    wh2Movement(ctx, {
+      type: 'stock_adjust', itemId: item.id,
+      qty: wh2Round(Number(ap.qty ?? ap.diff) || 0), unit: ap.unit || item.unit,
+      reason: approval.reason,
+      meta: { kind: item.kind, approvalId: approval.id },
+    });
+    ctx.stockChanged = true;
+    return item;
+  }
+  // substitution / over_issue / generic kinds: approval itself is
+  // the artefact later operations reference by approvalId.
+  return approval;
+}
+async function wh2OpApprovalDecide(ctx) {
+  if (!wh2Perm(ctx.user, 'approve')) {
+    throw wh2Forbidden('missing permission warehouse2.approve （仓储审批）');
+  }
+  const id = wh2Str(ctx.payload.approvalId || ctx.payload.id, 128);
+  const approval = id ? ctx.state.approvals.get(id) : null;
+  if (!approval) throw wh2Conflict('approval_not_found', '找不到这条审批。Approval not found.');
+  if (approval.status !== 'pending') {
+    throw wh2Conflict('approval_not_pending',
+      `这条审批已${approval.status === 'approved' ? '通过' : '驳回'}。Approval already ${approval.status}.`);
+  }
+  let deciderPerson = null;
+  if (ctx.payload.cardCode || ctx.payload.personCode || ctx.payload.card_code) {
+    deciderPerson = await wh2ValidateCard(ctx.state, ctx.payload);
+    ctx.actorPerson = deciderPerson;
+  }
+  const requesterPerson = approval.requestedByPersonId
+    ? wh2PersonById(ctx.state, approval.requestedByPersonId) : null;
+  if (approval.requestedBy === ctx.user.id ||
+      (deciderPerson && approval.requestedByPersonId === deciderPerson.id) ||
+      (requesterPerson && requesterPerson.userId === ctx.user.id)) {
+    throw wh2Forbidden(
+      '不能审批自己提交的申请。You cannot approve your own request.');
+  }
+  const approve = ctx.payload.approve === true ||
+    ctx.payload.decision === 'approve' || ctx.payload.decision === 'approved' ||
+    ctx.payload.status === 'approved';
+  const reject = ctx.payload.approve === false ||
+    ctx.payload.decision === 'reject' || ctx.payload.decision === 'rejected' ||
+    ctx.payload.status === 'rejected';
+  if (!approve && !reject) {
+    throw new Wh2OpError('invalid_request',
+      '审批要选通过或驳回。Approval decision (approve/reject) is required.');
+  }
+  let entity = approval;
+  if (approve) entity = wh2ApplyApproval(ctx, approval);
+  else if (approval.kind === 'count_adjust') {
+    const count = ctx.state.counts.get((approval.payload || {}).countId);
+    if (count && count.status === 'pending_approval') {
+      count.status = 'cancelled';
+      count.cancelReason = wh2Str(ctx.payload.reason, 500) || 'approval rejected';
+      wh2MarkDirty(ctx.state, 'counts', count);
+      entity = count;
+    }
+  }
+  approval.status = approve ? 'approved' : 'rejected';
+  approval.decidedBy = ctx.user.id;
+  approval.decidedByName = ctx.user.username;
+  approval.decidedAt = Date.now();
+  approval.decisionReason = wh2Str(ctx.payload.reason, 500) || null;
+  wh2MarkDirty(ctx.state, 'approvals', approval);
+  wh2Movement(ctx, {
+    type: approve ? 'approval_approve' : 'approval_reject',
+    reason: approval.decisionReason,
+    meta: { approvalId: approval.id, kind: approval.kind },
+  });
+  if (approval.requestedBy && approval.requestedBy !== ctx.user.id) {
+    ctx.notifications.push({
+      userIds: [approval.requestedBy], type: 'warehouse2_approval_decision',
+      title: approve ? '仓储审批已通过 Warehouse approval approved'
+        : '仓储审批被驳回 Warehouse approval rejected',
+      body: `仓储审批（${approval.kind}）已${approve ? '通过' : '驳回'}。`,
+      link: 'warehouse', tableName: 'wh2_approvals',
+    });
+  }
+  return approval;
+}
+async function wh2OpTempGrantCreate(ctx) {
+  if (!wh2Perm(ctx.user, 'tempGrant')) {
+    throw wh2Forbidden('missing permission warehouse2.tempGrant （临时授权）');
+  }
+  const p = ctx.payload;
+  const personId = wh2Str(p.personId || p.person_id, 128);
+  const person = personId ? wh2PersonById(ctx.state, personId) : null;
+  if (!person) throw wh2Conflict('person_not_found', '找不到这个人。Person not found.');
+  const expiresAt = Number(p.expiresAt ?? p.expires_at);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    throw new Wh2OpError('invalid_request',
+      '临时授权要有将来的到期时间。Temporary grant needs a future expiry time.');
+  }
+  const grant = {
+    id: wh2Str(p.grantId || p.id, 128) || `grant-${ctx.op.client_id}`,
+    personId: person.id,
+    personName: person.name,
+    orderNo: wh2Str(p.orderNo || p.order_no, 64) || null,
+    action: 'issue',
+    expiresAt,
+    grantedBy: ctx.user.id,
+    grantedByName: ctx.user.username,
+    revoked: false,
+    status: 'active',
+    reason: wh2Str(p.reason, 500) || null,
+    createdAt: Date.now(),
+  };
+  if (!wh2ValidId(grant.id) || ctx.state.grants.has(grant.id)) {
+    throw wh2Conflict('duplicate_grant', '这条临时授权已存在。This grant already exists.');
+  }
+  wh2MarkDirty(ctx.state, 'grants', grant);
+  wh2Movement(ctx, {
+    type: 'temp_grant_create', orderNo: grant.orderNo,
+    reason: grant.reason,
+    meta: { grantId: grant.id, personId: person.id, expiresAt },
+  });
+  return grant;
+}
+async function wh2OpTempGrantRevoke(ctx) {
+  if (!wh2Perm(ctx.user, 'tempGrant')) {
+    throw wh2Forbidden('missing permission warehouse2.tempGrant （临时授权）');
+  }
+  const id = wh2Str(ctx.payload.grantId || ctx.payload.id, 128);
+  const grant = id ? ctx.state.grants.get(id) : null;
+  if (!grant) throw wh2Conflict('grant_not_found', '找不到这条临时授权。Grant not found.');
+  grant.revoked = true;
+  grant.status = 'revoked';
+  grant.revokedBy = ctx.user.id;
+  grant.revokedAt = Date.now();
+  wh2MarkDirty(ctx.state, 'grants', grant);
+  wh2Movement(ctx, {
+    type: 'temp_grant_revoke', orderNo: grant.orderNo,
+    meta: { grantId: grant.id, personId: grant.personId },
+  });
+  return grant;
+}
+async function wh2OpLabelReprint(ctx) {
+  if (!wh2Perm(ctx.user, 'query') && !wh2Perm(ctx.user, 'records') &&
+      !wh2Perm(ctx.user, 'pdaDevice') && !wh2Perm(ctx.user, 'catalogEdit')) {
+    throw wh2Forbidden('missing permission warehouse2.query （仓储查询）');
+  }
+  const p = ctx.payload;
+  const kind = wh2Str(p.kind || p.entityKind, 32);
+  let entity = null;
+  let code = null;
+  if (kind === 'roll' || p.rollId || p.rollCode) {
+    entity = wh2FindRoll(ctx);
+    code = `ZPTB-ROLL:${entity.code}`;
+  } else if (kind === 'bag' || p.bagId || p.bagCode) {
+    entity = wh2FindBag(ctx);
+    code = `ZPTB-FBAG:${entity.code}`;
+  } else if (kind === 'pickup' || p.pickupId || p.pickupCode) {
+    entity = wh2FindPickup(ctx);
+    code = `ZPTB-PICKUP:${entity.code}`;
+  } else if (kind === 'person') {
+    throw new Wh2OpError('card_rotate_required',
+      '个人卡不能补打原码（服务器只存哈希），请在卡片管理里换新码打印。' +
+      'Personal cards cannot reprint the old code; rotate the card in card management.');
+  } else {
+    const item = wh2PayloadItem(ctx, null);
+    entity = item;
+    code = item.kind === 'accessory'
+      ? `ZPTB-ACCBAG:${item.code}` : `ZPTB-ITEM:${item.code}`;
+  }
+  const copies = Math.min(100, Math.max(1, Number(p.copies) || 1));
+  wh2Movement(ctx, {
+    type: 'label_reprint',
+    itemId: entity.itemId || (entity.kind ? entity.id : null),
+    rollId: kind === 'roll' || p.rollId || p.rollCode ? entity.id : null,
+    bagId: kind === 'bag' || p.bagId || p.bagCode ? entity.id : null,
+    orderNo: entity.orderNo || null,
+    qty: copies, unit: 'label',
+    reason: wh2Str(p.reason, 500) || null,
+    meta: { code, copies },
+  });
+  return { ...wh2Clone(entity), labelCode: code, copies };
+}
+async function wh2OpExceptionResolve(ctx) {
+  if (!wh2Perm(ctx.user, 'approve')) {
+    throw wh2Forbidden('missing permission warehouse2.approve （仓储审批）');
+  }
+  const id = wh2Str(ctx.payload.exceptionId || ctx.payload.id, 160);
+  const exception = id ? ctx.state.exceptions.get(id) : null;
+  if (!exception) throw wh2Conflict('exception_not_found', '找不到这条异常。Exception not found.');
+  exception.status = 'resolved';
+  exception.resolvedBy = ctx.user.id;
+  exception.resolvedByName = ctx.user.username;
+  exception.resolvedAt = Date.now();
+  exception.resolution = wh2Str(ctx.payload.resolution || ctx.payload.reason, 500) || null;
+  wh2MarkDirty(ctx.state, 'exceptions', exception);
+  wh2Movement(ctx, {
+    type: 'exception_resolve', reason: exception.resolution,
+    meta: { exceptionId: exception.id, exceptionType: exception.type },
+  });
+  return exception;
+}
+
+async function applyWh2Op(ctx) {
+  switch (ctx.op.type) {
+    case 'item_upsert': return wh2OpItemUpsert(ctx);
+    case 'item_disable': return wh2OpItemDisable(ctx);
+    case 'item_merge': return wh2OpItemMerge(ctx);
+    case 'roll_inbound_prepare': return wh2OpRollInboundPrepare(ctx);
+    case 'roll_inbound_confirm': return wh2OpRollInboundConfirm(ctx);
+    case 'roll_inbound_cancel': return wh2OpRollInboundCancel(ctx);
+    case 'accessory_inbound': return wh2OpAccessoryInbound(ctx);
+    case 'accessory_issue': return wh2OpAccessoryIssue(ctx);
+    case 'accessory_return': return wh2OpAccessoryReturn(ctx);
+    case 'bag_inbound_prepare': return wh2OpBagInboundPrepare(ctx);
+    case 'bag_inbound_confirm': return wh2OpBagInboundConfirm(ctx);
+    case 'bag_inbound_cancel': return wh2OpBagInboundCancel(ctx);
+    case 'bag_void_request': return wh2OpBagVoidRequest(ctx);
+    case 'issue_roll': return wh2OpIssueRoll(ctx);
+    case 'return_roll': return wh2OpReturnRoll(ctx);
+    case 'close_roll_no_remnant': return wh2OpCloseRollNoRemnant(ctx);
+    case 'non_order_issue': return wh2OpNonOrderIssue(ctx);
+    case 'pickup_create': return wh2OpPickupCreate(ctx);
+    case 'pickup_scan': return wh2OpPickupScan(ctx);
+    case 'pickup_sign': return wh2OpPickupSign(ctx);
+    case 'pickup_void': return wh2OpPickupVoid(ctx);
+    case 'count_start': return wh2OpCountStart(ctx);
+    case 'count_scan': return wh2OpCountScan(ctx);
+    case 'count_review': return wh2OpCountReview(ctx);
+    case 'count_submit': return wh2OpCountSubmit(ctx);
+    case 'domestic_check': return wh2OpDomesticCheck(ctx);
+    case 'approval_request': return wh2OpApprovalRequest(ctx);
+    case 'approval_decide': return wh2OpApprovalDecide(ctx);
+    case 'temp_grant_create': return wh2OpTempGrantCreate(ctx);
+    case 'temp_grant_revoke': return wh2OpTempGrantRevoke(ctx);
+    case 'label_reprint': return wh2OpLabelReprint(ctx);
+    case 'exception_resolve': return wh2OpExceptionResolve(ctx);
+    default:
+      throw new Wh2OpError('unknown_operation',
+        `未知仓储操作 ${ctx.op.type}。Unknown warehouse operation ${ctx.op.type}.`);
+  }
+}
+
+// ----- warehouse v2 HTTP handlers -----
+async function handleWarehouseV2Bootstrap(req, env, user) {
+  if (!wh2Perm(user, 'query') && !wh2Perm(user, 'pdaDevice')) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission warehouse2.query （仓储查询）');
+  }
+  const state = await loadWh2State(env.DB);
+  const epochs = await readClearEpochs(env.DB);
+  const purchaseOrdersLite = wh2PurchaseOrdersLite(state, user);
+  const purchaseChecks = [];
+  const seenChecks = new Set();
+  for (const poLite of purchaseOrdersLite) {
+    const po = state.poById.get(poLite.id);
+    for (const row of poLite.rows) {
+      const check = wh2SynthesizedCheck(state, po, row);
+      purchaseChecks.push(check);
+      seenChecks.add(check.poId + ':' + check.lineKey);
+    }
+  }
+  for (const check of state.purchaseChecks.values()) {
+    if (!seenChecks.has(check.poId + ':' + check.lineKey) &&
+        purchaseOrdersLite.some((po) => po.id === check.poId)) {
+      purchaseChecks.push(wh2Clone(check));
+    }
+  }
+  const canRecords = wh2Perm(user, 'records') || wh2Perm(user, 'query') ||
+    wh2Perm(user, 'pdaDevice');
+  const movements = canRecords
+    ? [...state.movements.values()].sort((a, b) => (a.at || 0) - (b.at || 0))
+    : [];
+  const approvals = [...state.approvals.values()].filter((a) =>
+    wh2Perm(user, 'approve') || a.requestedBy === user.id);
+  const exceptions = [...state.exceptions.values()].filter((e) =>
+    wh2Perm(user, 'approve') || canRecords || e.userId === user.id);
+  const accStock = wh2AccessoryStock(state);
+  return json({
+    ok: true,
+    version: ZPTB_VERSION,
+    serverTime: Date.now(),
+    clearEpoch: epochs.warehouse || 0,
+    items: [...state.items.values()].sort((a, b) =>
+      String(a.code).localeCompare(String(b.code))),
+    rolls: [...state.rolls.values()],
+    bags: [...state.bags.values()],
+    accessoryStock: [...accStock.entries()].map(([itemId, qty]) => {
+      const item = state.items.get(itemId);
+      return { itemId, code: item ? item.code : null, qty,
+        unit: item ? item.unit : null };
+    }),
+    movements,
+    people: wh2People(state),
+    grants: [...state.grants.values()],
+    purchaseChecks,
+    pickups: [...state.pickups.values()],
+    counts: [...state.counts.values()],
+    approvals,
+    exceptions,
+    ordersLite: wh2OrdersLite(state),
+    purchaseOrdersLite,
+  }, 200, req);
+}
+async function handleWarehouseV2Catalog(req, env, user) {
+  const allowed = wh2Perm(user, 'query') || wh2Perm(user, 'pdaDevice') ||
+    hasPerm(user.permissions, 'bulk', 'view') ||
+    hasPerm(user.permissions, 'procurement', 'view') ||
+    hasPerm(user.permissions, 'suit', 'view');
+  if (!allowed) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission warehouse2.query （仓储查询）');
+  }
+  const state = await loadWh2State(env.DB);
+  const epochs = await readClearEpochs(env.DB);
+  return json({
+    ok: true,
+    version: ZPTB_VERSION,
+    serverTime: Date.now(),
+    clearEpoch: epochs.warehouse || 0,
+    items: wh2CatalogSummary(state),
+  }, 200, req);
+}
+function wh2PayloadHashInput(op) {
+  const payload = wh2Clone(op.payload || {});
+  delete payload.cardCode;
+  delete payload.personCode;
+  delete payload.card_code;
+  return canonicalJson({ type: op.type, payload });
+}
+async function handleWarehouseV2Sync(req, env, user) {
+  const anyPerm = WAREHOUSE2_KEYS.some((k) => wh2Perm(user, k));
+  if (!anyPerm) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission warehouse2.query （仓储查询）');
+  }
+  const body = await readJson(req);
+  const operations = body.operations;
+  if (!Array.isArray(operations) || operations.length > 500) {
+    throw new HttpError(400, 'invalid_request',
+      'operations must be an array of at most 500');
+  }
+  let state = await loadWh2State(env.DB);
+  const epochs = await readClearEpochs(env.DB);
+  const clearEpoch = epochs.warehouse || 0;
+  // Idempotency ledger for the submitted client_ids.
+  const clientIds = operations
+    .map((op) => op && typeof op.client_id === 'string' ? op.client_id : null)
+    .filter(Boolean);
+  for (let i = 0; i < clientIds.length; i += 90) {
+    const chunk = [...new Set(clientIds.slice(i, i + 90))];
+    if (!chunk.length) continue;
+    const res = await env.DB.prepare(
+      `SELECT client_id, type, payload_hash, result FROM wh2_operations
+       WHERE client_id IN (${chunk.map(() => '?').join(',')})`,
+    ).bind(...chunk).all();
+    for (const r of res.results || []) state.operations.set(r.client_id, r);
+  }
+  const results = [];
+  let stockChanged = false;
+  const sendNotifications = async (notifications) => {
+    for (const n of notifications) {
+      for (const userId of [...new Set(n.userIds)]) {
+        await notifyUser(env.DB, {
+          userId, type: n.type, title: n.title, body: n.body,
+          link: n.link, tableName: n.tableName,
+        });
+      }
+    }
+  };
+  const recordConflict = async (op, payloadHash, err) => {
+    const exception = {
+      id: `exc-${op.client_id}`.slice(0, 160),
+      client_id: op.client_id,
+      type: err.code || 'conflict',
+      detail: err.message,
+      operationType: op.type,
+      status: 'open',
+      userId: user.id,
+      username: user.username,
+      createdAt: Date.now(),
+    };
+    const result = {
+      client_id: op.client_id, ok: false, duplicate: false,
+      conflict: true, error: err.code || 'conflict',
+      detail: err.message, entity: exception,
+    };
+    if (!state.exceptions.has(exception.id)) {
+      wh2MarkDirty(state, 'exceptions', exception);
+    }
+    try {
+      await wh2Persist(env.DB, user, state, {
+        client_id: op.client_id, type: op.type,
+        payload_hash: payloadHash, result,
+      });
+    } catch {
+      wh2RollbackDirty(state);
+      state = await loadWh2State(env.DB);
+    }
+    state.operations.set(op.client_id, {
+      client_id: op.client_id, type: op.type,
+      payload_hash: payloadHash, result: JSON.stringify(result),
+    });
+    // Approvers hear about conflicts; nobody else is broadcast to.
+    const ctx = { state, user, notifications: [] };
+    wh2NotifyApprovers(ctx,
+      '仓储冲突待处理 Warehouse conflict',
+      `${user.username} 上传的仓储操作（${op.type}）冲突：${err.message}`);
+    await sendNotifications(ctx.notifications);
+    return result;
+  };
+
+  for (const op of operations) {
+    if (!op || typeof op !== 'object' ||
+        typeof op.client_id !== 'string' ||
+        !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(op.client_id) ||
+        typeof op.type !== 'string' ||
+        !op.payload || typeof op.payload !== 'object' || Array.isArray(op.payload)) {
+      results.push({
+        client_id: op && typeof op.client_id === 'string' ? op.client_id : null,
+        ok: false, duplicate: false, conflict: false,
+        error: 'invalid_operation',
+        detail: '操作格式不对。Invalid operation format.',
+        entity: null,
+      });
+      continue;
+    }
+    const payloadHash = await sha256Hex(wh2PayloadHashInput(op));
+    const existingOp = state.operations.get(op.client_id);
+    if (existingOp) {
+      if (existingOp.payload_hash && existingOp.payload_hash !== payloadHash) {
+        const err = wh2Conflict('client_id_reused',
+          '同一个操作编号被用在不同内容上，已记录异常。' +
+          'This client_id was reused with different content; recorded as an exception.');
+        const exception = {
+          id: `exc-reuse-${op.client_id}`.slice(0, 160),
+          client_id: op.client_id, type: err.code, detail: err.message,
+          operationType: op.type, status: 'open',
+          userId: user.id, username: user.username, createdAt: Date.now(),
+        };
+        if (!state.exceptions.has(exception.id)) {
+          wh2MarkDirty(state, 'exceptions', exception);
+          try { await wh2Persist(env.DB, user, state, null); }
+          catch { wh2RollbackDirty(state); state = await loadWh2State(env.DB); }
+        }
+        results.push({
+          client_id: op.client_id, ok: false, duplicate: false,
+          conflict: true, error: err.code, detail: err.message,
+          entity: exception,
+        });
+        continue;
+      }
+      let stored = null;
+      try { stored = JSON.parse(existingOp.result); } catch { stored = null; }
+      results.push(stored
+        ? { ...stored, duplicate: true }
+        : { client_id: op.client_id, ok: true, duplicate: true,
+            conflict: false, error: null, entity: null });
+      continue;
+    }
+    if (!WH2_OP_TYPES.has(op.type)) {
+      results.push({
+        client_id: op.client_id, ok: false, duplicate: false,
+        conflict: false, error: 'unknown_operation',
+        detail: `未知仓储操作 ${op.type}。Unknown warehouse operation ${op.type}.`,
+        entity: null,
+      });
+      continue;
+    }
+    const opClearEpoch = Number(op.payload.clearEpoch ?? op.clearEpoch);
+    if (clearEpoch && Number.isFinite(opClearEpoch) && opClearEpoch < clearEpoch) {
+      results.push(await recordConflict(op, payloadHash, wh2Conflict(
+        'stale_clear_epoch',
+        '这条操作是清空仓储之前录的，已作废，请刷新拉取后重新操作。' +
+        'This operation predates the warehouse clear and was dropped; Refresh / Pull and redo it.')));
+      continue;
+    }
+    // Frontend payloads carry a redundant entity snapshot plus flat
+    // fields; flat fields win, snapshot fills the rest.
+    const flatPayload = { ...op.payload };
+    for (const snapKey of ['entity', 'item', 'roll', 'bag', 'pickup',
+      'count', 'approval', 'grant', 'check', 'purchaseCheck', 'person']) {
+      const snap = op.payload[snapKey];
+      if (snap && typeof snap === 'object' && !Array.isArray(snap)) {
+        for (const [k, v] of Object.entries(snap)) {
+          if (flatPayload[k] === undefined) flatPayload[k] = v;
+        }
+      }
+    }
+    const snapIdField = {
+      item: 'itemId', roll: 'rollId', bag: 'bagId', pickup: 'pickupId',
+      count: 'countId', approval: 'approvalId', grant: 'grantId',
+      person: 'personId',
+    };
+    for (const [snapKey, idField] of Object.entries(snapIdField)) {
+      const snap = op.payload[snapKey];
+      if (snap && typeof snap === 'object' && snap.id &&
+          flatPayload[idField] === undefined) {
+        flatPayload[idField] = snap.id;
+      }
+    }
+    op.payload = flatPayload;
+    const at = Number.isFinite(Number(op.at)) && Number(op.at) > 0
+      ? Number(op.at) : Date.now();
+    const ctx = {
+      state, user, op, payload: op.payload, at,
+      actorPerson: null, followClerk: null, tempGrant: null,
+      notifications: [], stockChanged: false,
+    };
+    state._dirty.clear();
+    state._dirtyOrders.clear();
+    try {
+      const entity = await applyWh2Op(ctx);
+      const result = {
+        client_id: op.client_id, ok: true, duplicate: false,
+        conflict: false, error: null,
+        entity: entity ? wh2Clone(entity) : null,
+      };
+      await wh2Persist(env.DB, user, state, {
+        client_id: op.client_id, type: op.type,
+        payload_hash: payloadHash, result,
+      });
+      state.operations.set(op.client_id, {
+        client_id: op.client_id, type: op.type,
+        payload_hash: payloadHash, result: JSON.stringify(result),
+      });
+      if (ctx.stockChanged) stockChanged = true;
+      await sendNotifications(ctx.notifications);
+      results.push(result);
+    } catch (err) {
+      if (err instanceof Wh2OpError && err.persist) {
+        // Keep the partial state (e.g. signaturePending) plus the
+        // exception, and record the operation so a re-upload of the
+        // same queue item does not loop forever.
+        const exception = {
+          id: `exc-${op.client_id}`.slice(0, 160),
+          client_id: op.client_id, type: err.code, detail: err.message,
+          operationType: op.type, status: 'open',
+          userId: user.id, username: user.username, createdAt: Date.now(),
+        };
+        if (!state.exceptions.has(exception.id)) {
+          wh2MarkDirty(state, 'exceptions', exception);
+        }
+        const result = {
+          client_id: op.client_id, ok: false, duplicate: false,
+          conflict: err.conflict, error: err.code, detail: err.message,
+          entity: exception,
+        };
+        try {
+          await wh2Persist(env.DB, user, state, {
+            client_id: op.client_id, type: op.type,
+            payload_hash: payloadHash, result,
+          });
+          state.operations.set(op.client_id, {
+            client_id: op.client_id, type: op.type,
+            payload_hash: payloadHash, result: JSON.stringify(result),
+          });
+        } catch {
+          wh2RollbackDirty(state);
+          state = await loadWh2State(env.DB);
+        }
+        results.push(result);
+        continue;
+      }
+      const wasDirty = state._dirty.size > 0 || state._dirtyOrders.size > 0;
+      wh2RollbackDirty(state);
+      if (err instanceof Wh2OpError && err.conflict) {
+        results.push(await recordConflict(op, payloadHash, err));
+        continue;
+      }
+      if (err instanceof Wh2OpError) {
+        // Permission / validation errors are retryable after fixing
+        // the cause, so they are not written to the ledger.
+        results.push({
+          client_id: op.client_id, ok: false, duplicate: false,
+          conflict: false, error: err.code, detail: err.message,
+          entity: null,
+        });
+        continue;
+      }
+      // Unexpected failure. If it came from the persist batch, a
+      // version guard or the ledger PK lost a race: reload and
+      // answer duplicate/conflict instead of overwriting. Anything
+      // else is reported per-operation so the rest of the queue
+      // still uploads.
+      const raced = await env.DB.prepare(
+        'SELECT client_id, payload_hash, result FROM wh2_operations WHERE client_id = ?',
+      ).bind(op.client_id).first().catch(() => null);
+      state = await loadWh2State(env.DB);
+      if (raced && raced.payload_hash === payloadHash) {
+        let stored = null;
+        try { stored = JSON.parse(raced.result); } catch { stored = null; }
+        results.push(stored
+          ? { ...stored, duplicate: true }
+          : { client_id: op.client_id, ok: true, duplicate: true,
+              conflict: false, error: null, entity: null });
+        continue;
+      }
+      if (wasDirty) {
+        results.push(await recordConflict(op, payloadHash, wh2Conflict(
+          'version_conflict',
+          '服务器上的数据刚被改过，这条操作没有覆盖，请刷新拉取后核对。' +
+          'Server data changed underneath this operation; it was not overwritten. Refresh / Pull and check.')));
+        continue;
+      }
+      results.push({
+        client_id: op.client_id, ok: false, duplicate: false,
+        conflict: false, error: 'internal_error',
+        detail: '服务器处理这条操作时出错，请重试。Server error on this operation; please retry.',
+        entity: null,
+      });
+    }
+  }
+  if (stockChanged) await evaluateLowStock(env.DB, {});
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username, action: 'warehouse2_sync',
+    tableName: 'wh2_operations', rowId: null,
+    detail: JSON.stringify({
+      operations: operations.length,
+      ok: results.filter((r) => r.ok).length,
+      conflicts: results.filter((r) => r.conflict).length,
+    }),
+  });
+  return json({
+    ok: true,
+    version: ZPTB_VERSION,
+    results,
+    serverTime: Date.now(),
+    clearEpoch,
+  }, 200, req);
+}
+async function handleWarehouseV2Cards(req, env, user) {
+  if (!wh2Perm(user, 'cardManage')) {
+    throw new HttpError(403, 'forbidden',
+      'missing permission warehouse2.cardManage （个人卡管理）');
+  }
+  const body = await readJson(req);
+  const action = wh2Str(body.action, 32) || 'create';
+  if (!['create', 'rotate', 'disable', 'update'].includes(action)) {
+    throw new HttpError(400, 'invalid_request', 'invalid card action');
+  }
+  const state = await loadWh2State(env.DB);
+  const people = wh2People(state);
+  let person = null;
+  const personId = wh2Str(body.personId || body.person_id || body.id, 128);
+  const userId = wh2Str(body.userId || body.user_id, 128);
+  if (personId) person = people.find((p) => p.id === personId) || null;
+  if (!person && userId) person = people.find((p) => p.userId === userId) || null;
+  if (action !== 'create' && !person) {
+    throw new HttpError(404, 'person_not_found', '找不到这个人。Person not found.');
+  }
+  if (action === 'create' && person && body.allowExisting !== true) {
+    throw new HttpError(409, 'person_exists',
+      '这个人已有个人卡，换码请用 rotate。This person already has a card; use rotate for a new code.');
+  }
+  const name = wh2Str(body.name, 100) || (person && person.name) || '';
+  if (!name) {
+    throw new HttpError(400, 'invalid_request',
+      '个人卡要有姓名。Card holder name is required.');
+  }
+  const id = person ? person.id
+    : (personId && wh2ValidId(personId) ? personId
+      : userId || `person-${crypto.randomUUID()}`);
+  const permsInput = body.permissions || body.roles;
+  const permissions = {};
+  for (const role of WH2_CARD_ROLES) {
+    permissions[role] = permsInput && typeof permsInput[role] === 'boolean'
+      ? permsInput[role]
+      : (person ? person.permissions[role] === true : false);
+  }
+  const existingOverride = state.people.get(id) ||
+    [...state.people.values()].find((p) =>
+      (p.userId && p.userId === (userId || (person && person.userId))));
+  const override = {
+    ...(existingOverride ? wh2Clone(existingOverride) : {}),
+    id,
+    name,
+    userId: userId || (person && person.userId) || null,
+    duty: wh2Str(body.duty, 64) || (person && person.duty) || '',
+    permissions,
+    cardVersion: person ? Number(person.cardVersion) || 0 : 0,
+    cardCodeHash: person ? person.cardCodeHash : null,
+    active: body.active !== undefined ? body.active !== false
+      : (person ? person.active !== false : true),
+    createdAt: existingOverride ? existingOverride.createdAt : Date.now(),
+  };
+  override.user_id = override.userId;
+  override.roles = permissions;
+  let rawCode = null;
+  if (action === 'create' || action === 'rotate') {
+    override.cardVersion = (Number(override.cardVersion) || 0) + 1;
+    override.active = true;
+    const randomCode = bytesToBase64Url(randomBytes(18));
+    rawCode = `ZPTB-PERSON2:${id}:${override.cardVersion}:${randomCode}`;
+    override.cardCodeHash = await sha256Hex(rawCode);
+  } else if (action === 'disable') {
+    override.active = false;
+    override.cardVersion = (Number(override.cardVersion) || 0) + 1;
+    override.cardCodeHash = null;
+  }
+  state._dirty.clear();
+  state._dirtyOrders.clear();
+  wh2MarkDirty(state, 'people', override);
+  await wh2Persist(env.DB, user, state, null);
+  await logAudit(env.DB, {
+    userId: user.id, username: user.username,
+    action: 'warehouse2_card_' + action,
+    tableName: 'wh2_people', rowId: id,
+    detail: `${name} v${override.cardVersion}`,
+  });
+  const freshState = await loadWh2State(env.DB);
+  const saved = wh2PersonById(freshState, id);
+  return json({
+    ok: true,
+    person: saved,
+    // The raw printable code is returned exactly once, here. Only
+    // its hash is stored; bootstrap returns the hash for offline
+    // validation on the PDA.
+    cardCode: rawCode,
+    code: rawCode,
+    printableCode: rawCode,
+  }, action === 'create' ? 201 : 200, req);
+}
+
+// ----- low stock on warehouse v2 -----
+async function evaluateLowStockV2(db) {
+  const settings = await getLowStockSettings(db);
+  const state = await loadWh2State(db);
+  const summary = wh2CatalogSummary(state);
+  // Recipients keep the configured list, but stock figures only go
+  // to accounts that may query warehouse v2 (admins included).
+  const usersRes = await db.prepare(
+    'SELECT id, username, role, duty, permissions FROM users WHERE disabled = 0',
+  ).all();
+  const canQuery = new Set((usersRes.results || []).filter((u) => {
+    const perms = parsePermissions(u.permissions, u.role, u.duty || '', u.username || '');
+    return hasPerm(perms, 'warehouse2', 'query');
+  }).map((u) => u.id));
+  const recipients = settings.recipients.filter((id) => canQuery.has(id));
+  const alertRes = await db.prepare('SELECT code, notified FROM low_stock_alerts').all();
+  const prev = new Map((alertRes.results || []).map((r) => [r.code, r.notified === 1]));
+  const now = Date.now();
+  const seen = new Set();
+  for (const item of summary) {
+    if (item.active === false || item.mergedInto) continue;
+    seen.add(item.code);
+    const threshold = Number.isFinite(Number(item.lowThreshold)) &&
+        item.lowThreshold !== null
+      ? Number(item.lowThreshold) : settings.threshold;
+    const lowUnit = wh2UnitKind(item.lowUnit);
+    const qty = item.kind === 'fabric' && lowUnit === 'roll'
+      ? item.rolls : item.stockQty;
+    const unit = item.kind === 'fabric'
+      ? (lowUnit === 'roll' ? '卷 rolls' : '米 metres')
+      : (item.unit || 'pcs');
+    const isLow = qty <= threshold;
+    const wasNotified = prev.get(item.code) === true;
+    if (isLow) {
+      let notified = wasNotified;
+      if (!wasNotified) {
+        const namePart = item.nameZh || item.nameEn
+          ? `（${item.nameZh || item.nameEn}）` : '';
+        const body = `库存不足：${item.code}${namePart}仅剩 ${qty} ${unit}，` +
+          `低于设定的 ${threshold} ${unit}。Low stock: ${item.code} has ${qty} ${unit} left.`;
+        let delivered = 0;
+        for (const userId of recipients) {
+          if (await notifyUser(db, {
+            userId, type: 'low_stock', title: '库存不足提醒',
+            body, link: 'warehouse-lookup', tableName: 'wh2_items',
+          })) delivered++;
+        }
+        notified = delivered > 0;
+      }
+      await db.prepare(
+        `INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET notified = excluded.notified,
+           threshold = excluded.threshold, quantity = excluded.quantity,
+           updated_at = excluded.updated_at`,
+      ).bind(item.code, notified ? 1 : 0, threshold, qty, now).run();
+    } else if (wasNotified) {
+      await db.prepare(
+        `INSERT INTO low_stock_alerts (code, notified, threshold, quantity, updated_at)
+         VALUES (?, 0, ?, ?, ?)
+         ON CONFLICT(code) DO UPDATE SET notified = 0,
+           threshold = excluded.threshold, quantity = excluded.quantity,
+           updated_at = excluded.updated_at`,
+      ).bind(item.code, threshold, qty, now).run();
+    }
+  }
+  for (const code of prev.keys()) {
+    if (!seen.has(code)) {
+      await db.prepare('DELETE FROM low_stock_alerts WHERE code = ?').bind(code).run();
+    }
+  }
+}
+
+// ----- AI stock facts on warehouse v2 -----
+async function aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish) {
+  if (!wh2Perm(user, 'query')) {
+    return 'The user has NO permission to view warehouse stock (warehouse2.query). Do not give any stock figures.';
+  }
+  const state = await loadWh2State(db);
+  const summary = wh2CatalogSummary(state);
+  const settings = await getLowStockSettings(db);
+  const entries = summary.filter((i) => i.active !== false && !i.mergedInto)
+    .map((i) => ({
+      code: i.code,
+      name: [i.nameZh, i.nameEn].filter(Boolean).join(' '),
+      kind: i.kind,
+      qty: i.stockQty,
+      unit: i.kind === 'fabric' ? 'metres' : (i.unit || 'pcs'),
+      rolls: i.rolls,
+      reserved: i.reserved,
+      available: i.available,
+      threshold: i.lowThreshold !== null && i.lowThreshold !== undefined
+        ? Number(i.lowThreshold) : settings.threshold,
+    }));
+  const parts = [];
+  if (wantStale || wantReplenish) {
+    const now = Date.now();
+    const byItem = new Map();
+    for (const m of state.movements.values()) {
+      if (!m.itemId) continue;
+      const id = wh2ResolveItemId(state, m.itemId);
+      let rec = byItem.get(id);
+      if (!rec) { rec = { lastMoveAt: 0, out30: 0, out90: 0 }; byItem.set(id, rec); }
+      const at = Number(m.at) || 0;
+      if (at > rec.lastMoveAt) rec.lastMoveAt = at;
+      if (['issue_roll', 'accessory_issue', 'non_order_issue'].includes(m.type)) {
+        if (now - at <= 30 * 86400000) rec.out30 += Number(m.qty) || 0;
+        if (now - at <= 90 * 86400000) rec.out90 += Number(m.qty) || 0;
+      }
+    }
+    const enriched = entries.map((e) => {
+      const item = [...state.items.values()].find((i) => i.code === e.code);
+      const rec = (item && byItem.get(item.id)) || {};
+      return {
+        ...e,
+        idleDays: rec.lastMoveAt
+          ? Math.floor((now - rec.lastMoveAt) / 86400000) : null,
+        out30: rec.out30 || 0, out90: rec.out90 || 0,
+      };
+    });
+    if (wantStale) {
+      const stale = enriched
+        .filter((e) => e.qty > 0 && e.idleDays !== null && e.idleDays >= 60)
+        .sort((a, b) => b.idleDays - a.idleDays);
+      parts.push('Slow-moving stock (qty > 0 and no warehouse movement for 60+ days): ' +
+        stale.length + '.' + (stale.length
+          ? '\n' + stale.slice(0, 20).map((e) =>
+              `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | no movement for ${e.idleDays} day(s)`).join('\n')
+          : ' None.'));
+    }
+    if (wantReplenish) {
+      const rows = [];
+      for (const e of enriched) {
+        const dailyOut = e.out90 / 90;
+        const coverDays = dailyOut > 0 ? Math.floor(e.qty / dailyOut) : null;
+        const low = e.qty <= e.threshold;
+        if (!low && !(coverDays !== null && coverDays < 30)) continue;
+        const suggest = dailyOut > 0
+          ? Math.max(0, Math.ceil(dailyOut * 30 - e.qty)) : null;
+        rows.push({ ...e, coverDays, suggest });
+      }
+      rows.sort((a, b) => (a.coverDays === null ? 9999 : a.coverDays) -
+        (b.coverDays === null ? 9999 : b.coverDays));
+      parts.push('Replenishment check (low stock, or under 30 days of stock at the ' +
+        'last-90-days issue rate; suggested qty is an estimate for ~30 days, ' +
+        'the human decides): ' + rows.length + ' item(s).' + (rows.length
+          ? '\n' + rows.slice(0, 20).map((e) =>
+              `${e.code} ${e.name} | qty ${e.qty} ${e.unit} | threshold ${e.threshold} | ` +
+              `issued last 90d ${e.out90}` +
+              (e.coverDays !== null ? ` | ~${e.coverDays} day(s) of stock left` : ' | no recent issue') +
+              (e.suggest !== null && e.suggest > 0 ? ` | suggested restock ~${e.suggest} ${e.unit} (estimate)` : '')
+            ).join('\n')
+          : ' None.'));
+    }
+    return parts.join('\n');
+  }
+  const cleaned = q.replace(/库存|还剩多少|还剩|低库存|多少|查询|查一下|查|stock|inventory|low|how much|how many|left|remaining/g, ' ');
+  const tokens = cleaned.split(/[\s,，。？?！!、:：;；/\\|()（）[\]"']+/).filter((t) => t.length >= 2);
+  const matched = tokens.length
+    ? entries.filter((e) => tokens.some((t) =>
+        e.code.toLowerCase().includes(t) || e.name.toLowerCase().includes(t)))
+    : [];
+  const low = entries.filter((e) => e.qty <= e.threshold);
+  const line = (e) => `${e.code} ${e.name} | ${e.kind === 'fabric'
+    ? `${e.rolls} roll(s), ${e.qty} metres` : `qty ${e.qty} ${e.unit}`} | ` +
+    `reserved ${e.reserved} | available ${e.available}`;
+  if (matched.length) {
+    parts.push('Matching warehouse stock:\n' + matched.slice(0, 30).map(line).join('\n'));
+  } else if (tokens.length && !q.includes('低库存') && !q.includes('low stock')) {
+    parts.push('No warehouse stock item matched the keyword in the question.');
+  }
+  if (q.includes('低库存') || q.includes('low stock') || !matched.length) {
+    parts.push(`Low-stock items (at/below threshold): ${low.length}.` + (low.length
+      ? '\n' + low.slice(0, 30).map(line).join('\n')
+      : ' None.'));
+  }
+  return parts.join('\n');
+}
+
 // ---------- PDA app self-update (public, fixed keys only) ----------
 // The PDA shell checks /api/pda/version.json on launch and downloads
 // /api/pda/ZPTB-PDA.apk when a newer versionCode is published. Both
@@ -10404,7 +13662,7 @@ export default {
       }
 
       if (path === '/api/health' && method === 'GET') {
-        return json({ ok: true }, 200, request);
+        return json({ ok: true, version: ZPTB_VERSION }, 200, request);
       }
       // PDA shell self-update: two fixed public files (see
       // handlePdaUpdateFile). Before authenticate() on purpose.
@@ -10457,6 +13715,18 @@ export default {
       }
       if (path === '/api/auth/code' && method === 'POST') {
         return await handleMintCode(request, env, user);
+      }
+      if (path === '/api/warehouse-v2/bootstrap' && method === 'GET') {
+        return await handleWarehouseV2Bootstrap(request, env, user);
+      }
+      if (path === '/api/warehouse-v2/catalog' && method === 'GET') {
+        return await handleWarehouseV2Catalog(request, env, user);
+      }
+      if (path === '/api/warehouse-v2/sync' && method === 'POST') {
+        return await handleWarehouseV2Sync(request, env, user);
+      }
+      if (path === '/api/warehouse-v2/cards' && method === 'POST') {
+        return await handleWarehouseV2Cards(request, env, user);
       }
       if (path === '/api/sync/push' && method === 'POST') {
         return await handlePush(request, env, user);
