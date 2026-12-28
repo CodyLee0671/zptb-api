@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.18';
+const ZPTB_VERSION = '2026.12.28.19';
 
 // ---------- small helpers ----------
 
@@ -1794,10 +1794,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.18',
+    version: 'hub-2026.12.28.19',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Attendance import speed fix (2026.12.28.19): importing a whole Deli attendance matrix (about ten thousand punches) no longer times out part-way. Machine exceptions and audit rows are now written in batches, so the import finishes and reports inserted / duplicate / unmatched counts. Re-importing the same file still never double-counts. Please refresh once and check the version is 2026.12.28.19.',
+        zh: '考勤导入速度修复（2026.12.28.19）：整表导入得力考勤矩阵（一万条左右打卡）不再中途超时。机器异常和审计记录改成批量写入，导入能完整跑完并显示新增、重复、未匹配数量。同一份文件重复导入仍不会重复计算。请刷新一次，确认版本是 2026.12.28.19。',
+      },
       {
         en: 'Data Import is live (2026.12.28.18): Workbench Settings now has Data Import for IT. Export the whole table from the old system and import the Excel file as-is — the system recognises goods, goods_cutparts, goods_processes, goods_cooperate, goods_size, goods_check_log and the Deli attendance matrix by itself, keeps only the useful fields (customer names, unit prices, hwinfo and worker cards are ignored and never stored), and merges incrementally without duplicates. The result shows the table type, rows, new, updated and skipped counts. Please import twice a day, before lunch and before finishing work; a reminder shows once before each. Importing needs the per-person Data Import switch (Settings -> Account Management): clerks default off, the programmer (IT) defaults on. Please refresh once and check the version is 2026.12.28.18.',
         zh: '数据导入上线（2026.12.28.18）：工作台「设置」里新增 Data Import 数据导入，给 IT 用。从旧系统把整张表导出 Excel 直接导入即可——系统会自动识别 goods、goods_cutparts、goods_processes、goods_cooperate、goods_size、goods_check_log 和得力考勤矩阵，只取有用字段（客户名、单价、hwinfo、工人卡自动忽略、不会存进系统），增量合并、不重复。导入结果会显示表类型、行数、新增、更新、跳过。请每天中午下班前和晚上下班前各导入一次，每次之前会有一次提示。导入需要逐人开关「数据导入」（设置→账号管理）：文员默认关，程序员（IT）默认开。请刷新一次，确认版本是 2026.12.28.18。',
@@ -9979,9 +9983,8 @@ async function attApiKeyState(db) {
     return { set: !!v.hash, hint: v.hint || '', created_at: v.created_at || null };
   } catch { return { set: false }; }
 }
-async function attAudit(db, { recordId = null, empNo = '', action, actor, before = null, after = null, diffReason = '' }) {
-  try {
-    await db.prepare(
+function attAuditStmt(db, { recordId = null, empNo = '', action, actor, before = null, after = null, diffReason = '' }) {
+  return db.prepare(
       `INSERT INTO attendance_audit (id, record_id, emp_no, action, actor_id,
          actor_name, before_json, after_json, diff_reason, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -9989,8 +9992,11 @@ async function attAudit(db, { recordId = null, empNo = '', action, actor, before
       actor ? actor.id : null, actor ? actor.username : 'machine',
       before ? JSON.stringify(before) : null,
       after ? JSON.stringify(after) : null,
-      diffReason || '', Date.now()).run();
-  } catch { /* audit table is created lazily; never fail the write */ }
+      diffReason || '', Date.now());
+}
+async function attAudit(db, opts) {
+  try { await attAuditStmt(db, opts).run(); }
+  catch { /* audit table is created lazily; never fail the write */ }
 }
 function attRecordOut(r) {
   const parse = (v) => { try { return v ? JSON.parse(v) : null; } catch { return null; } };
@@ -10181,8 +10187,8 @@ function attFinalColumns(v) {
 // to employees actually in that file — zero-punch old employees
 // who are not on the roster never become absent.
 async function attRecomputeDate(db, date, actor,
-    { finalize = false, absentScope = null } = {}) {
-  const config = await readAttConfig(db);
+    { finalize = false, absentScope = null, ctx = null } = {}) {
+  const config = (ctx && ctx.config) || await readAttConfig(db);
   try {
     const imps = await db.prepare(
       'SELECT finalize, roster FROM attendance_imports WHERE dates LIKE ?',
@@ -10201,7 +10207,7 @@ async function attRecomputeDate(db, date, actor,
     }
     if (scoped) absentScope = scope;
   } catch { /* imports table may not exist yet */ }
-  const employees = await attEmployees(db);
+  const employees = (ctx && ctx.employees) || await attEmployees(db);
   const punchRes = await db.prepare(
     'SELECT * FROM attendance_punches WHERE date = ? ORDER BY punch_time ASC',
   ).bind(date).all();
@@ -10369,6 +10375,7 @@ async function attRecomputeDate(db, date, actor,
   const actorId = actor ? actor.id : null;
   const actorName = actor ? actor.username : 'machine';
   let created = 0, updated = 0, cancelled = 0;
+  const stmts = []; // batch machine records + audit (whole-file imports)
   for (const [key, mv] of desired) {
     const [empNo, type] = key.split('|');
     const emp = employees.find((e) => e.emp_no === empNo);
@@ -10380,7 +10387,7 @@ async function attRecomputeDate(db, date, actor,
     };
     if (!row) {
       const id = crypto.randomUUID();
-      await db.prepare(
+      stmts.push(db.prepare(
         `INSERT INTO attendance_records (id, client_id, emp_no, employee_name,
            team, date, type, leave_type, start_date, end_date, start_time,
            end_time, half_day, minutes, arrival_time, leave_time, reason,
@@ -10392,51 +10399,51 @@ async function attRecomputeDate(db, date, actor,
       ).bind(id, `machine:${empNo}:${date}:${type}`, empNo,
         emp ? emp.name : '', emp ? emp.team || '' : '', date, type, date, date,
         mv.minutes, mv.arrival_time, mv.leave_time, JSON.stringify(mv),
-        actorId, actorName, actorId, actorName, now, now).run();
+        actorId, actorName, actorId, actorName, now, now));
       created++;
-      await attAudit(db, {
+      stmts.push(attAuditStmt(db, {
         recordId: id, empNo, action: 'machine_create', actor, after: mv,
-      });
+      }));
     } else if (row.status === 'superseded' && !row.clerk_value) {
       // Machine-cancelled earlier (leave added / settings changed)
       // and applicable again: reactivate with the machine final.
-      await db.prepare(
+      stmts.push(db.prepare(
         `UPDATE attendance_records SET status = 'active', date = ?, type = ?,
            minutes = ?, arrival_time = ?, leave_time = ?, machine_value = ?,
            version = version + 1, updated_by = ?, updated_by_name = ?,
            updated_at = ? WHERE id = ?`,
       ).bind(date, type, mv.minutes, mv.arrival_time, mv.leave_time,
-        JSON.stringify(mv), actorId, actorName, now, row.id).run();
+        JSON.stringify(mv), actorId, actorName, now, row.id));
       created++;
-      await attAudit(db, {
+      stmts.push(attAuditStmt(db, {
         recordId: row.id, empNo, action: 'machine_create', actor, after: mv,
-      });
+      }));
     } else if (row.status === 'active') {
       const clerk = row.clerk_value ? JSON.parse(row.clerk_value) : null;
       const machineJson = JSON.stringify(mv);
       if (row.machine_value !== machineJson) {
         if (clerk) {
           // Clerk final stands; only the machine reference moves.
-          await db.prepare(
+          stmts.push(db.prepare(
             `UPDATE attendance_records SET machine_value = ?, source = 'both',
                version = version + 1, updated_by = ?, updated_by_name = ?,
                updated_at = ? WHERE id = ?`,
-          ).bind(machineJson, actorId, actorName, now, row.id).run();
+          ).bind(machineJson, actorId, actorName, now, row.id));
         } else {
-          await db.prepare(
+          stmts.push(db.prepare(
             `UPDATE attendance_records SET date = ?, type = ?, minutes = ?,
                arrival_time = ?, leave_time = ?, machine_value = ?,
                version = version + 1, updated_by = ?, updated_by_name = ?,
                updated_at = ? WHERE id = ?`,
           ).bind(date, type, mv.minutes, mv.arrival_time, mv.leave_time,
-            machineJson, actorId, actorName, now, row.id).run();
+            machineJson, actorId, actorName, now, row.id));
         }
         updated++;
-        await attAudit(db, {
+        stmts.push(attAuditStmt(db, {
           recordId: row.id, empNo, action: 'machine_update', actor,
           before: row.machine_value ? JSON.parse(row.machine_value) : null,
           after: mv,
-        });
+        }));
       }
     }
     // Cancelled machine records stay cancelled (human decision).
@@ -10446,32 +10453,33 @@ async function attRecomputeDate(db, date, actor,
     const clerk = row.clerk_value ? JSON.parse(row.clerk_value) : null;
     if (clerk) {
       if (row.machine_value !== null) {
-        await db.prepare(
+        stmts.push(db.prepare(
           `UPDATE attendance_records SET machine_value = NULL,
              version = version + 1, updated_by = ?, updated_by_name = ?,
              updated_at = ? WHERE id = ?`,
-        ).bind(actorId, actorName, now, row.id).run();
-        await attAudit(db, {
+        ).bind(actorId, actorName, now, row.id));
+        stmts.push(attAuditStmt(db, {
           recordId: row.id, empNo: row.emp_no, action: 'machine_cleared',
           actor, before: row.machine_value ? JSON.parse(row.machine_value) : null,
-        });
+        }));
       }
     } else {
       // 'superseded', not 'cancelled': a machine record that stops
       // applying (leave recorded, settings changed) can come back
       // if it applies again; only a human cancel is final.
-      await db.prepare(
+      stmts.push(db.prepare(
         `UPDATE attendance_records SET status = 'superseded',
            version = version + 1, updated_by = ?, updated_by_name = ?,
            updated_at = ? WHERE id = ?`,
-      ).bind(actorId, actorName, now, row.id).run();
+      ).bind(actorId, actorName, now, row.id));
       cancelled++;
-      await attAudit(db, {
+      stmts.push(attAuditStmt(db, {
         recordId: row.id, empNo: row.emp_no, action: 'machine_cancel', actor,
         before: row.machine_value ? JSON.parse(row.machine_value) : null,
-      });
+      }));
     }
   }
+  if (stmts.length) await runBatches(db, stmts);
   return { created, updated, cancelled, finalize };
 }
 // Ingest normalized punches [{emp_no?, name?, date, time, external_id?,
@@ -10481,6 +10489,7 @@ async function attIngestPunches(db, punches,
     { source, actor, deviceId = '', finalize = false,
       absentScope = null, coveredDates = [] }) {
   const employees = await attEmployees(db);
+  const attConfig = await readAttConfig(db);
   const byNo = new Map(employees.map((e) => [e.emp_no, e]));
   const byName = new Map();
   for (const e of employees) {
@@ -10550,7 +10559,7 @@ async function attIngestPunches(db, punches,
   const recomputed = {};
   for (const d of dates) {
     recomputed[d] = await attRecomputeDate(db, d, actor,
-      { finalize, absentScope });
+      { finalize, absentScope, ctx: { config: attConfig, employees } });
   }
   return { inserted, duplicates, unmatched, dates, recomputed };
 }
