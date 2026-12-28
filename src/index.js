@@ -1555,8 +1555,8 @@ const ANNOUNCEMENTS = {
     title_zh: '新功能更新',
     items: [
       {
-        en: 'PDA batch total confirm + person rescan + card permissions (2026.12.28.12): Stock In, Issue and Return now build one batch list first. After each item, Continue Scanning and the big Confirm Stock In / Confirm Issue / Confirm Return buttons stay fixed at the bottom — no scrolling to find the finish. Tap the total confirm to review the whole batch (you can go back and add more, or remove an item); only Confirm Complete writes stock / pending upload. Leaving a function page, switching function, or finishing one batch and returning home clears the scanned person and following clerk — scan the personal card again next time; the same batch does not need rescanning. A new function first shows only Scan Personal Card, never the previous person\'s permission error. Warehouse Settings > Personal Cards now has a Permissions button per person (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants); only card managers can change them, saving applies immediately after the PDA refreshes, no new card needed. Return-too-much messages now show issued / returned / maximum returnable / entered numbers. Accessory goods can choose a unit (pcs, kg, g, m, box, pack, roll or custom) in Goods Catalog; PDA stock-in/issue/return, lookup, labels and book codes show that unit, existing accessories stay pcs, and changing unit never converts existing stock. Pickup signature photo now opens the camera directly, preview/retake, and uploads with the pickup queue. Domestic check is now one step: scan the clerk card once, choose the PO, fill received/shortage/damaged per line (fabric per roll metres + lot), tap Confirm Check & Stock In — no going to Stock In and no rescanning; labels print there. PO lines must select warehouse goods; new goods can be added in Procurement or on the PDA. Confirming stock-in first shows the print page: how many labels, what each is, copies, tap Print Label, stick on, then Done. Please refresh once and check the version is 2026.12.28.12. Do not clear browser data or upload an old queue before refreshing.',
-        zh: '巴枪本单总确认 + 人员重扫 + 个人卡权限（2026.12.28.12）：入库、领料、退料先加入本单清单。每加一项，底部固定显示「继续扫下一项」和大按钮「确认入库 / 确认领料 / 确认退料」，不用滚动找完成。点总确认看整单汇总（可返回继续添加、可删一项），点「确认完成」才写库存/进待上传。退出功能页、切换功能、完成一单回主页后，人员和跟随文员清掉，下次重新扫个人卡；同一单连续扫不用重复扫。新功能第一步只显示扫个人卡，不显示上一个人的权限错误。仓储设置→个人码打印里，每个人旁有「权限」按钮，可调整入库、领料、退余布、退辅料、提货、盘点、国内查货、仓库查询、标签补打、审批、临时授权；只有有个人卡管理权限的人能改，保存立即生效，巴枪刷新拉取后扫卡按新权限，不用换卡。退料超限提示写清已领、已退、最多还能退、这次填了多少。辅料货品资料可选择单位（个/件 pcs、公斤 kg、克 g、米 m、盒 box、包 pack、卷 roll 或自定义），巴枪入库/领料/退料、查询、标签和册子码都显示该单位；已有辅料默认 pcs，改单位不自动换算已有库存。提货客户签字拍照点一下直接打开相机，拍完预览可重拍，确认提货随单进本机队列一键上传。国内查货改一步完成：扫一次文员卡→选采购单→逐行填实收/短缺/损坏（布料逐卷米数缸号）→点确认查货并入库，不用再去入库、不用重扫卡，标签当场打印。采购单每行必须选仓库货品，没有可当场新增货品。点确认入库先出打印页：显示打印几张、每张是什么、可选张数，点打印标签才打印，贴好完成入库。请刷新一次，确认版本是 2026.12.28.12。不要清浏览器数据，刷新前不要先上传旧队列。',
+        en: 'PDA batch total confirm + person rescan + card permissions (2026.12.28.12): Stock In, Issue and Return now build one batch list first. After each item, Continue Scanning and the big Confirm Stock In / Confirm Issue / Confirm Return buttons stay fixed at the bottom — no scrolling to find the finish. Tap the total confirm to review the whole batch (you can go back and add more, or remove an item); only Confirm Complete writes stock / pending upload. Leaving a function page, switching function, or finishing one batch and returning home clears the scanned person and following clerk — scan the personal card again next time; the same batch does not need rescanning. A new function first shows only Scan Personal Card, never the previous person\'s permission error. Warehouse Settings > Personal Cards now has a Permissions button per person (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants); only card managers can change them, saving applies immediately after the PDA refreshes, no new card needed. Return-too-much messages now show issued / returned / maximum returnable / entered numbers. Accessory goods can choose a unit (pcs, kg, g, m, box, pack, roll or custom) in Goods Catalog; PDA stock-in/issue/return, lookup, labels and book codes show that unit, existing accessories stay pcs, and changing unit never converts existing stock. Pickup signature photo now opens the camera directly, preview/retake, and uploads with the pickup queue. Issue now needs two scanned cards: head first, then the following clerk card (not the same person, no typing). Return needs only the cutting head card, no following clerk. Domestic check is now one step: scan the clerk card once, choose the PO, fill received/shortage/damaged per line (fabric per roll metres + lot), tap Confirm Check & Stock In — no going to Stock In and no rescanning; labels print there. PO lines must select warehouse goods; new goods can be added in Procurement or on the PDA. Confirming stock-in first shows the print page: how many labels, what each is, copies, tap Print Label, stick on, then Done. Please refresh once and check the version is 2026.12.28.12. Do not clear browser data or upload an old queue before refreshing.',
+        zh: '巴枪本单总确认 + 人员重扫 + 个人卡权限（2026.12.28.12）：入库、领料、退料先加入本单清单。每加一项，底部固定显示「继续扫下一项」和大按钮「确认入库 / 确认领料 / 确认退料」，不用滚动找完成。点总确认看整单汇总（可返回继续添加、可删一项），点「确认完成」才写库存/进待上传。退出功能页、切换功能、完成一单回主页后，人员和跟随文员清掉，下次重新扫个人卡；同一单连续扫不用重复扫。新功能第一步只显示扫个人卡，不显示上一个人的权限错误。仓储设置→个人码打印里，每个人旁有「权限」按钮，可调整入库、领料、退余布、退辅料、提货、盘点、国内查货、仓库查询、标签补打、审批、临时授权；只有有个人卡管理权限的人能改，保存立即生效，巴枪刷新拉取后扫卡按新权限，不用换卡。退料超限提示写清已领、已退、最多还能退、这次填了多少。辅料货品资料可选择单位（个/件 pcs、公斤 kg、克 g、米 m、盒 box、包 pack、卷 roll 或自定义），巴枪入库/领料/退料、查询、标签和册子码都显示该单位；已有辅料默认 pcs，改单位不自动换算已有库存。提货客户签字拍照点一下直接打开相机，拍完预览可重拍，确认提货随单进本机队列一键上传。领料要两个人扫码：先扫负责人卡，再扫跟随文员个人卡（不能同一个人、不能手填）；退料只扫裁床负责人卡，不用跟随文员。国内查货改一步完成：扫一次文员卡→选采购单→逐行填实收/短缺/损坏（布料逐卷米数缸号）→点确认查货并入库，不用再去入库、不用重扫卡，标签当场打印。采购单每行必须选仓库货品，没有可当场新增货品。点确认入库先出打印页：显示打印几张、每张是什么、可选张数，点打印标签才打印，贴好完成入库。请刷新一次，确认版本是 2026.12.28.12。不要清浏览器数据，刷新前不要先上传旧队列。',
       },
       {
         en: 'Final confirm buttons (2026.12.28.11): Stock In, Issue and Return now end with one clear summary page and a big Confirm Stock In / Confirm Issue / Confirm Return button. Nothing is saved to stock before you tap confirm. After confirming, the record is saved on this device and shows how many items are waiting to upload. Label printing happens after Confirm Stock In; reprinting never stocks in twice. Warehouse exception titles are now plain Chinese + English, with remaining quantity, this quantity and the scanned code shown for checking. Please refresh once and check the version is 2026.12.28.11.',
@@ -10911,7 +10911,25 @@ async function wh2CardGate(ctx, accountKey, cardRoles, opts = {}) {
   }
   ctx.actorPerson = person;
   ctx.tempGrant = grant;
-  ctx.followClerk = wh2FollowClerk(ctx, opts.followRequired === true);
+  ctx.followClerk = wh2FollowClerk(ctx, false);
+  if (opts.followRequired === true && isDevice) {
+    const followCode = ctx.payload.followCardCode || ctx.payload.follow_card_code;
+    if (!followCode) {
+      throw new Wh2OpError('follow_card_required',
+        '领料要扫跟随文员个人卡，两个人一起才能领。Scan the following clerk card — issue needs two people.');
+    }
+    const followPerson = await wh2ValidateCard(ctx.state,
+      { cardCode: followCode });
+    if (String(followPerson.id) === String(person.id)) {
+      throw wh2Forbidden('跟随文员不能和负责人是同一个人。Following clerk cannot be the same person.');
+    }
+    const fp = followPerson.permissions || {};
+    if (!(fp.pickup || fp.count || fp.domesticCheck)) {
+      throw wh2Forbidden(`${followPerson.name} 没有文员权限，不能做跟随文员。No clerk permission.`);
+    }
+    ctx.followClerk = followPerson.name;
+    ctx.followPerson = followPerson;
+  }
   return person;
 }
 // Clerk actions (catalog/domestic/count/pickup): the account switch
@@ -11997,7 +12015,7 @@ async function wh2OpAccessoryIssue(ctx) {
 }
 async function wh2OpAccessoryReturn(ctx) {
   const item = wh2PayloadItem(ctx, 'accessory');
-  await wh2CardGate(ctx, 'returnFabric', 'returnAccessory', { followRequired: true });
+  await wh2CardGate(ctx, 'returnFabric', 'returnAccessory');
   wh2AssertNotLocked(ctx.state, item.id);
   const qty = wh2Num(ctx.payload.qty ?? ctx.payload.quantity);
   if (!Number.isFinite(qty) || qty <= 0) {
@@ -12070,7 +12088,7 @@ async function wh2OpIssueRoll(ctx) {
 }
 async function wh2OpReturnRoll(ctx) {
   const roll = wh2FindRoll(ctx);
-  await wh2CardGate(ctx, 'returnFabric', 'returnFabric', { followRequired: true });
+  await wh2CardGate(ctx, 'returnFabric', 'returnFabric');
   wh2AssertNotLocked(ctx.state, roll.itemId);
   const metres = wh2Num(ctx.payload.metres ?? ctx.payload.qty ??
     ctx.payload.returnedMetres);
@@ -12135,7 +12153,7 @@ async function wh2OpReturnRoll(ctx) {
 }
 async function wh2OpCloseRollNoRemnant(ctx) {
   const roll = wh2FindRoll(ctx);
-  await wh2CardGate(ctx, 'returnFabric', 'returnFabric', { followRequired: true });
+  await wh2CardGate(ctx, 'returnFabric', 'returnFabric');
   wh2AssertNotLocked(ctx.state, roll.itemId);
   if (roll.status !== 'issued') {
     throw wh2Conflict('roll_not_issued',
