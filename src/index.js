@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.19';
+const ZPTB_VERSION = '2026.12.28.20';
 
 // ---------- small helpers ----------
 
@@ -1794,10 +1794,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.19',
+    version: 'hub-2026.12.28.20',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'QC three-field entry (2026.12.28.20): in Quality Check > Type In, clerks can now type Style ID + Bundle No. + Part Code together (the three numbers on the QC paper form) and tap Find This Bundle to go straight to that one bundle. The old single search (any one of cut-part ID / style ID / style no. / bundle no. / part code) still works below it. Please refresh once and check the version is 2026.12.28.20.',
+        zh: '质检三字段输入（2026.12.28.20）：质检登记 > 输入登记里，文员现在可以把款式ID + 扎号 + 裁片代码三个一起输入（就是QC纸质表上填的三个），点「直接定位这一扎」直接带出这一扎。下面的旧单项搜索（裁片ID / 款式ID / 款号 / 扎号 / 裁片代码任意一个）照常可用。请刷新一次，确认版本是 2026.12.28.20。',
+      },
       {
         en: 'Attendance import speed fix (2026.12.28.19): importing a whole Deli attendance matrix (about ten thousand punches) no longer times out part-way. Machine exceptions and audit rows are now written in batches, so the import finishes and reports inserted / duplicate / unmatched counts. Re-importing the same file still never double-counts. Please refresh once and check the version is 2026.12.28.19.',
         zh: '考勤导入速度修复（2026.12.28.19）：整表导入得力考勤矩阵（一万条左右打卡）不再中途超时。机器异常和审计记录改成批量写入，导入能完整跑完并显示新增、重复、未匹配数量。同一份文件重复导入仍不会重复计算。请刷新一次，确认版本是 2026.12.28.19。',
@@ -12095,7 +12099,29 @@ const QC_BUNDLE_SELECT =
 // bundling / part code, or a whole fly-ticket QR string. Max 50.
 async function handleQcSearch(req, env, user) {
   requireQcAny(user, ['view', 'register']);
-  const q = (new URL(req.url).searchParams.get('q') || '').trim();
+  const params = new URL(req.url).searchParams;
+  // Three-field combo (QC paper form): style ID + bundle no. +
+  // part code together pinpoint one bundle (AND, exact match).
+  const comboGoodsId = (params.get('goods_id') || '').trim();
+  const comboBundling = (params.get('bundling') || '').trim();
+  const comboPartCode = (params.get('part_code') || '').trim();
+  if (comboGoodsId || comboBundling || comboPartCode) {
+    if (!comboGoodsId || !comboBundling || !comboPartCode) {
+      throw new HttpError(400, 'invalid_request',
+        'goods_id, bundling and part_code are all required ' +
+        '款式ID、扎号、裁片代码三个都要填');
+    }
+    const res = await env.DB.prepare(
+      `${QC_BUNDLE_SELECT}
+        WHERE CAST(b.goods_id AS TEXT) = ?
+          AND CAST(b.bundling AS TEXT) = ?
+          AND UPPER(b.part_code) = UPPER(?)
+        ORDER BY b.cutpart_id ASC LIMIT 50`,
+    ).bind(comboGoodsId, comboBundling, comboPartCode).all();
+    return json({ bundles: (res.results || []).map(qcBundleOut) },
+      200, req);
+  }
+  const q = (params.get('q') || '').trim();
   if (!q) return json({ bundles: [] }, 200, req);
   const qr = qcParseQr(q);
   let rows;
