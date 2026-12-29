@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.29.2';
+const ZPTB_VERSION = '2026.12.29.3';
 
 // ---------- small helpers ----------
 
@@ -1046,6 +1046,10 @@ async function ensureAuxTables(db) {
       actor_name TEXT NOT NULL DEFAULT '',
       before_json TEXT, after_json TEXT,
       diff_reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS attendance_day_confirmations (
+      date TEXT PRIMARY KEY, client_id TEXT UNIQUE,
+      confirmed_by TEXT, confirmed_by_name TEXT NOT NULL DEFAULT '',
+      confirmed_at INTEGER NOT NULL)`),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_created ON attendance_audit(created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_att_audit_record ON attendance_audit(record_id, created_at)'),
     // v45 QC 质检登记 (2026.12.28.15): imported cutpart bundles
@@ -1794,10 +1798,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.29.2',
+    version: 'hub-2026.12.29.3',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Attendance no-exceptions button (2026.12.29.3): if today has no late, leave, absent or early departures at all, tap No Exceptions Today under the four numbers in Attendance, then Upload. It records who confirmed and when, and the Attendance top and the factory TV show it as confirmed. If exception records already exist today the button cannot be used. Please refresh once and check the version is 2026.12.29.3.',
+        zh: '考勤今日无异常按钮（2026.12.29.3）：今天没有迟到、请假、旷工、早退时，在考勤四个数字下面点「确认今日无异常」，再点一键上传。系统会记录确认人和时间，考勤顶部和工厂电视都会显示已确认。今日已有异常记录时不能点。请刷新一次，确认版本是 2026.12.29.3。',
+      },
       {
         en: 'Procurement layout fix (2026.12.29.2): the yellow save-on-device notice on the Procurement home now wraps only the notice text. The New / Import Purchase Order cards and the purchase order list below are back on the normal page background. Other integrated modules were checked for the same issue. Please refresh once and check the version is 2026.12.29.2.',
         zh: '采购页排版修复（2026.12.29.2）：采购首页黄色「先存本机」提示框现在只包住提示文字，下面的新建/导入采购单卡片和采购单列表恢复正常页面底色。其他集成模块也检查了同类问题。请刷新一次，确认版本是 2026.12.29.2。',
@@ -7652,7 +7660,7 @@ async function handleAdminClear(req, env, user) {
   await ensureAuxTables(env.DB);
   const optional = async (name) => tableExists(env.DB, name);
   const has = {};
-  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles', 'wh2_items', 'wh2_people', 'attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit', ...WH2_CLEAR_TABLES]) {
+  for (const t of ['low_stock_alerts', 'codes', 'po_stocked_in', 'delete_requests', 'edit_requests', 'notifications', 'audit_log', 'photo_objects', 'order_status_requests', 'bulk_edit_requests', 'bulk_payment_delete_requests', 'file_objects', 'crm_customers', 'factory_orders', 'factory_products', 'crm_surveys', 'factory_approval_requests', 'fsa_deductions', 'bulk_styles', 'wh2_items', 'wh2_people', 'attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit', 'attendance_day_confirmations', ...WH2_CLEAR_TABLES]) {
     has[t] = await optional(t);
   }
   const rowsOf = async (table, where = '', binds = []) => {
@@ -7831,7 +7839,7 @@ async function handleAdminClear(req, env, user) {
   // v44 attendance: punches / records / imports / audit go; the FSA
   // employee list and attendance settings (incl. API key) stay.
   if (clearAttendance) {
-    for (const t of ['attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit']) {
+    for (const t of ['attendance_punches', 'attendance_records', 'attendance_imports', 'attendance_audit', 'attendance_day_confirmations']) {
       if (has[t]) add(t, env.DB.prepare(`DELETE FROM ${t}`));
     }
   }
@@ -10726,8 +10734,26 @@ async function attTodaySummary(db, date) {
       if (pun.m && (!updatedAt || pun.m > updatedAt)) updatedAt = pun.m;
     }
   } catch { /* punches optional */ }
+  // 今日无异常确认：clerk confirms a day with no late/leave/absent/
+  // early at all. It counts as attendance data for the day (present
+  // = roster, exceptions 0) and shows who confirmed and when, on
+  // the hub top and the TV. If an exception is registered later
+  // the confirmation stops counting (exception_count > 0).
+  let confirmation = null;
+  try {
+    confirmation = await db.prepare(
+      'SELECT * FROM attendance_day_confirmations WHERE date = ?',
+    ).bind(date).first();
+  } catch { /* table optional until first confirm */ }
+  const exceptionCount = (res.results || []).length;
+  const noExceptions = !!(confirmation && exceptionCount === 0);
+  if (confirmation && confirmation.confirmed_at &&
+      (!updatedAt || confirmation.confirmed_at > updatedAt)) {
+    updatedAt = confirmation.confirmed_at;
+  }
   const hasData = employees.length > 0 &&
-    ((res.results || []).length > 0 || importCount > 0 || punchCount > 0);
+    ((res.results || []).length > 0 || importCount > 0 || punchCount > 0 ||
+     noExceptions);
   // Exception-only model: everyone not absent / on full-day leave is
   // present (late and half-day leave still count as present). With
   // no record / import / punch for the day the four counts are null
@@ -10741,6 +10767,13 @@ async function attTodaySummary(db, date) {
     leave: hasData ? leaveEmps.size : null,
     absent: hasData ? absentEmps.size : null,
     incomplete: incompleteEmps.size, break_late: breakLateEmps.size,
+    exception_count: exceptionCount,
+    no_exceptions: {
+      confirmed: noExceptions,
+      by: confirmation ? (confirmation.confirmed_by || '') : '',
+      by_name: confirmation ? (confirmation.confirmed_by_name || '') : '',
+      at: confirmation ? confirmation.confirmed_at : null,
+    },
     total_employees: employees.length,
     has_data: hasData,
     date, updated_at: hasData ? updatedAt : null,
@@ -10749,6 +10782,63 @@ async function attTodaySummary(db, date) {
   return out;
 }
 
+// POST /api/attendance/confirm-none — 今日无异常确认. Only for
+// today, only when no exception record covers today; first
+// confirmer is kept (re-taps are idempotent).
+async function handleAttConfirmNone(req, env, user) {
+  requireAtt(user, 'edit');
+  const body = await readJson(req);
+  const today = attToday();
+  const date = typeof body.date === 'string' && body.date ? body.date : today;
+  if (date !== today) {
+    throw new HttpError(400, 'invalid_request',
+      'No-exceptions can only be confirmed for today 今日无异常只能确认今天');
+  }
+  const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+  if (clientId && !/^[A-Za-z0-9_-]{8,80}$/.test(clientId)) {
+    throw new HttpError(400, 'invalid_request', 'client_id is invalid');
+  }
+  await ensureAuxTables(env.DB);
+  const existing = await env.DB.prepare(
+    'SELECT * FROM attendance_day_confirmations WHERE date = ?',
+  ).bind(today).first();
+  const exc = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM attendance_records
+     WHERE status = 'active' AND start_date <= ? AND end_date >= ?`,
+  ).bind(today, today).first();
+  const exceptionCount = exc ? Number(exc.n) || 0 : 0;
+  if (exceptionCount > 0) {
+    throw new HttpError(409, 'exceptions_exist',
+      `Today already has ${exceptionCount} exception record(s) — no-exceptions cannot be confirmed. 今日已有 ${exceptionCount} 条异常记录，不能确认无异常。`);
+  }
+  if (existing) {
+    return json({ confirmed: true, duplicate: true,
+      by_name: existing.confirmed_by_name, at: existing.confirmed_at,
+      summary: await attTodaySummary(env.DB, today) }, 200, req);
+  }
+  const now = Date.now();
+  const byName = user.display_name || user.username || '';
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO attendance_day_confirmations
+     (date, client_id, confirmed_by, confirmed_by_name, confirmed_at)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).bind(today, clientId || null, user.id, byName, now).run();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO attendance_audit (id, record_id, emp_no, action,
+       actor_id, actor_name, before_json, after_json, diff_reason, created_at)
+       VALUES (?, NULL, '', 'confirm_none', ?, ?, NULL, ?, '', ?)`,
+    ).bind(crypto.randomUUID(), user.id, byName,
+      JSON.stringify({ date: today }), now).run();
+  } catch { /* audit optional */ }
+  const row = await env.DB.prepare(
+    'SELECT * FROM attendance_day_confirmations WHERE date = ?',
+  ).bind(today).first();
+  return json({ confirmed: true,
+    by_name: row ? row.confirmed_by_name : byName,
+    at: row ? row.confirmed_at : now,
+    summary: await attTodaySummary(env.DB, today) }, 200, req);
+}
 // GET /api/attendance/bootstrap?month=YYYY-MM
 async function handleAttBootstrap(req, env, user) {
   requireAttViewOrEdit(user);
@@ -11465,6 +11555,7 @@ async function handleAttTodaySummaryPublic(req, env) {
     has_data: s.has_data,
     ...(s.has_data ? {} : { display: '--' }),
     date: s.date, updated_at: s.updated_at,
+    no_exceptions: { confirmed: !!(s.no_exceptions && s.no_exceptions.confirmed) },
     // v45 QC: today's real pass rates for the TV quality module
     // (aggregates only, null pass_rate until first registrations).
     qc: await qcTvSummary(env.DB, s.date).catch(() => null),
@@ -13372,7 +13463,7 @@ SUIT 西装定制 (inside Place Order → Garment Factory): 开始定制衣服 s
 WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.13): normal home has four entries — 货品资料 Goods Catalog (create/edit fabric/accessory items, photo, low-stock threshold, booklet codes; fabric specs include composition, GSM, width, weave/fabric type, yarn count, density, warp/weft, shrinkage, lot requirement, supplier and remark, accessory specs include size/spec, material, unit, packaging, supplier and remark; the Chinese/English name fields auto-translate each other after a short pause, human-typed text is never overwritten), 仓库货物查询 Goods Lookup (one summary row per fabric/accessory, tap to see every in-stock roll with unique code/metres/lot; issued rolls are not shown), 出入库记录 Stock Movements, and 设置 Settings has five menu entries only — 个人码打印 Personal Cards, 临时领料授权 Temporary Issue Grants, 低库存提醒 Low Stock, 异常/审批 Exceptions & Approvals, 历史记录 History (booklet codes print from Goods Catalog, single or Print All with photo box; label reprint is only inside the PDA app under Printer Settings). Stock-in/issue/count/lookup-scanning/today-records/printer tasks are only inside the PDA app; Pickup is NOT on the warehouse home — it starts from the Workbench Pickup card (or the PDA), camera/manual scan, sign/photo. PDA 巴枪 home first row is Stock In 入库 / Issue 领料 / Return 退料 three side by side (Return is its own entry), then Pickup 提货 / Count / Check 盘点查货, then Goods Lookup 仓库货物查询 and Today's Records 今日记录 side by side, Printer Settings as a flat bar, and the version strip. Inside a function only that function shows — no other task buttons. Every PDA function is step-by-step, one step at a time: scan the personal card first, then choose/scan the next code, and quantity/confirm forms appear only after the right scan. One PDA only: scan the personal card once for one batch/task and keep scanning items without rescanning; leaving the function page, switching function, or finishing one batch and returning home clears the person and following clerk, so scan the card again next time. A new function first shows only Scan Personal Card, never the previous person permission error. Stock In / Issue / Return build one batch list: scan/fill each item and tap Add to Batch; the bottom fixed bar always shows Continue Scanning plus Confirm Stock In / Confirm Issue / Confirm Return. Tap the total confirm for the whole-batch summary (back to add more, remove an item), then Confirm Complete writes stock/pending upload. Fabric inbound: scan the catalog booklet code, enter this roll metres and lot number (or no lot), add to batch; after total Confirm Complete, labels print one by one, stick each and tap Done — reprinting never stocks twice. Every roll has a unique code. Issue: scan the cutting/factory head personal card, fill in the following clerk (required), scan the order code on the production sheet, the screen shows planned fabric/accessories, scan each whole roll (no metres to type), add each roll/accessory to the batch, then bottom Confirm Issue and Confirm Complete; the clerk follows and checks. Lot-mix, substitution and over-planned accessory issues warn and need acknowledgement/reason; customer-supplied material is not scanned. Return: scan the original roll code, enter remaining metres, add to batch, then bottom Confirm Return and Confirm Complete; no remnant is also a batch item. Return-too-much messages show issued / returned / maximum returnable / entered numbers; no-order return does not use the order limit. Finished bags: responsible clerk stocks each bag with per-size quantities, label shows order/customer/bag no/total only; pickup sheet has a pickup code, scan it then scan every bag on that sheet, customer signs on the sheet (signer name / photo / paper-signed); all bags picked marks the order delivered and starts the follow-up survey. Count locks the counted items (and finished bags once a finished-bag count starts) until the count is done; differences need approval. Temporary issue grants (person, optional order, expiry) are given by Clerk A/boss/admin in Warehouse Settings, not on the PDA home. Personal cards are printed in Warehouse Settings > Personal Cards; each person has a Permissions button there (Stock In, Issue, Return Fabric/Accessory, Pickup, Count, Domestic Check, Goods Lookup, Label Reprint, Approvals, Temporary Grants), only card managers can change them, saving applies immediately after the PDA refreshes with no new card; only the code hash is stored, a lost card is rotated to a new code. Old warehouse pages must not be used to change quantities any more.
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
-ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
+ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. If today has NO late/leave/absent/early at all, the clerk taps No Exceptions Today 确认今日无异常 under the four numbers (save on phone, then Upload): it records who confirmed and when, the top and the factory TV show 已确认 confirmed, and it cannot be tapped when exception records already exist today (registering an exception later cancels the confirmation). Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
 QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only) and unregistered bundles; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers, Follow-up Calls & NPS, Attendance and Quality Check; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
@@ -19379,6 +19470,9 @@ export default {
       }
 
       // v44 attendance （考勤）: exception-only, in the hub.
+      if (path === '/api/attendance/confirm-none' && method === 'POST') {
+        return await handleAttConfirmNone(request, env, user);
+      }
       if (path === '/api/attendance/bootstrap' && method === 'GET') {
         return await handleAttBootstrap(request, env, user);
       }
