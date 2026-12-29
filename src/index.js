@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.29.1';
+const ZPTB_VERSION = '2026.12.29.2';
 
 // ---------- small helpers ----------
 
@@ -1794,10 +1794,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.29.1',
+    version: 'hub-2026.12.29.2',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'Procurement layout fix (2026.12.29.2): the yellow save-on-device notice on the Procurement home now wraps only the notice text. The New / Import Purchase Order cards and the purchase order list below are back on the normal page background. Other integrated modules were checked for the same issue. Please refresh once and check the version is 2026.12.29.2.',
+        zh: '采购页排版修复（2026.12.29.2）：采购首页黄色「先存本机」提示框现在只包住提示文字，下面的新建/导入采购单卡片和采购单列表恢复正常页面底色。其他集成模块也检查了同类问题。请刷新一次，确认版本是 2026.12.29.2。',
+      },
       {
         en: 'Everything is now in the Workbench (2026.12.29.1): Place Order, Customers, Warehouse, Procurement, FSA and Suit now open inside the Workbench address, like Attendance and QC — tapping a card no longer jumps to a new website address. Data, permissions and save-on-device-then-upload work exactly as before, and the old site addresses still work. Important: if an old site on your phone still has data waiting to upload, open that old site once and tap Upload first, then use the Workbench. The PDA app and the Learning Website stay separate as before. Please refresh once and check the version is 2026.12.29.1.',
         zh: '全部集成进工作台（2026.12.29.1）：订单下单、客户管理、仓储、采购、FSA 和西装定制现在都像考勤、质检一样在工作台网址里面打开，点卡片不再跳转新网址。数据、权限、先存本机再一键上传都和以前一样，旧网址也还能用。重要：如果手机上旧网站里还有没上传的数据，先打开旧网站点一次一键上传，再用工作台。巴枪 App 和学习网站还是单独的，和以前一样。请刷新一次，确认版本是 2026.12.29.1。',
