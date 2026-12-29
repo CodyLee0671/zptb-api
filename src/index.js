@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.28.20';
+const ZPTB_VERSION = '2026.12.28.21';
 
 // ---------- small helpers ----------
 
@@ -1794,10 +1794,14 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.28.20',
+    version: 'hub-2026.12.28.21',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {
+        en: 'QC live candidates (2026.12.28.21): in Quality Check > Type In, the Style ID / Bundle No. / Part Code boxes now show matching bundles as you type — for example typing 10 in Style ID lists every bundle whose style ID contains 10. Fill more boxes to narrow the list down to one bundle, then tap it. Please refresh once and check the version is 2026.12.28.21.',
+        zh: '质检边输边筛（2026.12.28.21）：质检登记 > 输入登记里，款式ID / 扎号 / 裁片代码三个框边输入边显示候选——比如款式ID输入10，就列出所有款式ID带10的扎。三个框填得越多，候选越少，缩小到一扎后点选即可。请刷新一次，确认版本是 2026.12.28.21。',
+      },
       {
         en: 'QC three-field entry (2026.12.28.20): in Quality Check > Type In, clerks can now type Style ID + Bundle No. + Part Code together (the three numbers on the QC paper form) and tap Find This Bundle to go straight to that one bundle. The old single search (any one of cut-part ID / style ID / style no. / bundle no. / part code) still works below it. Please refresh once and check the version is 2026.12.28.20.',
         zh: '质检三字段输入（2026.12.28.20）：质检登记 > 输入登记里，文员现在可以把款式ID + 扎号 + 裁片代码三个一起输入（就是QC纸质表上填的三个），点「直接定位这一扎」直接带出这一扎。下面的旧单项搜索（裁片ID / 款式ID / 款号 / 扎号 / 裁片代码任意一个）照常可用。请刷新一次，确认版本是 2026.12.28.20。',
@@ -12106,18 +12110,34 @@ async function handleQcSearch(req, env, user) {
   const comboBundling = (params.get('bundling') || '').trim();
   const comboPartCode = (params.get('part_code') || '').trim();
   if (comboGoodsId || comboBundling || comboPartCode) {
-    if (!comboGoodsId || !comboBundling || !comboPartCode) {
-      throw new HttpError(400, 'invalid_request',
-        'goods_id, bundling and part_code are all required ' +
-        '款式ID、扎号、裁片代码三个都要填');
+    // Live filtering while typing: any subset of the three fields,
+    // each a contains match (typing 10 in Style ID lists every
+    // style ID containing 10); fields combine with AND so filling
+    // more boxes narrows the candidate list down to one bundle.
+    // Exact triple matches sort first for the Find button.
+    const escLike = (v) => `%${v.replace(/[%_\\]/g, '\\$&')}%`;
+    const conds = [];
+    const binds = [];
+    if (comboGoodsId) {
+      conds.push("CAST(b.goods_id AS TEXT) LIKE ? ESCAPE '\\'");
+      binds.push(escLike(comboGoodsId));
+    }
+    if (comboBundling) {
+      conds.push("CAST(b.bundling AS TEXT) LIKE ? ESCAPE '\\'");
+      binds.push(escLike(comboBundling));
+    }
+    if (comboPartCode) {
+      conds.push("UPPER(b.part_code) LIKE UPPER(?) ESCAPE '\\'");
+      binds.push(escLike(comboPartCode));
     }
     const res = await env.DB.prepare(
       `${QC_BUNDLE_SELECT}
-        WHERE CAST(b.goods_id AS TEXT) = ?
-          AND CAST(b.bundling AS TEXT) = ?
-          AND UPPER(b.part_code) = UPPER(?)
-        ORDER BY b.cutpart_id ASC LIMIT 50`,
-    ).bind(comboGoodsId, comboBundling, comboPartCode).all();
+        WHERE ${conds.join(' AND ')}
+        ORDER BY (CAST(b.goods_id AS TEXT) = ?
+                  AND CAST(b.bundling AS TEXT) = ?
+                  AND UPPER(b.part_code) = UPPER(?)) DESC,
+                 b.cutpart_id ASC LIMIT 50`,
+    ).bind(...binds, comboGoodsId, comboBundling, comboPartCode).all();
     return json({ bundles: (res.results || []).map(qcBundleOut) },
       200, req);
   }
