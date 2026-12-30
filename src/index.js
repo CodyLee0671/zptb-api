@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.29.3';
+const ZPTB_VERSION = '2026.12.30.1';
 
 // ---------- small helpers ----------
 
@@ -245,6 +245,7 @@ function defaultPermissions(role) {
       // v48 data import (Settings -> Data Import): whole-table Excel
       // imports by IT. Admins hold it by default.
       data_import: { import: true },
+      notify_center: { view: true, broadcast: true, clerk: true, manage: true },
       ai: { chat: true },
       // v22 approval permissions: five approval types, per person.
       // v33 adds factory_edit / factory_delete /
@@ -297,6 +298,7 @@ function defaultPermissions(role) {
     // existed (programmer IT / Zhoucaisen / boss / Clerk A on,
     // clerks off).
     data_import: { import: false },
+    notify_center: { view: false, broadcast: false, clerk: false, manage: false },
     // v20 AI assistant: opt-in; duty derivation in parsePermissions
     // (老板/文员A) covers accounts stored before the ai key existed.
     ai: { chat: false },
@@ -642,6 +644,7 @@ function parsePermissions(raw, role, duty = '', username = '') {
     const preset = QC_DUTY_PRESETS[duty];
     if (preset) out.qc = { ...preset };
   }
+  if (!('notify_center' in parsed) && (duty === '老板' || duty === '文员A')) out.notify_center = { view:true,broadcast:true,clerk:true,manage:true };
   if (!('data_import' in parsed)) {
     out.data_import = { import: dataImportDefault(duty, username) };
   }
@@ -1149,6 +1152,12 @@ async function ensureAuxTables(db) {
       user_id TEXT NOT NULL, site TEXT NOT NULL, version TEXT NOT NULL,
       seen_at INTEGER NOT NULL,
       PRIMARY KEY (user_id, site, version))`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS notify_templates (id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'broadcast', zh TEXT NOT NULL, en TEXT NOT NULL DEFAULT '', created_by TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS notify_groups (id TEXT PRIMARY KEY, name_zh TEXT NOT NULL, name_en TEXT NOT NULL DEFAULT '', emp_nos TEXT NOT NULL DEFAULT '[]', created_by TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS factory_broadcasts (id TEXT PRIMARY KEY, recipients TEXT NOT NULL DEFAULT '[]', group_name TEXT NOT NULL DEFAULT '', zh TEXT NOT NULL DEFAULT '', en TEXT NOT NULL DEFAULT '', created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)`),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_factory_broadcasts_created ON factory_broadcasts(created_at DESC)'),
+    db.prepare(`CREATE TABLE IF NOT EXISTS notify_messages (id TEXT PRIMARY KEY, zh TEXT NOT NULL DEFAULT '', en TEXT NOT NULL DEFAULT '', created_by TEXT, created_by_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS notify_recipients (message_id TEXT NOT NULL, user_id TEXT NOT NULL, read_at INTEGER, PRIMARY KEY(message_id,user_id))`),
     // v43 TV big-screen control (2026.12.28.7): factory-overview TV
     // devices pair with a one-time 6-digit code; only hashes of the
     // device token and the pairing code are stored. Commands queue
@@ -1798,10 +1807,11 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.29.3',
+    version: 'hub-2026.12.30.1',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'Notification Center (2026.12.30.1): Workbench home now has Notification Center for boss / Clerk A / admins and anyone given the switches in Settings. Factory Broadcast: search employee number or name, pick many people or a group (all team leaders / all QC), pick a template or type Chinese and confirm the English translation before sending; the FSA full-screen TV shows it full screen for 1 minute and speaks it. Notify Clerks sends to clerk desktop board and phone push with read status. Please refresh and check version 2026.12.30.1.',zh:'通知中心上线（2026.12.30.1）：工作台首页新增通知中心，老板/文员A/管理员和设置里开权限的人可用。工厂广播搜工号名字多选或选组别（全部组长/全部QC），选模板或输入中文确认英文翻译后发送，FSA全屏电视全屏显示1分钟并播报。通知文员发到文员电脑看板和手机弹窗，可看已读。请刷新确认版本2026.12.30.1。'},
       {
         en: 'Attendance no-exceptions button (2026.12.29.3): if today has no late, leave, absent or early departures at all, tap No Exceptions Today under the four numbers in Attendance, then Upload. It records who confirmed and when, and the Attendance top and the factory TV show it as confirmed. If exception records already exist today the button cannot be used. Please refresh once and check the version is 2026.12.29.3.',
         zh: '考勤今日无异常按钮（2026.12.29.3）：今天没有迟到、请假、旷工、早退时，在考勤四个数字下面点「确认今日无异常」，再点一键上传。系统会记录确认人和时间，考勤顶部和工厂电视都会显示已确认。今日已有异常记录时不能点。请刷新一次，确认版本是 2026.12.29.3。',
@@ -1951,6 +1961,91 @@ async function handlePushTest(req, env, user) {
     tag: 'zptb-test',
   }, site);
   return json({ ok: true, sent }, 200, req);
+}
+
+
+// ---------- Notification Center (2026.12.30.1) ----------
+function notifyPerm(user,key){ return user.role==='admin'||hasPerm(user.permissions,'notify_center',key)||hasPerm(user.permissions,'notify_center','manage'); }
+function requireNotify(user,key){ if(!notifyPerm(user,key)) throw new HttpError(403,'forbidden','missing permission notify_center.'+key+' 没有通知中心权限（设置→账号管理→通知中心开关）'); }
+async function notifySeed(db){
+  const c=await db.prepare('SELECT COUNT(*) n FROM notify_templates').first();
+  if(!c||!c.n){ const now=Date.now(); const rows=[['请到老板办公室','Please come to the boss office.'],['请到会议区集合','Please come to the meeting area.'],['请到仓库','Please come to the warehouse.'],['请跟进逾期订单','Please follow up all overdue orders today.']];
+    for(const r of rows) await db.prepare('INSERT INTO notify_templates(id,kind,zh,en,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(crypto.randomUUID(),'broadcast',r[0],r[1],now,now).run(); }
+  const g=await db.prepare('SELECT COUNT(*) n FROM notify_groups').first();
+  if(!g||!g.n){ const now=Date.now(); for(const r of [['全部组长','All Team Leaders'],['全部 QC','All QC']]) await db.prepare('INSERT INTO notify_groups(id,name_zh,name_en,emp_nos,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(crypto.randomUUID(),r[0],r[1],'[]',now,now).run(); }
+}
+async function handleNotifyBootstrap(req,env,user){
+  requireNotify(user,'view'); await ensureAuxTables(env.DB); await notifySeed(env.DB);
+  const emps=await env.DB.prepare('SELECT emp_no,name,team FROM fsa_employees WHERE active=1 ORDER BY emp_no ASC').all();
+  const users=await env.DB.prepare("SELECT id,username,duty FROM users WHERE disabled=0 ORDER BY username ASC").all();
+  const tpl=await env.DB.prepare('SELECT * FROM notify_templates ORDER BY created_at ASC').all();
+  const grp=await env.DB.prepare('SELECT * FROM notify_groups ORDER BY created_at ASC').all();
+  const bc=await env.DB.prepare('SELECT * FROM factory_broadcasts ORDER BY created_at DESC LIMIT 20').all();
+  const msgs=await env.DB.prepare(`SELECT m.*, COUNT(r.user_id) total, SUM(CASE WHEN r.read_at IS NOT NULL THEN 1 ELSE 0 END) read_count FROM notify_messages m LEFT JOIN notify_recipients r ON r.message_id=m.id GROUP BY m.id ORDER BY m.created_at DESC LIMIT 20`).all();
+  return json({ok:true,employees:emps.results||[],users:users.results||[],templates:tpl.results||[],groups:(grp.results||[]).map(g=>({...g,emp_nos:JSON.parse(g.emp_nos||'[]')})),broadcasts:(bc.results||[]).map(b=>({...b,recipients:JSON.parse(b.recipients||'[]')})),messages:msgs.results||[],permissions:user.permissions.notify_center},200,req);
+}
+async function handleNotifyTranslate(req,env,user){
+  requireNotify(user,'view'); const body=await readJson(req); const text=String(body.text||'').trim().slice(0,500);
+  if(!text) throw new HttpError(400,'invalid_request','text required');
+  if(!/[^\x00-\x7F]/.test(text)) return json({ok:true,en:text,zh:''},200,req);
+  if(!env.AI||typeof env.AI.run!=='function') throw new HttpError(503,'translate_unavailable','自动翻译暂时不可用，请手动填写英文。');
+  const out=await env.AI.run(AI_MODEL,{messages:[{role:'system',content:'Translate Chinese factory announcement to clear simple English for Zambian workers. Reply ONLY English translation.'},{role:'user',content:text}]});
+  const en=String((out&&(out.response||out.result))||'').trim(); if(!en) throw new HttpError(503,'translate_unavailable','翻译失败，请手动填写英文。');
+  return json({ok:true,en,zh:text},200,req);
+}
+async function handleNotifyBroadcast(req,env,user){
+  requireNotify(user,'broadcast'); await ensureAuxTables(env.DB); const body=await readJson(req);
+  let recipients=Array.isArray(body.recipients)?body.recipients.slice(0,200):[];
+  let groupName=String(body.group_name||'').slice(0,100);
+  if(body.group_id){ const g=await env.DB.prepare('SELECT * FROM notify_groups WHERE id=?').bind(String(body.group_id)).first(); if(g){ groupName=g.name_en||g.name_zh; const nos=JSON.parse(g.emp_nos||'[]'); if(nos.length){ const emps=await env.DB.prepare('SELECT emp_no,name FROM fsa_employees WHERE active=1').all(); const set=new Set(nos.map(String)); recipients=(emps.results||[]).filter(e=>set.has(String(e.emp_no))); } } }
+  recipients=recipients.map(r=>({emp_no:String(r.emp_no||'').slice(0,30),name:String(r.name||'').slice(0,80)})).filter(r=>r.emp_no||r.name);
+  const zh=String(body.zh||'').trim().slice(0,500), en=String(body.en||'').trim().slice(0,500);
+  if(!en) throw new HttpError(400,'invalid_request','English broadcast text required — confirm translation first');
+  if(!recipients.length&&!groupName) throw new HttpError(400,'invalid_request','pick at least one employee or group');
+  const now=Date.now(), id=crypto.randomUUID();
+  await env.DB.prepare('INSERT INTO factory_broadcasts(id,recipients,group_name,zh,en,created_by,created_by_name,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)').bind(id,JSON.stringify(recipients),groupName,zh,en,user.id,user.username,now,now+60000).run();
+  return json({ok:true,id,expires_at:now+60000},200,req);
+}
+async function handleNotifyClerks(req,env,user){
+  requireNotify(user,'clerk'); await ensureAuxTables(env.DB); const body=await readJson(req);
+  const zh=String(body.zh||'').trim().slice(0,500), en=String(body.en||'').trim().slice(0,500);
+  if(!en&&!zh) throw new HttpError(400,'invalid_request','message required');
+  let ids=Array.isArray(body.user_ids)?body.user_ids.map(String):[];
+  if(body.all_clerks){ const r=await env.DB.prepare("SELECT id FROM users WHERE disabled=0 AND duty IN ('文员','文员A','文员B')").all(); ids=(r.results||[]).map(x=>x.id); }
+  ids=[...new Set(ids)].slice(0,100); if(!ids.length) throw new HttpError(400,'invalid_request','pick at least one clerk');
+  const now=Date.now(), id=crypto.randomUUID();
+  await env.DB.prepare('INSERT INTO notify_messages(id,zh,en,created_by,created_by_name,created_at) VALUES(?,?,?,?,?,?)').bind(id,zh,en,user.id,user.username,now).run();
+  for(const uid of ids){ await env.DB.prepare('INSERT OR IGNORE INTO notify_recipients(message_id,user_id) VALUES(?,?)').bind(id,uid).run();
+    await notifyUser(env.DB,{userId:uid,type:'clerk_notice',title:'通知 Notification',body:(en||zh)+(zh&&en?'\n'+zh:''),link:'hub'}); }
+  return json({ok:true,id,recipients:ids.length},200,req);
+}
+async function handleNotifyInbox(req,env,user){
+  await ensureAuxTables(env.DB);
+  const r=await env.DB.prepare(`SELECT m.id,m.zh,m.en,m.created_by_name,m.created_at,r.read_at FROM notify_messages m JOIN notify_recipients r ON r.message_id=m.id WHERE r.user_id=? ORDER BY m.created_at DESC LIMIT 30`).bind(user.id).all();
+  return json({ok:true,messages:r.results||[],unread:(r.results||[]).filter(x=>!x.read_at).length},200,req);
+}
+async function handleNotifyRead(req,env,user){
+  await ensureAuxTables(env.DB); const body=await readJson(req);
+  if(body.id) await env.DB.prepare('UPDATE notify_recipients SET read_at=? WHERE message_id=? AND user_id=? AND read_at IS NULL').bind(Date.now(),String(body.id),user.id).run();
+  else await env.DB.prepare('UPDATE notify_recipients SET read_at=? WHERE user_id=? AND read_at IS NULL').bind(Date.now(),user.id).run();
+  return json({ok:true},200,req);
+}
+async function handleNotifySettings(req,env,user){
+  requireNotify(user,'manage'); await ensureAuxTables(env.DB); await notifySeed(env.DB); const body=await readJson(req); const now=Date.now();
+  if(body.template){ const t=body.template; if(t.id&&t.delete) await env.DB.prepare('DELETE FROM notify_templates WHERE id=?').bind(String(t.id)).run();
+    else if(t.id) await env.DB.prepare('UPDATE notify_templates SET zh=?,en=?,updated_at=? WHERE id=?').bind(String(t.zh||''),String(t.en||''),now,String(t.id)).run();
+    else await env.DB.prepare('INSERT INTO notify_templates(id,kind,zh,en,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),String(t.kind||'broadcast'),String(t.zh||''),String(t.en||''),user.id,now,now).run(); }
+  if(body.group){ const g=body.group; const nos=JSON.stringify(Array.isArray(g.emp_nos)?g.emp_nos.map(String):[]);
+    if(g.id&&g.delete) await env.DB.prepare('DELETE FROM notify_groups WHERE id=?').bind(String(g.id)).run();
+    else if(g.id) await env.DB.prepare('UPDATE notify_groups SET name_zh=?,name_en=?,emp_nos=?,updated_at=? WHERE id=?').bind(String(g.name_zh||''),String(g.name_en||''),nos,now,String(g.id)).run();
+    else await env.DB.prepare('INSERT INTO notify_groups(id,name_zh,name_en,emp_nos,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?)').bind(crypto.randomUUID(),String(g.name_zh||''),String(g.name_en||''),nos,user.id,now,now).run(); }
+  return json({ok:true},200,req);
+}
+async function handleFactoryBroadcastActive(req,env,user){
+  // FSA full-screen TV polls this; any logged-in FSA viewer may read.
+  await ensureAuxTables(env.DB); const now=Date.now();
+  const r=await env.DB.prepare('SELECT * FROM factory_broadcasts WHERE expires_at>? ORDER BY created_at DESC LIMIT 1').bind(now).first();
+  return json({ok:true,broadcast:r?{...r,recipients:JSON.parse(r.recipients||'[]'),remaining_ms:Math.max(0,r.expires_at-now)}:null},200,req);
 }
 
 // ---------- notifications (v3) ----------
@@ -19178,6 +19273,14 @@ export default {
       if (path === '/api/admin/backup' && method === 'GET') {
         return await handleAdminBackup(request, env, user);
       }
+      if (path === '/api/notify/bootstrap' && method === 'GET') return await handleNotifyBootstrap(request, env, user);
+      if (path === '/api/notify/translate' && method === 'POST') return await handleNotifyTranslate(request, env, user);
+      if (path === '/api/notify/broadcast' && method === 'POST') return await handleNotifyBroadcast(request, env, user);
+      if (path === '/api/notify/clerks' && method === 'POST') return await handleNotifyClerks(request, env, user);
+      if (path === '/api/notify/inbox' && method === 'GET') return await handleNotifyInbox(request, env, user);
+      if (path === '/api/notify/read' && method === 'POST') return await handleNotifyRead(request, env, user);
+      if (path === '/api/notify/settings' && method === 'POST') return await handleNotifySettings(request, env, user);
+      if (path === '/api/notify/broadcast/active' && method === 'GET') return await handleFactoryBroadcastActive(request, env, user);
       if (path === '/api/notifications' && method === 'GET') {
         return await handleListNotifications(request, env, user);
       }
