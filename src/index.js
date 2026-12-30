@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.30.4';
+const ZPTB_VERSION = '2026.12.30.6';
 
 // ---------- small helpers ----------
 
@@ -1807,10 +1807,12 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.30.4',
+    version: 'hub-2026.12.30.6',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'AI assistant dark-mode fix (2026.12.30.6): AI replies, quick questions and the input box now use dark backgrounds with light text in dark mode, and dark text on light backgrounds in light mode, on every Workbench page. Please refresh once and check version 2026.12.30.6.',zh:'AI助手深色模式修复（2026.12.30.6）：深色模式下AI回复、快捷问题和输入框改成深底浅字，浅色模式深字浅底，工作台每个页面都已检查。请刷新一次确认版本2026.12.30.6。'},
+      {en:'App notifications (2026.12.30.5): in the Workbench desktop App, notifications pop up natively — the web-push enable button is hidden there and no longer fails with a push-service error. Web push stays for real browsers; if a browser cannot reach the push service, the page now says so plainly and notices still appear live under the bell. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：工作台电脑App里通知直接原生弹窗，网页推送开启按钮在App里隐藏，不再报推送服务错误。浏览器网页推送保留；浏览器连不上推送服务时页面会说清楚，通知照样在铃铛里实时出现。请刷新一次确认版本2026.12.30.5。'},
       {en:'Push enable fix (2026.12.30.4): turning on notifications no longer fails when browser permission is already allowed but an old subscription is left on the device — the old subscription is now reused or replaced automatically, and failures show the real reason instead of blaming permission. Please refresh once, check version 2026.12.30.4, then tap Enable on This Device again.',zh:'推送开启修复（2026.12.30.4）：浏览器通知权限已允许、但设备上留有旧订阅时，开启本机推送不再失败——旧订阅会自动复用或更换，失败时也会显示真实原因，不再误报权限问题。请刷新一次确认版本2026.12.30.4，再点一次开启本机推送。'},
       {en:'Realtime notifications (2026.12.30.3): notices now appear by themselves within about 5 seconds — bell badge and popup on every page, Notification Center read counts, desktop boards, and phone push. No refresh needed. FSA TV broadcast checks every 2 seconds. Please refresh once and check version 2026.12.30.3.',zh:'通知实时出现（2026.12.30.3）：通知约5秒内自己出现——每个页面铃铛数字和弹窗、通知中心已读数、电脑看板、手机推送，不用刷新。FSA电视广播每2秒检查。请刷新一次确认版本2026.12.30.3。'},
             {en:'Notification Center (2026.12.30.2): Workbench home now has Notification Center for boss / Clerk A / admins and anyone given the switches in Settings. Factory Broadcast: search employee number or name, pick many people or a group (all team leaders / all QC), pick a template or type Chinese and confirm the English translation before sending; the FSA full-screen TV shows it full screen for 1 minute and speaks it. Notify Clerks sends to clerk desktop board and phone push with read status. Please refresh and check version 2026.12.30.2.',zh:'通知中心上线（2026.12.30.2）：工作台首页新增通知中心，老板/文员A/管理员和设置里开权限的人可用。工厂广播搜工号名字多选或选组别（全部组长/全部QC），选模板或输入中文确认英文翻译后发送，FSA全屏电视全屏显示1分钟并播报。通知文员发到文员电脑看板和手机弹窗，可看已读。请刷新确认版本2026.12.30.2。'},
@@ -1905,10 +1907,11 @@ const ANNOUNCEMENTS = {
     ],
   },
   learn: {
-    version: 'learn-2026.12.29.1',
+    version: 'learn-2026.12.30.5',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'App notifications (2026.12.30.5): opened inside the Workbench desktop App, this site no longer offers web push — the App pops notifications natively. Web push stays for real browsers. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：在工作台电脑App里打开学习网站时，不再弹网页推送开启——App会原生弹窗。浏览器网页推送保留。请刷新一次确认版本2026.12.30.5。'},
       {
         en: 'Two new courses: Attendance and Quality Check. Attendance teaches clerks to register late, leave, absent and early departures (check AM/PM, leave can be entered in advance) and to view records read-only. Quality Check teaches scanning the bundle ticket QR code or typing any one number, picking the group, entering only the defect quantity, and checking records. Both courses are assigned to Clerk B with no deadline; finish the video, then pass the test with full marks to get the certificate.',
         zh: '新增两门课：考勤和质检登记。考勤教文员登记迟到、请假、旷工、早退（看清 AM/PM，请假可提前登记），以及只读查看考勤记录。质检登记教扫飞票二维码或输入任意一个编号、选组别、只填不合格件数、查看质检记录。两门课已派给文员B，不设截止；看完视频后考试满分拿证书。',
