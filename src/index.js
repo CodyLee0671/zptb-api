@@ -19056,9 +19056,35 @@ const TV_UPDATE_FILES = {
   },
 };
 const PUBLIC_UPDATE_FILES = { ...PDA_UPDATE_FILES, ...TV_UPDATE_FILES };
+// Desktop board (Mac factory / Windows factory / Windows clerk) self-
+// update, same pattern: the apps check
+// /api/desktop-board/latest.json (public: check runs before login is
+// confirmed, manifest + installers are not secret) and download the
+// package named in the manifest from R2 under desktop-board/.
+// Installer filenames carry the version, so future releases only need
+// new R2 objects + a new latest.json, no API deploy. Only strict
+// ZPTB board installer names are served, never an arbitrary R2 path.
+const DESKTOP_BOARD_MANIFEST = {
+  key: 'desktop-board/latest.json',
+  contentType: 'application/json',
+  disposition: 'inline',
+};
+const DESKTOP_BOARD_FILE_RE =
+  /^\/api\/desktop-board\/(ZPTB-(?:Factory|Clerk)-Board-[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|exe))$/;
+function publicUpdateSpec(path) {
+  if (PUBLIC_UPDATE_FILES[path]) return PUBLIC_UPDATE_FILES[path];
+  if (path === '/api/desktop-board/latest.json') return DESKTOP_BOARD_MANIFEST;
+  const m = DESKTOP_BOARD_FILE_RE.exec(path);
+  if (!m || m[1].includes('..')) return null;
+  return {
+    key: `desktop-board/${m[1]}`,
+    contentType: m[1].endsWith('.zip') ? 'application/zip' : 'application/octet-stream',
+    disposition: `attachment; filename="${m[1]}"`,
+  };
+}
 
 async function handlePublicUpdateFile(req, env, path) {
-  const spec = PUBLIC_UPDATE_FILES[path];
+  const spec = publicUpdateSpec(path);
   const obj = await env.PHOTOS.get(spec.key);
   if (!obj) throw new HttpError(404, 'not_found', 'update file not published yet');
   const headers = {
@@ -19092,7 +19118,7 @@ export default {
       }
       // PDA / TV shell self-update: fixed public files only (see
       // handlePublicUpdateFile). Before authenticate() on purpose.
-      if ((method === 'GET' || method === 'HEAD') && PUBLIC_UPDATE_FILES[path]) {
+      if ((method === 'GET' || method === 'HEAD') && publicUpdateSpec(path)) {
         return await handlePublicUpdateFile(request, env, path);
       }
       // TV device endpoints: authenticated by the device token
