@@ -19072,15 +19072,30 @@ const DESKTOP_BOARD_MANIFEST = {
 };
 const DESKTOP_BOARD_FILE_RE =
   /^\/api\/desktop-board\/(ZPTB-(?:Factory|Clerk)-Board-[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|exe))$/;
+// Workbench desktop app (Mac/Windows) self-update, same pattern.
+const WORKBENCH_APP_MANIFEST = {
+  key: 'workbench-app/latest.json',
+  contentType: 'application/json',
+  disposition: 'inline',
+};
+const WORKBENCH_APP_FILE_RE =
+  /^\/api\/workbench-app\/(ZPTB-Workbench-[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|exe))$/;
 function publicUpdateSpec(path) {
   if (PUBLIC_UPDATE_FILES[path]) return PUBLIC_UPDATE_FILES[path];
   if (path === '/api/desktop-board/latest.json') return DESKTOP_BOARD_MANIFEST;
+  if (path === '/api/workbench-app/latest.json') return WORKBENCH_APP_MANIFEST;
   const m = DESKTOP_BOARD_FILE_RE.exec(path);
-  if (!m || m[1].includes('..')) return null;
-  return {
+  if (m && !m[1].includes('..')) return {
     key: `desktop-board/${m[1]}`,
     contentType: m[1].endsWith('.zip') ? 'application/zip' : 'application/octet-stream',
     disposition: `attachment; filename="${m[1]}"`,
+  };
+  const w = WORKBENCH_APP_FILE_RE.exec(path);
+  if (!w || w[1].includes('..')) return null;
+  return {
+    key: `workbench-app/${w[1]}`,
+    contentType: w[1].endsWith('.zip') ? 'application/zip' : 'application/octet-stream',
+    disposition: `attachment; filename="${w[1]}"`,
   };
 }
 
