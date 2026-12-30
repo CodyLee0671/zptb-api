@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.30.6';
+const ZPTB_VERSION = '2026.12.30.7';
 
 // ---------- small helpers ----------
 
@@ -1807,10 +1807,11 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.30.6',
+    version: 'hub-2026.12.30.7',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'QC group English auto (2026.12.30.7): in Quality Check Settings, type a Chinese group name and the English shows automatically — Group 1, Group 9, Group 11, Night Shift Group. Other Chinese group names are translated to English automatically when saved, and registration, group pass rates, records and export all show English first with Chinese underneath. Please refresh once and check version 2026.12.30.7.',zh:'质检组名英文自动翻译（2026.12.30.7）：质检设置里输入中文组名，英文自动显示——Group 1、Group 9、Group 11、Night Shift Group。其他中文组名保存时自动翻译成英文，登记、各组合格率、记录和导出都英文在前、中文在下。请刷新一次确认版本2026.12.30.7。'},
       {en:'AI assistant dark-mode fix (2026.12.30.6): AI replies, quick questions and the input box now use dark backgrounds with light text in dark mode, and dark text on light backgrounds in light mode, on every Workbench page. Please refresh once and check version 2026.12.30.6.',zh:'AI助手深色模式修复（2026.12.30.6）：深色模式下AI回复、快捷问题和输入框改成深底浅字，浅色模式深字浅底，工作台每个页面都已检查。请刷新一次确认版本2026.12.30.6。'},
       {en:'App notifications (2026.12.30.5): in the Workbench desktop App, notifications pop up natively — the web-push enable button is hidden there and no longer fails with a push-service error. Web push stays for real browsers; if a browser cannot reach the push service, the page now says so plainly and notices still appear live under the bell. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：工作台电脑App里通知直接原生弹窗，网页推送开启按钮在App里隐藏，不再报推送服务错误。浏览器网页推送保留；浏览器连不上推送服务时页面会说清楚，通知照样在铃铛里实时出现。请刷新一次确认版本2026.12.30.5。'},
       {en:'Push enable fix (2026.12.30.4): turning on notifications no longer fails when browser permission is already allowed but an old subscription is left on the device — the old subscription is now reused or replaced automatically, and failures show the real reason instead of blaming permission. Please refresh once, check version 2026.12.30.4, then tap Enable on This Device again.',zh:'推送开启修复（2026.12.30.4）：浏览器通知权限已允许、但设备上留有旧订阅时，开启本机推送不再失败——旧订阅会自动复用或更换，失败时也会显示真实原因，不再误报权限问题。请刷新一次确认版本2026.12.30.4，再点一次开启本机推送。'},
@@ -11759,7 +11760,7 @@ function qcCutpartIdInput(value) {
 function qcDefaultSettings() {
   return {
     groups: QC_DEFAULT_GROUP_NAMES.map((name) => ({
-      id: name, name, qcs: [],
+      id: name, name, name_en: qcGroupEnName(name), qcs: [],
     })),
   };
 }
@@ -11792,7 +11793,11 @@ function sanitizeQcGroups(input) {
       seenQcs.add(qcName);
       qcs.push(qcName);
     }
-    groups.push({ id, name, qcs });
+    const rawEn = typeof obj.name_en === 'string'
+      ? obj.name_en.trim().slice(0, 60) : '';
+    const name_en = (rawEn && !/[\u4e00-\u9fff]/.test(rawEn))
+      ? rawEn : qcGroupEnName(name);
+    groups.push({ id, name, name_en, qcs });
   }
   return groups;
 }
@@ -11811,15 +11816,90 @@ async function readQcSettings(db) {
 }
 function qcSettingsOut(settings) {
   const groupNames = {};
-  for (const g of settings.groups) groupNames[g.id] = g.name;
+  const groupNamesEn = {};
+  const groups = settings.groups.map((g) => ({
+    ...g, name_en: g.name_en || qcGroupEnName(g.name),
+  }));
+  for (const g of groups) {
+    groupNames[g.id] = g.name;
+    groupNamesEn[g.id] = g.name_en;
+  }
   return {
-    groups: settings.groups,
+    groups,
     group_names: groupNames,
+    group_names_en: groupNamesEn,
     sort_id_note: QC_SORT_ID_NOTE,
   };
 }
 const QC_CN_NUMERALS = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
   '六': 6, '七': 7, '八': 8, '九': 9, '十': 10 };
+function qcCnNumber(t) {
+  t = String(t || '').trim();
+  if (!t) return null;
+  if (t === '十') return 10;
+  const m = /^([一二三四五六七八九])?十([一二三四五六七八九])?$/.exec(t);
+  if (m) return (m[1] ? QC_CN_NUMERALS[m[1]] : 1) * 10 +
+    (m[2] ? QC_CN_NUMERALS[m[2]] : 0);
+  return QC_CN_NUMERALS[t] || null;
+}
+const QC_GROUP_WORDS = {
+  '夜班': 'Night Shift', '白班': 'Day Shift', '早班': 'Morning Shift',
+  '中班': 'Afternoon Shift', '晚班': 'Evening Shift',
+  '裁剪': 'Cutting', '裁床': 'Cutting', '缝制': 'Sewing',
+  '车缝': 'Sewing', '整烫': 'Ironing', '包装': 'Packing',
+  '质检': 'QC', '尾查': 'Final Inspection',
+  '中查': 'Inline Inspection', '验货': 'Inspection',
+  '仓库': 'Warehouse', '辅料': 'Accessories', '面料': 'Fabric',
+  '校服': 'Uniform', '西装': 'Suit', '新人': 'New Staff',
+  '培训': 'Training', '临时': 'Temporary', '甲': 'A', '乙': 'B',
+  '丙': 'C', '丁': 'D',
+};
+// Auto English group name, Group 1 style （一组=Group 1, 十一组=Group 11,
+// 夜班组=Night Shift Group). Unknown Chinese returns '' here and is
+// AI-translated on settings save (qcFillGroupNamesEn).
+function qcGroupEnName(name) {
+  const n = String(name || '').trim();
+  if (!n) return '';
+  let m = /^第?([一二三四五六七八九十]+)(?:小)?组\s*([A-Za-z])?$/.exec(n);
+  if (m && qcCnNumber(m[1])) {
+    return `Group ${qcCnNumber(m[1])}${m[2] ? m[2].toUpperCase() : ''}`;
+  }
+  m = /^(?:group\s*)?第?(\d{1,3})\s*(?:小)?组?\s*([A-Za-z])?$/i.exec(n);
+  if (m && (/组/.test(n) || /^group/i.test(n) || /^\d+$/.test(n))) {
+    return `Group ${Number(m[1])}${m[2] ? m[2].toUpperCase() : ''}`;
+  }
+  m = /^([A-Za-z])\s*组$/.exec(n);
+  if (m) return `Group ${m[1].toUpperCase()}`;
+  m = /^(.+?)(?:小)?组$/.exec(n);
+  if (m && QC_GROUP_WORDS[m[1]]) return `${QC_GROUP_WORDS[m[1]]} Group`;
+  if (QC_GROUP_WORDS[n]) return QC_GROUP_WORDS[n];
+  m = /^第?([一二三四五六七八九十]+)组(.+)$/.exec(n);
+  if (m && qcCnNumber(m[1]) && QC_GROUP_WORDS[m[2]]) {
+    return `Group ${qcCnNumber(m[1])} ${QC_GROUP_WORDS[m[2]]}`;
+  }
+  m = /^(.+?)第?([一二三四五六七八九十]+)组$/.exec(n);
+  if (m && QC_GROUP_WORDS[m[1]] && qcCnNumber(m[2])) {
+    return `${QC_GROUP_WORDS[m[1]]} Group ${qcCnNumber(m[2])}`;
+  }
+  return /[\u4e00-\u9fff]/.test(n) ? '' : n;
+}
+async function qcFillGroupNamesEn(env, groups) {
+  for (const g of groups) {
+    if (g.name_en && !/[\u4e00-\u9fff]/.test(g.name_en)) continue;
+    g.name_en = qcGroupEnName(g.name);
+    if (g.name_en || !env.AI || typeof env.AI.run !== 'function') continue;
+    try {
+      const out = await env.AI.run(AI_MODEL, { messages: [
+        { role: 'system', content: 'Translate this short Chinese garment-factory QC group name to simple English, like Group 1 or Night Shift Group. Reply ONLY the English name, no quotes, no explanation.' },
+        { role: 'user', content: g.name },
+      ] });
+      const en = String((out && (out.response || out.result)) || '')
+        .trim().replace(/^["']|["']$/g, '').slice(0, 60);
+      if (en && !/[\u4e00-\u9fff]/.test(en)) g.name_en = en;
+    } catch { /* keep empty; Chinese name still works */ }
+  }
+  return groups;
+}
 // Resolve the registration group: an explicit group (id or name,
 // with 1组 / Group 1 / 1 accepted as aliases of 一组） wins; when no
 // group is sent, the QC's configured group fills it in. Group is
@@ -11836,15 +11916,10 @@ function qcResolveGroup(settings, groupInput, qcNameInput) {
         g.id.toLowerCase() === raw.toLowerCase() ||
         g.name.toLowerCase() === raw.toLowerCase()) || null;
     if (!group) {
-      const m = /^(?:group\s*)?(\d{1,2})\s*组?$/i.exec(raw) ||
-        /^([一二三四五六七八九十])组$/.exec(raw);
-      const n = m ? (QC_CN_NUMERALS[m[1]] || Number(m[1])) : null;
-      if (n) {
-        const cn = Object.keys(QC_CN_NUMERALS)
-          .find((k) => QC_CN_NUMERALS[k] === n);
-        const aliases = [`${n}组`, `Group ${n}`, cn ? `${cn}组` : ''];
+      const en = qcGroupEnName(raw);
+      if (en) {
         group = settings.groups.find((g) =>
-          aliases.includes(g.name) || aliases.includes(g.id)) || null;
+          (g.name_en || qcGroupEnName(g.name)) === en) || null;
       }
     }
     if (!group) {
@@ -11864,7 +11939,9 @@ function qcResolveGroup(settings, groupInput, qcNameInput) {
     throw new HttpError(400, 'group_required',
       'group is required 请选择组别');
   }
-  return { group_id: group.id, group_name: group.name, qc_name: qcName };
+  return { group_id: group.id, group_name: group.name,
+    group_name_en: group.name_en || qcGroupEnName(group.name),
+    qc_name: qcName };
 }
 function qcBundleOut(r) {
   const firstCount = Number(r.first_count) || 0;
@@ -11986,7 +12063,11 @@ async function qcSummary(db, date) {
     if (n && !names.includes(n)) names.push(n);
   }
   const idByName = {};
-  for (const g of settings.groups) idByName[g.name] = g.id;
+  const enByName = {};
+  for (const g of settings.groups) {
+    idByName[g.name] = g.id;
+    enByName[g.name] = g.name_en || qcGroupEnName(g.name);
+  }
   // total_bundles is the DISTINCT bundle count (goods_id +
   // bundling) in the cutpart table, never the cutpart row count
   // (one bundle has several part rows). imported_bundles keeps
@@ -12021,6 +12102,7 @@ async function qcSummary(db, date) {
       group_no: idByName[name] || name,
       group_id: idByName[name] || name,
       group_name: name,
+      group_name_en: enByName[name] || qcGroupEnName(name) || name,
       today: qcStat(todayByGroup[name], null),
       month: qcStat(monthByGroup[name], null),
     })),
@@ -12260,6 +12342,7 @@ async function qcTvSummary(db, date = attToday()) {
       group_no: g.group_no,
       group_id: g.group_id,
       group_name: g.group_name,
+      group_name_en: g.group_name_en || qcGroupEnName(g.group_name),
       pass_rate: g.today.pass_rate,
       pass_rate_display: g.today.pass_rate === null ? '--'
         : `${Math.round(g.today.pass_rate * 1000) / 10}%`,
@@ -12940,7 +13023,15 @@ async function handleQcExport(req, env, user) {
   });
   const settings = await readQcSettings(env.DB);
   const idByName = {};
-  for (const g of settings.groups) idByName[g.name] = g.id;
+  const enByName = {};
+  for (const g of settings.groups) {
+    idByName[g.name] = g.id;
+    enByName[g.name] = g.name_en || qcGroupEnName(g.name);
+  }
+  for (const r of records) {
+    r.group_name_en = enByName[r.group_name] ||
+      qcGroupEnName(r.group_name) || r.group_name;
+  }
   const groupNames = [...settings.groups.map((g) => g.name),
     ...[...byGroup.keys()].filter((n) =>
       !settings.groups.some((g) => g.name === n))];
@@ -12952,6 +13043,7 @@ async function handleQcExport(req, env, user) {
       group_no: idByName[name] || name,
       group_id: idByName[name] || name,
       group_name: name,
+      group_name_en: enByName[name] || qcGroupEnName(name) || name,
       ...withRate(byGroup.get(name) || { checked_qty: 0, defect_qty: 0,
         qualified_qty: 0, registered_bundles: 0, recheck_count: 0,
         record_count: 0 }),
@@ -12987,6 +13079,7 @@ async function handleQcPostSettings(req, env, user) {
       'groups must be 1-50 groups with unique names; each QC may ' +
       'belong to one group only 组别名单不对（组名不能重复，一个QC只能属于一个组）');
   }
+  await qcFillGroupNamesEn(env, groups);
   const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
