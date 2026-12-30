@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.30.7';
+const ZPTB_VERSION = '2026.12.30.8';
 
 // ---------- small helpers ----------
 
@@ -1807,10 +1807,11 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.30.7',
+    version: 'hub-2026.12.30.8',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'QC bundles left fixed (2026.12.30.8): Bundles Left now counts distinct bundles (style ID + bundle no.), not cutpart rows. A bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is no longer counted as left. The Quality Check page also shows Completed Bundles as completed / total. Please refresh once and check version 2026.12.30.8.',zh:'质检未登记扎数修正（2026.12.30.8）：未登记扎数现在按扎去重（款式ID+扎号），不再按裁片行数算。工序全部结束、或已有质检登记的扎，算已完成/已检查，不再算未登记。质检页也新增已完成扎数，显示已完成/总扎数。请刷新一次确认版本2026.12.30.8。'},
       {en:'QC group English auto (2026.12.30.7): in Quality Check Settings, type a Chinese group name and the English shows automatically — Group 1, Group 9, Group 11, Night Shift Group. Other Chinese group names are translated to English automatically when saved, and registration, group pass rates, records and export all show English first with Chinese underneath. Please refresh once and check version 2026.12.30.7.',zh:'质检组名英文自动翻译（2026.12.30.7）：质检设置里输入中文组名，英文自动显示——Group 1、Group 9、Group 11、Night Shift Group。其他中文组名保存时自动翻译成英文，登记、各组合格率、记录和导出都英文在前、中文在下。请刷新一次确认版本2026.12.30.7。'},
       {en:'AI assistant dark-mode fix (2026.12.30.6): AI replies, quick questions and the input box now use dark backgrounds with light text in dark mode, and dark text on light backgrounds in light mode, on every Workbench page. Please refresh once and check version 2026.12.30.6.',zh:'AI助手深色模式修复（2026.12.30.6）：深色模式下AI回复、快捷问题和输入框改成深底浅字，浅色模式深字浅底，工作台每个页面都已检查。请刷新一次确认版本2026.12.30.6。'},
       {en:'App notifications (2026.12.30.5): in the Workbench desktop App, notifications pop up natively — the web-push enable button is hidden there and no longer fails with a push-service error. Web push stays for real browsers; if a browser cannot reach the push service, the page now says so plainly and notices still appear live under the bell. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：工作台电脑App里通知直接原生弹窗，网页推送开启按钮在App里隐藏，不再报推送服务错误。浏览器网页推送保留；浏览器连不上推送服务时页面会说清楚，通知照样在铃铛里实时出现。请刷新一次确认版本2026.12.30.5。'},
@@ -11699,9 +11700,13 @@ async function handleAttTodaySummaryPublic(req, env) {
 // Pass rate counts FIRST records only: qualified / checked, where
 // checked = total_qty and qualified = total_qty - defect_qty.
 // No first records in the period -> pass_rate null (never faked).
-// Unregistered bundles = imported bundles - bundles with a first
-// record (all imported, ever; bundles carry no group, so this is a
-// factory-level number only — per-group unregistered is null).
+// Unregistered bundles （未登记扎数） = distinct bundles (goods_id +
+// bundling) that are NOT completed: a bundle counts as completed /
+// checked when every imported process record has ended OR it has a
+// QC registration (owner rule 2026-12-30; same union as the TV
+// Completion numerator, deduped by bundle — never cutpart rows).
+// Completed orders therefore never count as unregistered. Bundles
+// carry no group, so this is factory-level only (per-group null).
 // "Today" is the factory-local date (Africa/Lusaka, as attendance).
 
 const QC_SETTINGS_KEY = 'qc_settings';
@@ -12013,7 +12018,7 @@ const QC_FIRST_AGG =
    COALESCE(SUM(total_qty), 0) AS checked_qty,
    COALESCE(SUM(defect_qty), 0) AS defect_qty,
    COALESCE(SUM(qualified_qty), 0) AS qualified_qty`;
-async function qcSummary(db, date) {
+async function qcSummary(db, date, completion = null) {
   const month = date.slice(0, 7);
   const settings = await readQcSettings(db);
   const totals = await db.prepare(
@@ -12024,15 +12029,17 @@ async function qcSummary(db, date) {
           WHERE goods_id IS NOT NULL AND bundling IS NOT NULL
           GROUP BY goods_id, bundling)) AS total_bundles`,
   ).first();
-  // Unregistered = all imported cutpart rows - rows ever registered
-  // (first). Same figure for today and month; bundles have no
-  // group, so per-group unregistered stays null. This is the QC
-  // registration count only -- it is NOT the TV Completion rate
-  // (see qcCompletion; Completion is TV-only and never appears in
-  // this workbench summary).
+  // Unregistered = distinct bundles not yet completed (see header):
+  // total distinct bundles minus completed (all processes ended OR
+  // QC-registered, deduped). Same figure for today and month;
+  // bundles have no group, so per-group unregistered stays null.
+  // The workbench QC page shows the completed count (x / total);
+  // the Completion RATE stays TV-only and is not in this summary.
+  const completionData = completion || await qcCompletion(db);
   const importedRows = Number(totals.imported) || 0;
+  const completedBundles = Number(completionData.completed_bundles) || 0;
   const unregistered = Math.max(0,
-    importedRows - (Number(totals.registered_ever) || 0));
+    Number(completionData.remaining_bundles) || 0);
   const factoryToday = await db.prepare(
     `SELECT ${QC_FIRST_AGG} FROM qc_records
       WHERE check_type = 'first' AND record_date = ?`,
@@ -12071,18 +12078,21 @@ async function qcSummary(db, date) {
   // total_bundles is the DISTINCT bundle count (goods_id +
   // bundling) in the cutpart table, never the cutpart row count
   // (one bundle has several part rows). imported_bundles keeps
-  // the row count for the registration / unregistered figures.
+  // the raw cutpart row count for import/sample reporting only;
+  // unregistered/completed are distinct-bundle figures.
   const totalBundles = Number(totals.total_bundles) || 0;
   const registeredEver = Math.min(importedRows,
     Number(totals.registered_ever) || 0);
   const factoryTodayStat = {
     ...qcStat(factoryToday, unregistered),
+    completed_bundles: completedBundles,
     total_bundles: totalBundles,
     imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
   };
   const factoryMonthStat = {
     ...qcStat(factoryMonth, unregistered),
+    completed_bundles: completedBundles,
     total_bundles: totalBundles,
     imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
@@ -12093,6 +12103,7 @@ async function qcSummary(db, date) {
     total_bundles: totalBundles,
     imported_bundles: importedRows,
     registered_ever_bundles: registeredEver,
+    completed_bundles: completedBundles,
     unregistered_bundles: unregistered,
     factory: {
       today: factoryTodayStat,
@@ -12108,9 +12119,10 @@ async function qcSummary(db, date) {
     })),
   };
 }
-// TV Completion 完成率 (owner-confirmed 2026-12-29, TV ONLY -- the
-// workbench QC pages never show it, so qcSummary above carries no
-// completion fields). A bundle （扎） is goods_id + bundling.
+// Completion （完成） definition (owner-confirmed 2026-12-29/30):
+// the Completion RATE is TV-only; the workbench QC page shows the
+// completed bundle count (completed / total) and Bundles Left uses
+// the same completed union. A bundle （扎） is goods_id + bundling.
 //   total_bundles     = distinct bundles in the cutpart table
 //                       (qc_bundles), NOT cutpart rows.
 //   process_completed = bundles with at least one imported process
@@ -12269,12 +12281,13 @@ async function qcCompletion(db) {
 // first registration today (never sample figures), plus the
 // TV-only Completion block above.
 async function qcTvSummary(db, date = attToday()) {
-  const summary = await qcSummary(db, date);
+  const completionFirst = await qcCompletion(db);
+  const summary = await qcSummary(db, date, completionFirst);
   const today = summary.factory.today;
   const maxUpdated = await db.prepare(
     'SELECT MAX(updated_at) AS m FROM qc_records',
   ).first().catch(() => null);
-  const completion = await qcCompletion(db);
+  const completion = completionFirst;
   const updatedCandidates = [
     (maxUpdated && maxUpdated.m) || null,
     completion.processes_updated_at,
@@ -12300,13 +12313,13 @@ async function qcTvSummary(db, date = attToday()) {
     sample_bundles: completion.sample_bundles,
     sample_note_en: completion.note_en,
     sample_note_zh: completion.note_zh,
-    unregistered_note_en: summary.imported_bundles === 0
+    unregistered_note_en: summary.total_bundles === 0
       ? 'No bundles imported yet'
-      : `${summary.unregistered_bundles} cutpart rows not ` +
-        'QC-registered yet',
-    unregistered_note_zh: summary.imported_bundles === 0
+      : `${summary.unregistered_bundles} bundles not completed ` +
+        '/ QC-registered yet',
+    unregistered_note_zh: summary.total_bundles === 0
       ? '还没有导入扎数'
-      : `未登记 ${summary.unregistered_bundles} 行裁片`,
+      : `未完成/未登记 ${summary.unregistered_bundles} 扎`,
     factory_pass_rate: today.pass_rate,
     factory_pass_rate_display: today.pass_rate === null ? '--'
       : `${Math.round(today.pass_rate * 1000) / 10}%`,
@@ -13657,7 +13670,7 @@ WAREHOUSE 仓储系统 (rebuilt 2026.12.28.1, current 2026.12.28.13): normal hom
 PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air freight, shipping date, ETA, container no.), choose who can see each PO when syncing, one-click upload. Synced POs appear automatically in the warehouse check page. Export to Excel offline if needed.
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. If today has NO late/leave/absent/early at all, the clerk taps No Exceptions Today 确认今日无异常 under the four numbers (save on phone, then Upload): it records who confirmed and when, the top and the factory TV show 已确认 confirmed, and it cannot be tapped when exception records already exist today (registering an exception later cancels the confirmation). Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
-QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only) and unregistered bundles; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
+QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only), Completed Bundles (completed / total distinct bundles) and Bundles Left. Bundles Left counts distinct bundles (style ID + bundle no.), never cutpart rows: a bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is not counted as left, so finished orders never inflate it; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers, Follow-up Calls & NPS, Attendance and Quality Check; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
