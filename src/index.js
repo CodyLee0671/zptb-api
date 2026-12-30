@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.30.2';
+const ZPTB_VERSION = '2026.12.30.3';
 
 // ---------- small helpers ----------
 
@@ -1807,11 +1807,12 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.30.2',
+    version: 'hub-2026.12.30.3',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Notification Center (2026.12.30.2): Workbench home now has Notification Center for boss / Clerk A / admins and anyone given the switches in Settings. Factory Broadcast: search employee number or name, pick many people or a group (all team leaders / all QC), pick a template or type Chinese and confirm the English translation before sending; the FSA full-screen TV shows it full screen for 1 minute and speaks it. Notify Clerks sends to clerk desktop board and phone push with read status. Please refresh and check version 2026.12.30.2.',zh:'通知中心上线（2026.12.30.2）：工作台首页新增通知中心，老板/文员A/管理员和设置里开权限的人可用。工厂广播搜工号名字多选或选组别（全部组长/全部QC），选模板或输入中文确认英文翻译后发送，FSA全屏电视全屏显示1分钟并播报。通知文员发到文员电脑看板和手机弹窗，可看已读。请刷新确认版本2026.12.30.2。'},
+      {en:'Realtime notifications (2026.12.30.3): notices now appear by themselves within about 5 seconds — bell badge and popup on every page, Notification Center read counts, desktop boards, and phone push. No refresh needed. FSA TV broadcast checks every 2 seconds. Please refresh once and check version 2026.12.30.3.',zh:'通知实时出现（2026.12.30.3）：通知约5秒内自己出现——每个页面铃铛数字和弹窗、通知中心已读数、电脑看板、手机推送，不用刷新。FSA电视广播每2秒检查。请刷新一次确认版本2026.12.30.3。'},
+            {en:'Notification Center (2026.12.30.2): Workbench home now has Notification Center for boss / Clerk A / admins and anyone given the switches in Settings. Factory Broadcast: search employee number or name, pick many people or a group (all team leaders / all QC), pick a template or type Chinese and confirm the English translation before sending; the FSA full-screen TV shows it full screen for 1 minute and speaks it. Notify Clerks sends to clerk desktop board and phone push with read status. Please refresh and check version 2026.12.30.2.',zh:'通知中心上线（2026.12.30.2）：工作台首页新增通知中心，老板/文员A/管理员和设置里开权限的人可用。工厂广播搜工号名字多选或选组别（全部组长/全部QC），选模板或输入中文确认英文翻译后发送，FSA全屏电视全屏显示1分钟并播报。通知文员发到文员电脑看板和手机弹窗，可看已读。请刷新确认版本2026.12.30.2。'},
       {
         en: 'Attendance no-exceptions button (2026.12.29.3): if today has no late, leave, absent or early departures at all, tap No Exceptions Today under the four numbers in Attendance, then Upload. It records who confirmed and when, and the Attendance top and the factory TV show it as confirmed. If exception records already exist today the button cannot be used. Please refresh once and check the version is 2026.12.29.3.',
         zh: '考勤今日无异常按钮（2026.12.29.3）：今天没有迟到、请假、旷工、早退时，在考勤四个数字下面点「确认今日无异常」，再点一键上传。系统会记录确认人和时间，考勤顶部和工厂电视都会显示已确认。今日已有异常记录时不能点。请刷新一次，确认版本是 2026.12.29.3。',
