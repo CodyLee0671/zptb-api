@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.31.6';
+const ZPTB_VERSION = '2026.12.31.7';
 
 // ---------- small helpers ----------
 
@@ -1807,11 +1807,11 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.31.6',
+    version: 'hub-2026.12.31.7',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Top bar fixed. Refresh once: 2026.12.31.6.',zh:'顶栏已修。刷新一次：2026.12.31.6。'},
+      {en:'Desktop polished. Refresh once: 2026.12.31.7.',zh:'电脑版精修。刷新一次：2026.12.31.7。'},
       {en:'Version check fix (2026.12.31.2): the version check no longer reports an update when you are already on the latest version — it now only prompts when a genuinely higher version is found, so an old cached copy will not trigger repeated update prompts. Please refresh once and check version 2026.12.31.2.',zh:'版本检查误报已修（2026.12.31.2）：已是最新版时不再误报有新版——现在只有真正更高的版本才提示更新，旧缓存不会再反复跳更新。请刷新一次确认版本2026.12.31.2。'},
       {en:'Notification timing (2026.12.31.1): to save the free database quota, notices now check on a Zambia-time schedule — 07:30-20:00 clerk notices / bell every 30 seconds and factory broadcast every 60 seconds; 20:00-07:30 every 30 minutes. Opening or returning to a page still checks straight away. Please refresh once and check version 2026.12.31.1.',zh:'通知定时检查（2026.12.31.1）：为了省免费数据库额度，通知改按赞比亚时间定时检查——07:30-20:00 通知文员/铃铛每30秒查一次、工厂广播每60秒查一次；20:00-次日07:30 每30分钟查一次。打开页面或切回页面仍会马上查一次。请刷新一次确认版本2026.12.31.1。'},
       {en:'QC bundles left fixed (2026.12.30.8): Bundles Left now counts distinct bundles (style ID + bundle no.), not cutpart rows. A bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is no longer counted as left. The Quality Check page also shows Completed Bundles as completed / total. Please refresh once and check version 2026.12.30.8.',zh:'质检未登记扎数修正（2026.12.30.8）：未登记扎数现在按扎去重（款式ID+扎号），不再按裁片行数算。工序全部结束、或已有质检登记的扎，算已完成/已检查，不再算未登记。质检页也新增已完成扎数，显示已完成/总扎数。请刷新一次确认版本2026.12.30.8。'},
