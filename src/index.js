@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.31.14';
+const ZPTB_VERSION = '2026.12.31.15';
 
 // ---------- small helpers ----------
 
@@ -1807,19 +1807,19 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.31.14',
+    version: 'hub-2026.12.31.15',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Desktop full width. Refresh once: 2026.12.31.14.',zh:'电脑版铺满。刷新一次：2026.12.31.14。'},
+      {en:'New desktop menu. Refresh once: 2026.12.31.15.',zh:'电脑版新菜单。刷新一次：2026.12.31.15。'},
     ],
   },
   learn: {
-    version: 'learn-2026.12.31.14',
+    version: 'learn-2026.12.31.15',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Refresh once: 2026.12.31.14.',zh:'刷新一次：2026.12.31.14。'},
+      {en:'Refresh once: 2026.12.31.15.',zh:'刷新一次：2026.12.31.15。'},
     ],
   },
 };
