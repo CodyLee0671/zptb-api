@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.31.7';
+const ZPTB_VERSION = '2026.12.31.8';
 
 // ---------- small helpers ----------
 
@@ -1807,131 +1807,19 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.31.7',
+    version: 'hub-2026.12.31.8',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Desktop polished. Refresh once: 2026.12.31.7.',zh:'电脑版精修。刷新一次：2026.12.31.7。'},
-      {en:'Version check fix (2026.12.31.2): the version check no longer reports an update when you are already on the latest version — it now only prompts when a genuinely higher version is found, so an old cached copy will not trigger repeated update prompts. Please refresh once and check version 2026.12.31.2.',zh:'版本检查误报已修（2026.12.31.2）：已是最新版时不再误报有新版——现在只有真正更高的版本才提示更新，旧缓存不会再反复跳更新。请刷新一次确认版本2026.12.31.2。'},
-      {en:'Notification timing (2026.12.31.1): to save the free database quota, notices now check on a Zambia-time schedule — 07:30-20:00 clerk notices / bell every 30 seconds and factory broadcast every 60 seconds; 20:00-07:30 every 30 minutes. Opening or returning to a page still checks straight away. Please refresh once and check version 2026.12.31.1.',zh:'通知定时检查（2026.12.31.1）：为了省免费数据库额度，通知改按赞比亚时间定时检查——07:30-20:00 通知文员/铃铛每30秒查一次、工厂广播每60秒查一次；20:00-次日07:30 每30分钟查一次。打开页面或切回页面仍会马上查一次。请刷新一次确认版本2026.12.31.1。'},
-      {en:'QC bundles left fixed (2026.12.30.8): Bundles Left now counts distinct bundles (style ID + bundle no.), not cutpart rows. A bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is no longer counted as left. The Quality Check page also shows Completed Bundles as completed / total. Please refresh once and check version 2026.12.30.8.',zh:'质检未登记扎数修正（2026.12.30.8）：未登记扎数现在按扎去重（款式ID+扎号），不再按裁片行数算。工序全部结束、或已有质检登记的扎，算已完成/已检查，不再算未登记。质检页也新增已完成扎数，显示已完成/总扎数。请刷新一次确认版本2026.12.30.8。'},
-      {en:'QC group English auto (2026.12.30.7): in Quality Check Settings, type a Chinese group name and the English shows automatically — Group 1, Group 9, Group 11, Night Shift Group. Other Chinese group names are translated to English automatically when saved, and registration, group pass rates, records and export all show English first with Chinese underneath. Please refresh once and check version 2026.12.30.7.',zh:'质检组名英文自动翻译（2026.12.30.7）：质检设置里输入中文组名，英文自动显示——Group 1、Group 9、Group 11、Night Shift Group。其他中文组名保存时自动翻译成英文，登记、各组合格率、记录和导出都英文在前、中文在下。请刷新一次确认版本2026.12.30.7。'},
-      {en:'AI assistant dark-mode fix (2026.12.30.6): AI replies, quick questions and the input box now use dark backgrounds with light text in dark mode, and dark text on light backgrounds in light mode, on every Workbench page. Please refresh once and check version 2026.12.30.6.',zh:'AI助手深色模式修复（2026.12.30.6）：深色模式下AI回复、快捷问题和输入框改成深底浅字，浅色模式深字浅底，工作台每个页面都已检查。请刷新一次确认版本2026.12.30.6。'},
-      {en:'App notifications (2026.12.30.5): in the Workbench desktop App, notifications pop up natively — the web-push enable button is hidden there and no longer fails with a push-service error. Web push stays for real browsers; if a browser cannot reach the push service, the page now says so plainly and notices still appear live under the bell. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：工作台电脑App里通知直接原生弹窗，网页推送开启按钮在App里隐藏，不再报推送服务错误。浏览器网页推送保留；浏览器连不上推送服务时页面会说清楚，通知照样在铃铛里实时出现。请刷新一次确认版本2026.12.30.5。'},
-      {en:'Push enable fix (2026.12.30.4): turning on notifications no longer fails when browser permission is already allowed but an old subscription is left on the device — the old subscription is now reused or replaced automatically, and failures show the real reason instead of blaming permission. Please refresh once, check version 2026.12.30.4, then tap Enable on This Device again.',zh:'推送开启修复（2026.12.30.4）：浏览器通知权限已允许、但设备上留有旧订阅时，开启本机推送不再失败——旧订阅会自动复用或更换，失败时也会显示真实原因，不再误报权限问题。请刷新一次确认版本2026.12.30.4，再点一次开启本机推送。'},
-      {en:'Realtime notifications (2026.12.30.3): notices now appear by themselves within about 5 seconds — bell badge and popup on every page, Notification Center read counts, desktop boards, and phone push. No refresh needed. FSA TV broadcast checks every 2 seconds. Please refresh once and check version 2026.12.30.3.',zh:'通知实时出现（2026.12.30.3）：通知约5秒内自己出现——每个页面铃铛数字和弹窗、通知中心已读数、电脑看板、手机推送，不用刷新。FSA电视广播每2秒检查。请刷新一次确认版本2026.12.30.3。'},
-            {en:'Notification Center (2026.12.30.2): Workbench home now has Notification Center for boss / Clerk A / admins and anyone given the switches in Settings. Factory Broadcast: search employee number or name, pick many people or a group (all team leaders / all QC), pick a template or type Chinese and confirm the English translation before sending; the FSA full-screen TV shows it full screen for 1 minute and speaks it. Notify Clerks sends to clerk desktop board and phone push with read status. Please refresh and check version 2026.12.30.2.',zh:'通知中心上线（2026.12.30.2）：工作台首页新增通知中心，老板/文员A/管理员和设置里开权限的人可用。工厂广播搜工号名字多选或选组别（全部组长/全部QC），选模板或输入中文确认英文翻译后发送，FSA全屏电视全屏显示1分钟并播报。通知文员发到文员电脑看板和手机弹窗，可看已读。请刷新确认版本2026.12.30.2。'},
-      {
-        en: 'Attendance no-exceptions button (2026.12.29.3): if today has no late, leave, absent or early departures at all, tap No Exceptions Today under the four numbers in Attendance, then Upload. It records who confirmed and when, and the Attendance top and the factory TV show it as confirmed. If exception records already exist today the button cannot be used. Please refresh once and check the version is 2026.12.29.3.',
-        zh: '考勤今日无异常按钮（2026.12.29.3）：今天没有迟到、请假、旷工、早退时，在考勤四个数字下面点「确认今日无异常」，再点一键上传。系统会记录确认人和时间，考勤顶部和工厂电视都会显示已确认。今日已有异常记录时不能点。请刷新一次，确认版本是 2026.12.29.3。',
-      },
-      {
-        en: 'Procurement layout fix (2026.12.29.2): the yellow save-on-device notice on the Procurement home now wraps only the notice text. The New / Import Purchase Order cards and the purchase order list below are back on the normal page background. Other integrated modules were checked for the same issue. Please refresh once and check the version is 2026.12.29.2.',
-        zh: '采购页排版修复（2026.12.29.2）：采购首页黄色「先存本机」提示框现在只包住提示文字，下面的新建/导入采购单卡片和采购单列表恢复正常页面底色。其他集成模块也检查了同类问题。请刷新一次，确认版本是 2026.12.29.2。',
-      },
-      {
-        en: 'Everything is now in the Workbench (2026.12.29.1): Place Order, Customers, Warehouse, Procurement, FSA and Suit now open inside the Workbench address, like Attendance and QC — tapping a card no longer jumps to a new website address. Data, permissions and save-on-device-then-upload work exactly as before, and the old site addresses still work. Important: if an old site on your phone still has data waiting to upload, open that old site once and tap Upload first, then use the Workbench. The PDA app and the Learning Website stay separate as before. Please refresh once and check the version is 2026.12.29.1.',
-        zh: '全部集成进工作台（2026.12.29.1）：订单下单、客户管理、仓储、采购、FSA 和西装定制现在都像考勤、质检一样在工作台网址里面打开，点卡片不再跳转新网址。数据、权限、先存本机再一键上传都和以前一样，旧网址也还能用。重要：如果手机上旧网站里还有没上传的数据，先打开旧网站点一次一键上传，再用工作台。巴枪 App 和学习网站还是单独的，和以前一样。请刷新一次，确认版本是 2026.12.29.1。',
-      },
-      {
-        en: 'QC live candidates (2026.12.28.21): in Quality Check > Type In, the Style ID / Bundle No. / Part Code boxes now show matching bundles as you type — for example typing 10 in Style ID lists every bundle whose style ID contains 10. Fill more boxes to narrow the list down to one bundle, then tap it. Please refresh once and check the version is 2026.12.28.21.',
-        zh: '质检边输边筛（2026.12.28.21）：质检登记 > 输入登记里，款式ID / 扎号 / 裁片代码三个框边输入边显示候选——比如款式ID输入10，就列出所有款式ID带10的扎。三个框填得越多，候选越少，缩小到一扎后点选即可。请刷新一次，确认版本是 2026.12.28.21。',
-      },
-      {
-        en: 'QC three-field entry (2026.12.28.20): in Quality Check > Type In, clerks can now type Style ID + Bundle No. + Part Code together (the three numbers on the QC paper form) and tap Find This Bundle to go straight to that one bundle. The old single search (any one of cut-part ID / style ID / style no. / bundle no. / part code) still works below it. Please refresh once and check the version is 2026.12.28.20.',
-        zh: '质检三字段输入（2026.12.28.20）：质检登记 > 输入登记里，文员现在可以把款式ID + 扎号 + 裁片代码三个一起输入（就是QC纸质表上填的三个），点「直接定位这一扎」直接带出这一扎。下面的旧单项搜索（裁片ID / 款式ID / 款号 / 扎号 / 裁片代码任意一个）照常可用。请刷新一次，确认版本是 2026.12.28.20。',
-      },
-      {
-        en: 'Attendance import speed fix (2026.12.28.19): importing a whole Deli attendance matrix (about ten thousand punches) no longer times out part-way. Machine exceptions and audit rows are now written in batches, so the import finishes and reports inserted / duplicate / unmatched counts. Re-importing the same file still never double-counts. Please refresh once and check the version is 2026.12.28.19.',
-        zh: '考勤导入速度修复（2026.12.28.19）：整表导入得力考勤矩阵（一万条左右打卡）不再中途超时。机器异常和审计记录改成批量写入，导入能完整跑完并显示新增、重复、未匹配数量。同一份文件重复导入仍不会重复计算。请刷新一次，确认版本是 2026.12.28.19。',
-      },
-      {
-        en: 'Data Import is live (2026.12.28.18): Workbench Settings now has Data Import for IT. Export the whole table from the old system and import the Excel file as-is — the system recognises goods, goods_cutparts, goods_processes, goods_cooperate, goods_size, goods_check_log and the Deli attendance matrix by itself, keeps only the useful fields (customer names, unit prices, hwinfo and worker cards are ignored and never stored), and merges incrementally without duplicates. The result shows the table type, rows, new, updated and skipped counts. Please import twice a day, before lunch and before finishing work; a reminder shows once before each. Importing needs the per-person Data Import switch (Settings -> Account Management): clerks default off, the programmer (IT) defaults on. Please refresh once and check the version is 2026.12.28.18.',
-        zh: '数据导入上线（2026.12.28.18）：工作台「设置」里新增 Data Import 数据导入，给 IT 用。从旧系统把整张表导出 Excel 直接导入即可——系统会自动识别 goods、goods_cutparts、goods_processes、goods_cooperate、goods_size、goods_check_log 和得力考勤矩阵，只取有用字段（客户名、单价、hwinfo、工人卡自动忽略、不会存进系统），增量合并、不重复。导入结果会显示表类型、行数、新增、更新、跳过。请每天中午下班前和晚上下班前各导入一次，每次之前会有一次提示。导入需要逐人开关「数据导入」（设置→账号管理）：文员默认关，程序员（IT）默认开。请刷新一次，确认版本是 2026.12.28.18。',
-      },
-      {
-        en: 'Factory overview TV now connects directly to ZPTB (2026.12.28.17): attendance, quality, orders, warehouse and FSA figures on the TV come from this ZPTB system only, not the old factory server. Quality shows Completion on the TV only (bundles where every process has an end time OR a QC defect registration exists (either one counts), divided by the total distinct bundles in the cutpart table; sample imports are marked as sample), the factory pass rate and each group pass rate. Where there is no data yet the TV shows -- instead of a made-up figure. Please refresh once and check the version is 2026.12.28.17.',
-        zh: '工厂总览电视直连 ZPTB（2026.12.28.17）：电视上的考勤、质检、订单、仓储和 FSA 数字只来自本 ZPTB 系统，不再用旧工厂服务器。电视质检显示 Completion 完成率（只在电视显示：所有工序都有结束时间、或已有质检登记不合格数（任一即算完成）的扎数 / 裁片表 distinct 总扎数；样本导入会标明样本口径）、全厂合格率和各组合格率。还没有数据的地方电视显示 --，不显示编造数字。请刷新一次，确认版本是 2026.12.28.17。',
-      },
-      {
-        en: 'QC group pass rates simplified (2026.12.28.16): on the QC home, Group 1-8 now show as simple two-column tiles with just the big percentage (e.g. Group 1 98%). Tap Today / This Month to switch. The factory pass rate stays at the top. Please refresh once and check the version is 2026.12.28.16.',
-        zh: '质检各组合格率简化（2026.12.28.16）：质检首页一组到八组改成两列小格，只显示大百分比（例如 Group 1 98%）。点「今日 / 本月」切换。全厂合格率保留在顶部。请刷新一次，确认版本是 2026.12.28.16。',
-      },
-      {
-        en: 'QC registration is live (2026.12.28.15): the Workbench home now has QC. Scan the fly-ticket QR code (or search by cutpart ID / style ID / style no. / bundle no. / part code), choose the group (Group 1-8 by default 一组-八组； picking a QC can fill the group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, and the system marks the first check and rechecks automatically. The QC home shows today\'s and this month\'s factory and per-group pass rates and how many bundles are not registered yet; Records lists registrations. Importing the cutpart table, QC settings (group names and which group each QC belongs to), monthly export and correcting/deleting records are for the boss, Clerk A and admins only. The factory overview TV quality module now shows the real pass rate. Please refresh once and check the version is 2026.12.28.15.',
-        zh: '质检登记上线（2026.12.28.15）：工作台首页新增「质检」。扫飞票二维码（或按裁片ID、款式ID、款号、扎号、裁片代码搜索），选择组别（默认一组到八组；选 QC 可以自动带出所属组），只填不合格数——每扎件数来自导入的裁片表，初检和复检系统自动判断。质检首页显示今日和本月全厂、各组合格率和未登记扎数，「质检记录」可以查登记。导入裁片表、质检设置（组名和 QC 所属组）、月导出、修改/删除记录只限老板、文员A和管理员。工厂总览电视的质量模块现在显示真实合格率。请刷新一次，确认版本是 2026.12.28.15。',
-      },
-      {
-        en: 'Attendance is live (2026.12.28.14): the Workbench home now has Attendance. Clerks use Register to enter today\'s late / leave / absent / early departures (leave may be entered in advance; normal attendance needs no person-by-person confirmation) and Records to view by date or month — past days are read-only for clerks, and submitted records are changed through Clerk A or the boss. Import Clock (Excel/CSV from the time clock), Monthly Export and Attendance Settings are for the boss, Clerk A and admins only. Default hours are 08:00-17:00 with 5 minutes grace and Sunday rest — management please confirm these in Attendance Settings. The factory overview TV now shows today\'s Present / Late / Leave / Absent (four numbers only, no names) and updates within about 30 seconds after a change is uploaded. Please refresh once and check the version is 2026.12.28.14.',
-        zh: '考勤上线（2026.12.28.14）：工作台首页新增「考勤」。文员用「考勤登记」登记今日迟到、请假、旷工、早退（请假可以提前登记，正常上班不用逐个确认），用「考勤记录」按日期或月份查看，往日记录文员只能看、不能改，提交后的修改找文员A或老板。「导入考勤机」（考勤机导出的 Excel/CSV）、月统计导出和考勤设置只限老板、文员A和管理员。默认作息 08:00-17:00、宽限 5 分钟、周日休息，请管理层在考勤设置里确认。工厂总览电视现在显示今日在岗、迟到、请假、旷工四个数字（不显示姓名），改动上传后约 30 秒内更新。请刷新一次，确认版本是 2026.12.28.14。',
-      },
-      {
-        en: 'Goods specs restored (2026.12.28.13): Warehouse Goods Catalog fabric add/edit again has composition, GSM (g/m²), width (cm), weave/fabric type, yarn count, density, warp, weft, shrinkage, lot requirement, supplier and remark, grouped in sections. Accessories have size/spec, material, unit (pcs/kg/g/m/box/pack/roll/custom), packaging, supplier and remark. Existing goods keep their old spec fields after saving. Key specs now show in the catalog list, goods lookup/detail, book codes, procurement item picker/add-goods form, and PDA stock-in/issue/return/domestic check. Please refresh once and check the version is 2026.12.28.13.',
-        zh: '货品规格恢复（2026.12.28.13）：仓储货品资料布料新增/修改恢复成分、克重 g/m²、幅宽 cm、织法/布种、纱支、密度、经向、纬向、缩水率、缸号要求、供应商和备注，分组显示不挤在一起。辅料可填规格尺寸、材质、单位 pcs/kg/g/m/盒/包/卷/自定义、包装、供应商和备注。已有货品旧规格保存后不丢。关键规格会显示在货品列表、仓库查询/详情、册子码、采购选货/新增货品、巴枪入库领料退料和国内查货。请刷新一次，确认版本是 2026.12.28.13。',
-      },
-      {
-        en: 'Final confirm buttons (2026.12.28.11): Stock In, Issue and Return now end with one clear summary page and a big Confirm Stock In / Confirm Issue / Confirm Return button. Nothing is saved to stock before you tap confirm. After confirming, the record is saved on this device and shows how many items are waiting to upload. Label printing happens after Confirm Stock In; reprinting never stocks in twice. Warehouse exception titles are now plain Chinese + English, with remaining quantity, this quantity and the scanned code shown for checking. Please refresh once and check the version is 2026.12.28.11.',
-        zh: '最后确认按钮（2026.12.28.11）：入库、领料、退料最后都有汇总页和大按钮「确认入库 / 确认领料 / 确认退料」。没点确认前不写库存、不生成正式记录；点了确认才存到本机，并显示待上传几条。确认入库后才打印标签，重打不会重复入库。仓储异常标题改成人话中英文，并写清还剩多少、这次多少、扫的卷码/货号，方便核对。请刷新一次，确认版本是 2026.12.28.11。',
-      },
-      {
-        en: 'Warehouse repeated-loading fix (2026.12.28.9): opening Warehouse on a computer no longer loops between sign-in redirects or stays on the loading screen when the network/API is slow. Sign-in exchange and API calls now time out instead of hanging, the warehouse home opens with local data while account refresh finishes in the background, and repeated redirect failures stop with a clear retry message. Do not clear browser data — pending uploads stay on the device. Please refresh once and check the version is 2026.12.28.9.',
-        zh: '仓储反复加载修复（2026.12.28.9）：电脑打开仓储不再在登录跳转之间反复加载，网络或接口慢时也不会一直停在加载页。登录换码和接口请求加了超时，不再无限等待；仓储主页会先用本机数据显示，账号信息在后台刷新；登录跳转反复失败会停下来并给出重试提示。不要清浏览器数据，本机待上传数据还在。请刷新一次，确认版本是 2026.12.28.9。',
-      },
-      {
-        en: 'TV big-screen control (2026.12.28.7): Workbench Settings now has TV Control for the factory overview TV. Only the boss, Clerk A and admins can use it: enter the 6-digit pairing code shown on the TV to pair and name it, then send refresh / restart / clear cache / check update / hide screen / show data, choose which modules show, set the announcement, thresholds and on/off schedule, or unpair. Commands queue while the TV is offline and run when it reconnects. TV data refreshes every 30 minutes; it still shows sample data until the real factory data is connected. Please refresh once and check the version is 2026.12.28.7.',
-        zh: '电视大屏控制（2026.12.28.7）：工作台「设置」里新增电视大屏控制，管工厂总览电视。只有老板、文员A和管理员能用：输入电视上显示的 6 位配对码配对并起名，之后可以发刷新、重启、清缓存、检查更新、隐藏画面、显示数据，选显示哪些模块，设置公告、阈值和开关机时间，也可以解除配对。电视离线时命令会排队，联网后自动执行。电视数据每半小时刷新一次；真实工厂数据接通前，电视上仍是样例数据。请刷新一次，确认版本是 2026.12.28.7。',
-      },
-      {
-        en: 'Full-system check & fixes (2026.12.28.6): the Pickup page no longer shows the duplicate “Pickup starts from the Workbench” card, the title is not cut off, and the AI star no longer covers buttons. Every site was checked page by page (phone 390/320, computer, dark/light): sync cards on top, buttons not cut off, long names wrap, dark-mode text readable. Fixed permission leaks (customer-only accounts can now upload; overdue balances only show factories you may view), warehouse actions now need the right personal card, disabled goods can be re-enabled, and the PDA home/printer layout matches the agreed design. Please refresh once and check the version is 2026.12.28.6. Your pending uploads on this device are untouched — upload them when ready.',
-        zh: '全系统检查修复（2026.12.28.6）：提货页不再有重复的「提货在工作台进入」大卡，标题不被裁切，AI 星星不再挡按钮。每个站逐页检查过（手机 390/320、电脑、深色/浅色）：同步卡在最上面、按钮不截断、长名字自动换行、深色文字清楚。修了权限问题（只有客户管理权限的账号也能上传；尾款逾期只显示你有权限看的工厂），仓储动作必须扫对个人卡，停用的货品可以恢复，巴枪主页和打印机页按定版排版。请刷新一次，确认版本是 2026.12.28.6。你手机上没上传的数据没有动，准备好再点上传。',
-      },
-      {
-        en: 'Goods name auto-translate (2026.12.28.5): in Warehouse > Goods Catalog > Add/Edit Goods, type the Chinese name and the English name fills in automatically after a short pause; type English and the Chinese name fills in. Anything you typed or edited yourself is never overwritten, and if translation fails you can still type it manually and save. The Workbench Pickup card now opens the Pickup screen directly (refresh stays on Pickup). Please refresh once and check the version is 2026.12.28.5.',
-        zh: '货品名自动翻译（2026.12.28.5）：仓储 > 货品资料 > 新增/修改货品里，输入中文名停顿一下，英文名会自动填；输入英文名，中文名也会自动填。自己手动填过或改过的内容不会被覆盖；翻译失败也可以手动填、照常保存。工作台「提货」卡现在直接进入提货界面，刷新也停在提货。请刷新一次，确认版本是 2026.12.28.5。',
-      },
-      {
-        en: 'Pickup moved to the Workbench (2026.12.28.4): the Workbench home now has a Pickup entry (camera scan the pickup code and each finished bag, then customer sign/photo; computer can type codes). Warehouse phone/computer home shows only Goods Catalog, Goods Lookup (search only), Stock Movements and Settings. Stock In, Issue, Count / Check, Today Records, Printer Settings, label reprint and lookup scanning show only inside the ZPTB PDA App. Labels now show long codes/names in full, book codes print from Goods Catalog with a photo box, and Warehouse Settings is a tidy menu. Please refresh once and check the version is 2026.12.28.4.',
-        zh: '提货移到工作台（2026.12.28.4）：工作台首页新增「提货」入口（摄像头扫提货单码、逐袋扫成品袋、客户签字拍照；电脑可手动输码）。仓储手机/电脑主页只剩货品资料、仓库货物查询（只搜索）、出入库记录和设置。入库、领料、盘点查货、今日记录、打印机设置、标签补打和查询扫码只在巴枪 App 里显示。标签长货号/品名完整显示，册子码在货品资料里打印并带图片方框，仓储设置改成分类菜单。请刷新一次，确认版本是 2026.12.28.4。',
-      },
-      {
-        en: 'Warehouse PDA fix (2026.12.28.3): personal-card scans upload correctly, the following clerk is required for issue/return, retryable upload failures stay on the PDA, count / substitution / non-order accessory flows were aligned, and finished-bag numbers are saved correctly so duplicate bag numbers on the same order are blocked. Please refresh Warehouse once and check the version is 2026.12.28.3.',
-        zh: '仓储巴枪修复（2026.12.28.3）：个人卡扫码能正确上传，领料/退料必须填跟随文员，可重试的上传失败会保留在巴枪上，盘点、换布、非订单辅料已对齐，成品袋袋号能正确保存，同一订单重复袋号会被拦住。请在仓储里刷新一次，确认版本是 2026.12.28.3。',
-      },
-      {
-        en: 'Warehouse has been rebuilt (2026.12.28.1). Fabric is now tracked roll by roll: every roll gets its own label with its metres and lot number, and is issued whole to an order; leftover fabric comes back by scanning the same roll label and entering the remaining metres. Accessories are counted by quantity with one shared bag label per item. Finished goods go into the warehouse bag by bag (sizes inside each bag), and the customer pickup sheet has a pickup code: scan each bag, then the customer signs. Issuing and returning fabric needs the cutting / factory head personal card plus the clerk following to check; clerks cannot issue fabric with their account alone. Domestic goods are checked line by line against the purchase order and can arrive and be stocked in batches. Please tap Refresh / Pull in Warehouse once, and do not use the old warehouse pages to change quantities any more.',
-        zh: '仓储系统已重做（2026.12.28.1）。布料按每一卷管理：每卷有自己的标签，写明米数和缸号，整卷领给订单；裁完剩下的布扫原卷标签、填剩余米数退回。辅料按数量管理，同一种辅料共用一个袋子标签。成品按每一袋入库（写清每袋各码多少件），客户提货单上有提货码：逐袋扫码后客户签字。领布、退布必须扫裁床/工厂负责人的个人卡，文员跟着核对；文员账号自己不能领布。国内货对着采购单逐行查货，可以分批到、分批入库。请在仓储里点一次「刷新拉取」，不要再用旧仓储页面改数量。',
-      },
-      {
-        en: 'On the PDA there is one device for the warehouse: scan your personal card once, then keep working on the same task (inbound, issue, return, pickup, count, domestic check) without scanning the card again; switch person or task in one tap. Work is saved on the device first and sent with Upload; if the server finds a conflict (for example the same roll was already issued) it will not overwrite — it records an exception for the approver to check. Personal cards are printed by Clerk A / boss / admin in card management; a reprint of a lost card needs a new card code from card management.',
-        zh: '巴枪全仓只有一台：扫一次个人卡，就可以一直做同一件事（入库、领料、退料、提货、盘点、国内查货），不用反复扫卡；换人或换任务点一下就行。操作先存巴枪本机，点上传才传服务器；服务器发现冲突（比如同一卷已被领走）不会覆盖，会记一条异常给审批人核对。个人卡由文员A/老板/管理员在卡片管理里打印；卡丢了要在卡片管理里换新码重新打印。',
-      },
-      {
-        en: 'Stock Query shows one summary row per fabric/accessory; tap a fabric to see every roll still in the warehouse with its code, metres and lot (issued rolls are not listed). Records & Approvals shows movements, count differences, bag voids and conflicts for approvers to handle; nobody can approve their own request. If a page still looks old, tap Refresh / Pull once in Warehouse and check the version in Settings.',
-        zh: '仓库货物查询每种布料/辅料只显示一条汇总，点开布料能看到还在仓库的每一卷（卷号、米数、缸号；已领走的不显示）。记录/审批里有出入库记录、盘点差异、成品袋作废和冲突异常，给审批人处理；自己提交的不能自己批。如果页面还是旧的，在仓储点一次「刷新拉取」，并在设置里看版本号。',
-      },
+      {en:'Desktop full width; AI panel on the right. Refresh once: 2026.12.31.8.',zh:'电脑版铺满；AI 在右边。刷新一次：2026.12.31.8。'},
     ],
   },
   learn: {
-    version: 'learn-2026.12.31.5',
+    version: 'learn-2026.12.31.8',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Loading fixed. Refresh once: 2026.12.31.5.',zh:'加载已修。刷新一次：2026.12.31.5。'},
-      {en:'Version check fix (2026.12.31.2): the version check in the account menu no longer reports an update when you are already on the latest version — it now only prompts when a genuinely higher version is found, so an old cached copy will not trigger repeated update prompts. Please refresh once and check version 2026.12.31.2.',zh:'版本检查误报已修（2026.12.31.2）：账号菜单里的版本检查在已是最新版时不再误报有新版——现在只有真正更高的版本才提示更新，旧缓存不会再反复跳更新。请刷新一次确认版本2026.12.31.2。'},
-      {en:'Notification timing (2026.12.31.1): to save the free database quota, the bell now checks every 30 seconds in Zambia daytime (07:30-20:00) and every 30 minutes at night (20:00-07:30). Opening or returning to the page still checks straight away. Please refresh once and check version 2026.12.31.1.',zh:'通知定时检查（2026.12.31.1）：为了省免费数据库额度，铃铛改按赞比亚时间检查——白天07:30-20:00每30秒一次，晚上20:00-次日07:30每30分钟一次。打开页面或切回页面仍会马上查一次。请刷新一次确认版本2026.12.31.1。'},
-      {en:'App notifications (2026.12.30.5): opened inside the Workbench desktop App, this site no longer offers web push — the App pops notifications natively. Web push stays for real browsers. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：在工作台电脑App里打开学习网站时，不再弹网页推送开启——App会原生弹窗。浏览器网页推送保留。请刷新一次确认版本2026.12.30.5。'},
-      {
-        en: 'Two new courses: Attendance and Quality Check. Attendance teaches clerks to register late, leave, absent and early departures (check AM/PM, leave can be entered in advance) and to view records read-only. Quality Check teaches scanning the bundle ticket QR code or typing any one number, picking the group, entering only the defect quantity, and checking records. Both courses are assigned to Clerk B with no deadline; finish the video, then pass the test with full marks to get the certificate.',
-        zh: '新增两门课：考勤和质检登记。考勤教文员登记迟到、请假、旷工、早退（看清 AM/PM，请假可提前登记），以及只读查看考勤记录。质检登记教扫飞票二维码或输入任意一个编号、选组别、只填不合格件数、查看质检记录。两门课已派给文员B，不设截止；看完视频后考试满分拿证书。',
-      },
-      {
-        en: 'Warehouse PDA fix (2026.12.28.3): scan the personal card, fill in the following clerk for issue/return, then tap Upload. Retryable failures stay on the PDA, and duplicate finished-bag numbers are blocked. The Warehouse course and certificates are unchanged.',
-        zh: '仓储巴枪修复（2026.12.28.3）：先扫个人卡，领料/退料填跟随文员，再点一键上传；可重试的失败会保留在巴枪上，成品袋重复袋号会被拦住。仓储课程和证书不变。',
-      },
-      {
-        en: 'The Warehouse course has been remade for the new warehouse system (2026.12.28.1): fabric roll by roll with its own label, one PDA with personal cards, label first then confirm, issuing whole rolls to an order, returning leftover fabric, pickup with signature, domestic check and counting, and offline upload. The quiz questions are updated too. If you already finished the Warehouse course, your certificate stays valid — you do not need to take it again unless your admin assigns it.',
-        zh: '仓储课程已按新版仓储系统（2026.12.28.1）重做：布卷逐卷贴自己的标签、一台巴枪扫个人卡、先贴标再确认、整卷领给订单、退余布、提货签字、国内查货与盘点、离线上传。考试题也已更新。已经学完仓储课的，证书继续有效，不用重学，除非管理员重新派课。',
-      },
+      {en:'Update popup shortened. Refresh once: 2026.12.31.8.',zh:'更新提示已简短。刷新一次：2026.12.31.8。'},
     ],
   },
 };
