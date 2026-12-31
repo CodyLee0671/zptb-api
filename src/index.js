@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '2026.12.30.8';
+const ZPTB_VERSION = '2026.12.31.1';
 
 // ---------- small helpers ----------
 
@@ -1807,10 +1807,11 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-2026.12.30.8',
+    version: 'hub-2026.12.31.1',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'Notification timing (2026.12.31.1): to save the free database quota, notices now check on a Zambia-time schedule — 07:30-20:00 clerk notices / bell every 30 seconds and factory broadcast every 60 seconds; 20:00-07:30 every 30 minutes. Opening or returning to a page still checks straight away. Please refresh once and check version 2026.12.31.1.',zh:'通知定时检查（2026.12.31.1）：为了省免费数据库额度，通知改按赞比亚时间定时检查——07:30-20:00 通知文员/铃铛每30秒查一次、工厂广播每60秒查一次；20:00-次日07:30 每30分钟查一次。打开页面或切回页面仍会马上查一次。请刷新一次确认版本2026.12.31.1。'},
       {en:'QC bundles left fixed (2026.12.30.8): Bundles Left now counts distinct bundles (style ID + bundle no.), not cutpart rows. A bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is no longer counted as left. The Quality Check page also shows Completed Bundles as completed / total. Please refresh once and check version 2026.12.30.8.',zh:'质检未登记扎数修正（2026.12.30.8）：未登记扎数现在按扎去重（款式ID+扎号），不再按裁片行数算。工序全部结束、或已有质检登记的扎，算已完成/已检查，不再算未登记。质检页也新增已完成扎数，显示已完成/总扎数。请刷新一次确认版本2026.12.30.8。'},
       {en:'QC group English auto (2026.12.30.7): in Quality Check Settings, type a Chinese group name and the English shows automatically — Group 1, Group 9, Group 11, Night Shift Group. Other Chinese group names are translated to English automatically when saved, and registration, group pass rates, records and export all show English first with Chinese underneath. Please refresh once and check version 2026.12.30.7.',zh:'质检组名英文自动翻译（2026.12.30.7）：质检设置里输入中文组名，英文自动显示——Group 1、Group 9、Group 11、Night Shift Group。其他中文组名保存时自动翻译成英文，登记、各组合格率、记录和导出都英文在前、中文在下。请刷新一次确认版本2026.12.30.7。'},
       {en:'AI assistant dark-mode fix (2026.12.30.6): AI replies, quick questions and the input box now use dark backgrounds with light text in dark mode, and dark text on light backgrounds in light mode, on every Workbench page. Please refresh once and check version 2026.12.30.6.',zh:'AI助手深色模式修复（2026.12.30.6）：深色模式下AI回复、快捷问题和输入框改成深底浅字，浅色模式深字浅底，工作台每个页面都已检查。请刷新一次确认版本2026.12.30.6。'},
@@ -1909,10 +1910,11 @@ const ANNOUNCEMENTS = {
     ],
   },
   learn: {
-    version: 'learn-2026.12.30.5',
+    version: 'learn-2026.12.31.1',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
+      {en:'Notification timing (2026.12.31.1): to save the free database quota, the bell now checks every 30 seconds in Zambia daytime (07:30-20:00) and every 30 minutes at night (20:00-07:30). Opening or returning to the page still checks straight away. Please refresh once and check version 2026.12.31.1.',zh:'通知定时检查（2026.12.31.1）：为了省免费数据库额度，铃铛改按赞比亚时间检查——白天07:30-20:00每30秒一次，晚上20:00-次日07:30每30分钟一次。打开页面或切回页面仍会马上查一次。请刷新一次确认版本2026.12.31.1。'},
       {en:'App notifications (2026.12.30.5): opened inside the Workbench desktop App, this site no longer offers web push — the App pops notifications natively. Web push stays for real browsers. Please refresh once and check version 2026.12.30.5.',zh:'App通知（2026.12.30.5）：在工作台电脑App里打开学习网站时，不再弹网页推送开启——App会原生弹窗。浏览器网页推送保留。请刷新一次确认版本2026.12.30.5。'},
       {
         en: 'Two new courses: Attendance and Quality Check. Attendance teaches clerks to register late, leave, absent and early departures (check AM/PM, leave can be entered in advance) and to view records read-only. Quality Check teaches scanning the bundle ticket QR code or typing any one number, picking the group, entering only the defect quantity, and checking records. Both courses are assigned to Clerk B with no deadline; finish the video, then pass the test with full marks to get the certificate.',
@@ -1982,7 +1984,16 @@ async function notifySeed(db){
   if(!g||!g.n){ const now=Date.now(); for(const r of [['全部组长','All Team Leaders'],['全部 QC','All QC']]) await db.prepare('INSERT INTO notify_groups(id,name_zh,name_en,emp_nos,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(crypto.randomUUID(),r[0],r[1],'[]',now,now).run(); }
 }
 async function handleNotifyBootstrap(req,env,user){
-  requireNotify(user,'view'); await ensureAuxTables(env.DB); await notifySeed(env.DB);
+  requireNotify(user,'view'); await ensureAuxTables(env.DB);
+  // ?recent=1: light poll for the Notification Center recent list /
+  // read counts only — skips the full employee/user/template/group
+  // reads (215+ rows) that the first open needs. Saves D1 quota.
+  if(new URL(req.url).searchParams.get('recent')==='1'){
+    const bc=await env.DB.prepare('SELECT id,recipients,group_name,zh,en,created_at,expires_at FROM factory_broadcasts ORDER BY created_at DESC LIMIT 20').all();
+    const msgs=await env.DB.prepare(`SELECT m.id,m.zh,m.en,m.created_by_name,m.created_at, COUNT(r.user_id) total, SUM(CASE WHEN r.read_at IS NOT NULL THEN 1 ELSE 0 END) read_count FROM notify_messages m LEFT JOIN notify_recipients r ON r.message_id=m.id GROUP BY m.id ORDER BY m.created_at DESC LIMIT 20`).all();
+    return json({ok:true,broadcasts:(bc.results||[]).map(b=>({...b,recipients:JSON.parse(b.recipients||'[]')})),messages:msgs.results||[]},200,req);
+  }
+  await notifySeed(env.DB);
   const emps=await env.DB.prepare('SELECT emp_no,name,team FROM fsa_employees WHERE active=1 ORDER BY emp_no ASC').all();
   const users=await env.DB.prepare("SELECT id,username,duty FROM users WHERE disabled=0 ORDER BY username ASC").all();
   const tpl=await env.DB.prepare('SELECT * FROM notify_templates ORDER BY created_at ASC').all();
@@ -2010,8 +2021,8 @@ async function handleNotifyBroadcast(req,env,user){
   if(!en) throw new HttpError(400,'invalid_request','English broadcast text required — confirm translation first');
   if(!recipients.length&&!groupName) throw new HttpError(400,'invalid_request','pick at least one employee or group');
   const now=Date.now(), id=crypto.randomUUID();
-  await env.DB.prepare('INSERT INTO factory_broadcasts(id,recipients,group_name,zh,en,created_by,created_by_name,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)').bind(id,JSON.stringify(recipients),groupName,zh,en,user.id,user.username,now,now+60000).run();
-  return json({ok:true,id,expires_at:now+60000},200,req);
+  await env.DB.prepare('INSERT INTO factory_broadcasts(id,recipients,group_name,zh,en,created_by,created_by_name,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)').bind(id,JSON.stringify(recipients),groupName,zh,en,user.id,user.username,now,now+130000).run();
+  return json({ok:true,id,expires_at:now+130000},200,req);
 }
 async function handleNotifyClerks(req,env,user){
   requireNotify(user,'clerk'); await ensureAuxTables(env.DB); const body=await readJson(req);
@@ -2051,8 +2062,10 @@ async function handleNotifySettings(req,env,user){
 async function handleFactoryBroadcastActive(req,env,user){
   // FSA full-screen TV polls this; any logged-in FSA viewer may read.
   await ensureAuxTables(env.DB); const now=Date.now();
-  const r=await env.DB.prepare('SELECT * FROM factory_broadcasts WHERE expires_at>? ORDER BY created_at DESC LIMIT 1').bind(now).first();
-  return json({ok:true,broadcast:r?{...r,recipients:JSON.parse(r.recipients||'[]'),remaining_ms:Math.max(0,r.expires_at-now)}:null},200,req);
+  const r=await env.DB.prepare('SELECT id,recipients,group_name,zh,en,created_at,expires_at FROM factory_broadcasts WHERE expires_at>? ORDER BY created_at DESC LIMIT 1').bind(now).first();
+  // Discovery window is 130s because the TV now polls every 60s in
+  // daytime; the on-screen display is still capped at 60s.
+  return json({ok:true,broadcast:r?{...r,recipients:JSON.parse(r.recipients||'[]'),remaining_ms:Math.min(60000,Math.max(0,r.expires_at-now))}:null},200,req);
 }
 
 // ---------- notifications (v3) ----------
@@ -8233,10 +8246,16 @@ async function handleListNotifications(req, env, user) {
   const siteParam = url.searchParams.get('site');
   const siteSql = siteParam === 'hub' || siteParam === 'learn'
     ? ` AND ${notificationSiteSql(siteParam)}` : '';
+  // ?since=<ms>: bell polls after the first one only fetch rows newer
+  // than the last seen notification (usually zero rows) instead of
+  // re-reading the latest 50 every time. Saves D1 read quota.
+  const sinceRaw = Number.parseInt(url.searchParams.get('since') || '', 10);
+  const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? sinceRaw : 0;
+  const sinceSql = since ? ' AND created_at > ?' : '';
   const res = await env.DB.prepare(
-    `SELECT id, type, title, body, link, created_at, read_at FROM notifications WHERE user_id = ?${siteSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+    `SELECT id, type, title, body, link, created_at, read_at FROM notifications WHERE user_id = ?${siteSql}${sinceSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
   )
-    .bind(user.id, limit, offset)
+    .bind(...(since ? [user.id, since, limit, offset] : [user.id, limit, offset]))
     .all();
   const unreadRow = await env.DB.prepare(
     `SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL${siteSql}`,
@@ -13671,6 +13690,7 @@ PROCUREMENT 采购： create purchase orders (items, quantities, photos, sea/air
 FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking. Deduct in 3 steps: (1) employee number (name and remaining points appear automatically), seat number, date/time; (2) choose the violated clause (points show automatically); (3) evidence photos (camera or album, several at once) plus remark, then submit and check the confirmation screen. Full score is 100 per month, reset monthly; deductions affect bonus. Records: filter by month, search number/name/seat, 通报播放 plays the notice full-screen on the TV (English, photo on the right). Appeals: one appeal to management; manage permission can uphold or cancel (cancel refunds points). FSA settings (employee list, seat numbers, clause points, bonus tiers) live in Workbench 设置 Settings -> 基础资料 -> FSA 稽核设置， not inside the FSA site. Seat self-check is a paper form collected by the auditor morning and afternoon; workers sign with employee number.
 ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. If today has NO late/leave/absent/early at all, the clerk taps No Exceptions Today 确认今日无异常 under the four numbers (save on phone, then Upload): it records who confirmed and when, the top and the factory TV show 已确认 confirmed, and it cannot be tapped when exception records already exist today (registering an exception later cancels the confirmation). Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
 QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only), Completed Bundles (completed / total distinct bundles) and Bundles Left. Bundles Left counts distinct bundles (style ID + bundle no.), never cutpart rows: a bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is not counted as left, so finished orders never inflate it; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
+NOTIFICATIONS 通知中心/铃铛/广播 timing (2026.12.31.1): Zambia time 07:30-20:00 clerk notices and the bell check every 30 seconds, factory broadcast on the FSA full-screen TV checks every 60 seconds and then shows full screen for 1 minute with voice; 20:00-07:30 checks are every 30 minutes (quota saving). Opening or returning to a page checks straight away. Notify Clerks goes to clerk desktop board + phone push with read counts; Factory Broadcast is garment factory only, pick people/group, confirm English translation before sending.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers, Follow-up Calls & NPS, Attendance and Quality Check; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
