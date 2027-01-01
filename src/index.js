@@ -139,7 +139,7 @@ const BULK_CONFIG_KEYS = {
 };
 
 const enc = new TextEncoder();
-const ZPTB_VERSION = '1.0.6';
+const ZPTB_VERSION = '1.0.7';
 
 // ---------- small helpers ----------
 
@@ -1807,19 +1807,19 @@ async function handlePostNotificationPrefs(req, env, user) {
 // Chinese, and confirming records it server-side per account.
 const ANNOUNCEMENTS = {
   hub: {
-    version: 'hub-1.0.6',
+    version: 'hub-1.0.7',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'All pages now share one style, switching pages is smooth with no logo flash, and shrinking the window keeps the desktop layout. Version 1.0.6.',zh:'所有页面风格统一，切换页面丝滑不闪 logo，窗口缩小也保持电脑版。版本 1.0.6。'},
+      {en:'Small fixes: narrow-window title no longer hides under Ask AI, sidebar English shows in full, low-stock threshold 0 means no reminder, entries you cannot use stay hidden, dark-mode popups match. Version 1.0.7.',zh:'小修复：窄窗口标题不再被 Ask AI 挡住，左栏英文显示完整，低库存填 0 表示不提醒，没权限的入口不显示，深色弹窗统一。版本 1.0.7。'},
     ],
   },
   learn: {
-    version: 'learn-1.0.6',
+    version: 'learn-1.0.7',
     title_en: "What's New",
     title_zh: '新功能更新',
     items: [
-      {en:'Style unified. Version 1.0.6.',zh:'风格统一了。版本 1.0.6。'},
+      {en:'Dark-mode popups match the rest. Version 1.0.7.',zh:'深色弹窗和全站统一了。版本 1.0.7。'},
     ],
   },
 };
@@ -13583,7 +13583,7 @@ FSA 稽核： home has 扣分 Deduct, 扣分记录 Records, 扣分排名 Ranking
 ATTENDANCE 考勤 (inside the Workbench, not a separate site): exception-only — only 迟到 late, 请假 leave, 旷工 absent and 早退 early departure are registered; normal attendance is never confirmed person by person and overtime is not recorded. If today has NO late/leave/absent/early at all, the clerk taps No Exceptions Today 确认今日无异常 under the four numbers (save on phone, then Upload): it records who confirmed and when, the top and the factory TV show 已确认 confirmed, and it cannot be tapped when exception records already exist today (registering an exception later cancels the confirmation). Top shows today's 在岗 present / 迟到 late / 请假 on leave / 旷工 absent from clerk-confirmed results. Big buttons: 考勤登记 Register (search name or employee number, pick type; leave needs type, start/end dates and reason, half-day am/pm when enabled, leave may be entered in advance; late needs arrival time or minutes; early needs leaving time or minutes; save on phone first, then 一键上传 Upload), 考勤记录 Records (view by date or month; past days are read-only for clerks). Clerks see only Register and Records. Management （老板 boss / 文员A Clerk A / 管理员 admin) also sees 导入考勤机 Import Clock (Excel .xlsx or CSV exported from the time clock, including the Deli matrix sheet 考勤记录表 with employee rows and day columns; the system calculates late/early/absent/incomplete punches from attendance settings — default hours 8:00 AM start, tea break 10:00-10:10 AM, lunch 12:00-2:00 PM, 5:00 PM finish, Sunday rest, Zambia 2027 holidays preset; break punches never count as late/early, tea/lunch return late is a hint only and never auto-deducted, incomplete punches wait for clerk confirmation instead of counting as early/absent, and zero-punch old employees not on the in-service roster are never counted absent — the import result reports zero-punch counts for management to check the roster; tick full-day for early/absent/incomplete; re-importing the same file never double-counts; the Deli 1375CS has no published push API yet, so import is the way in for now), 月统计导出 Monthly Export (per-employee late count/minutes, leave days, absent days, early count/minutes as Excel) and 考勤设置 Settings (work start/end, tea break and lunch start/end, late/early grace minutes, rest days multi-select, holidays with names add/edit/delete plus Zambia 2027 preset restore, half-day on/off, leave types, reserved clock API key, and the attendance audit trail; times use AM/PM and the attendance pages are English-first with Chinese underneath). Double confirmation: the clock value is a reference and the clerk-confirmed value is final; both are kept, and a difference needs a written reason. Clerks register/confirm today only; once submitted, changes and deletes go through Clerk A or the boss. Past-day edits, import, settings, audit and month export are management-only. Attendance permissions are five per-person switches in 设置 Settings -> 账号管理： 查看考勤 view, 考勤登记 register, 查看往日 view past days, 导入考勤机 import, 管理考勤 manage (clerks default first three on, last two off; boss/Clerk A/admin all on). Employees are the FSA employee list.
 QC 质检登记 (inside the Workbench, not a separate site): scan the fly-ticket QR code (zptb|cutpart ID|style ID|style no.|bundle no.|part code) or search by cutpart ID / style ID / style no. / bundle no. / part code, choose the group （一组-八组 by default; picking a QC can fill its group in), and enter only the defect quantity — the bundle quantity comes from the imported cutpart table, qualified = quantity - defect, and the server marks first check vs recheck automatically (no defect reason is recorded). The QC home shows today and this-month factory and per-group pass rates (first checks only), Completed Bundles (completed / total distinct bundles) and Bundles Left. Bundles Left counts distinct bundles (style ID + bundle no.), never cutpart rows: a bundle whose processes have all ended, or that already has a QC registration, counts as completed/checked and is not counted as left, so finished orders never inflate it; Records lists registrations. Importing the cutpart table, QC settings (group names, QC group membership), monthly export and correcting/deleting records are management （老板 boss / 文员A Clerk A / 管理员 admin) work. Clerks default to view/register/records on, import/manage off. sort_id in the import file is not the group. The factory overview TV quality module shows today's real pass rate.
 NOTIFICATIONS 通知中心/铃铛/广播 timing (2026.12.31.1): Zambia time 07:30-20:00 clerk notices and the bell check every 30 seconds, factory broadcast on the FSA full-screen TV checks every 60 seconds and then shows full screen for 1 minute with voice; 20:00-07:30 checks are every 30 minutes (quota saving). Opening or returning to a page checks straight away. Notify Clerks goes to clerk desktop board + phone push with read counts; Factory Broadcast is garment factory only, pick people/group, confirm English translation before sending.
-VERSION 版本号 (1.0.6): the websites and the Workbench/desktop apps share one short version number, currently 1.0.6 (next release 1.0.7). Desktop Workbench shows v1.0.6 at the bottom-left; Settings (hub) / account menu (learn) version check only prompts Update & Restart when a genuinely higher version exists, and says up to date otherwise. The old date-style version 2026.12.31.19 counts as older than 1.0.5.
+VERSION 版本号 (1.0.7): the websites and the Workbench/desktop apps share one short version number, currently 1.0.7 (next release 1.0.8). Desktop Workbench shows v1.0.7 at the bottom-left; Settings (hub) / account menu (learn) version check only prompts Update & Restart when a genuinely higher version exists, and says up to date otherwise. The old date-style version 2026.12.31.19 counts as older than 1.0.5.
 General: every site is bilingual Chinese+English. Data is saved on the phone first; tap 一键上传服务器 One-Click Upload so others can see it — this includes customers, hardware/furniture orders and surveys, which work fully offline because Zambia network is slow; there is no real-time upload. 刷新拉取 Refresh only downloads and merges. There is no customer QR-code order tracking. Learning site courses include Hardware Orders, Furniture Orders, Customers, Follow-up Calls & NPS, Attendance and Quality Check; admins assign them per person in hub Settings → Learning. If a page looks old after an update, delete the home-screen icon, refresh in Safari, and re-add it.`;
 
 function aiOrderTotal(o) {
@@ -18113,7 +18113,8 @@ async function evaluateLowStockV2(db) {
     const unit = item.kind === 'fabric'
       ? (lowUnit === 'roll' ? '卷 rolls' : '米 metres')
       : (item.unit || 'pcs');
-    const isLow = qty <= threshold;
+    /* 1.0.7: threshold 0 = no low-stock reminder, even at qty 0 */
+    const isLow = threshold > 0 && qty <= threshold;
     const wasNotified = prev.get(item.code) === true;
     if (isLow) {
       let notified = wasNotified;
@@ -18217,7 +18218,7 @@ async function aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish) {
       for (const e of enriched) {
         const dailyOut = e.out90 / 90;
         const coverDays = dailyOut > 0 ? Math.floor(e.qty / dailyOut) : null;
-        const low = e.qty <= e.threshold;
+        const low = e.threshold > 0 && e.qty <= e.threshold; /* 1.0.7: 0 = off */
         if (!low && !(coverDays !== null && coverDays < 30)) continue;
         const suggest = dailyOut > 0
           ? Math.max(0, Math.ceil(dailyOut * 30 - e.qty)) : null;
@@ -18244,7 +18245,7 @@ async function aiWarehouseV2Facts(db, user, q, wantStale, wantReplenish) {
     ? entries.filter((e) => tokens.some((t) =>
         e.code.toLowerCase().includes(t) || e.name.toLowerCase().includes(t)))
     : [];
-  const low = entries.filter((e) => e.qty <= e.threshold);
+  const low = entries.filter((e) => e.threshold > 0 && e.qty <= e.threshold); /* 1.0.7: 0 = off */
   const line = (e) => `${e.code} ${e.name} | ${e.kind === 'fabric'
     ? `${e.rolls} roll(s), ${e.qty} metres` : `qty ${e.qty} ${e.unit}`} | ` +
     `reserved ${e.reserved} | available ${e.available}`;
